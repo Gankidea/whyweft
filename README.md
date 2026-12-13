@@ -17,8 +17,8 @@ Whyweft 把决定和依据保存在本机 Markdown 文件里。新助手能看�
 在 macOS 终端运行以下命令。需要 Python 3.11+（SQLite 支持 FTS5 trigram）、支持 SSH 签名和 SHA-1 仓库的 Git，以及支持 `ssh-keygen -Y` 的 OpenSSH。无需安装 Python 第三方包。
 
 ```sh
-git clone \
-https://github.com/Gankidea/whyweft
+git clone https://github.com/\
+Gankidea/whyweft
 cd whyweft
 python3 demo.py
 ```
