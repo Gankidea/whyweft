@@ -22,6 +22,9 @@ def cli():
     for cmd in ('status', 'sync', 'reindex'):
         sub.add_parser(cmd)
     sub.add_parser('review-queue', help='Owner-only compact list of pending proposals')
+    uh = sub.add_parser('upgrade-hosts', help='Regenerate all agent wiring from the authoritative protocol')
+    uh.add_argument('--tools', nargs='+')
+    uh.set_defaults(handler=lambda h, a: __import__('whyweft.hosts', fromlist=['upgrade_hosts']).upgrade_hosts(h, a.tools))
     review = sub.add_parser('review', help='Owner-only queue and evidence')
     review.add_argument('--scope')
     review.add_argument('--show', action='store_true')

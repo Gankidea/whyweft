@@ -355,7 +355,7 @@ def _mcp(home, args):
                 result = dict(protocolVersion=version if version in VERSIONS else VERSIONS[0],
                               capabilities={'tools': {}},
                               serverInfo={'name': 'whyweft', 'version': '1.3.0'},
-                              instructions=layout.ROUTE)
+                              instructions=layout.PROTOCOL)
                 phase = 'starting'
             elif method == 'ping':
                 result = {}

@@ -140,3 +140,19 @@ ww review-queue                   # 本人只读查看待审队列
 CLI 包装器与 MCP 动作对齐：check、open、search、read、submit、mark、suggest。写入仍由凭证 write 位与内容过滤约束，审批与签名不属于任何工具凭证。
 
 personal agent 审核助手 `~/.whyweft-run/bin/whyweft-review`：`list` 只读列出待审；`approve <ID>...` 经钥匙串口令解锁本人密钥短时签名后逐条批准并同步。仅在本人明确下达审核指令后调用 approve。
+
+## V1.4 · 单一配置源与一键重接
+
+协议权威版本在 `layout.PROTOCOL`，经 MCP `instructions` 下发；`layout.ROUTE` 是写入
+agent.md 的紧凑路由（≤1024 字节）。两者分离，改协议不会撑破路由上限。
+
+`ww upgrade-hosts [--tools ...]` 从单一源幂等重接所有宿主：
+- 各宿主指令文件写入 `whyweft-managed` 托管块（薄指针，开场触发 + 指向服务端 instructions）。
+- 确保各宿主 MCP 注册存在，不覆盖已有可用条目。
+- 改动前自动备份到 `~/.whyweft-run/host-backups/<时间戳>/`，重复运行无变化。
+
+宿主差异集中在 `whyweft/hosts.py` 的接线表：Codex 全局 AGENTS.md、Claude 用户级
+CLAUDE.md、Antigravity 全局 GEMINI.md、DSH 宿主级 AGENTS.md、WorkBuddy 用户级目录
+MEMORY.md（非配置根目录）。Codex 钩子动态读取 PROTOCOL，协议更新对钩子宿主零接线传播。
+
+日常逻辑与协议更新只改系统即可；仅宿主扩展机制本身变更时才需跑一次 upgrade-hosts。
