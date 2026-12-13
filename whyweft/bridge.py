@@ -1,0 +1,278 @@
+"""Local owner broker and capability-limited CLI / MCP clients."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import secrets
+import socket
+import stat
+import sys
+import time
+
+from . import api, layout, store
+from .common import atomic, dump, locked, read, slug
+
+LIMIT = 65536
+READ = ('open', 'search', 'read')
+WRITE = ('submit', 'mark', 'suggest')
+VERSIONS = ('2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05')
+FIELDS = {
+    'open': ('Open a scoped briefing; unverified items are not decisions.', (), 'text symbol category'),
+    'search': ('Find approved records and separate unverified proposals.', (), 'text symbol category'),
+    'read': ('Read a specific version. Use next as the next character offset.', ('id', 'revision'), 'offset'),
+    'mark': ('Confirm a useful citation once per task.', ('id', 'revision', 'task'), ''),
+    'submit': ('Propose a short redacted milestone. Never submit raw history or credentials.',
+               ('task', 'stage', 'title', 'body'),
+               'category subject tier tags sources depends_on derived_from event_key target base valid_until section'),
+    'suggest': ('Send the owner a private identity suggestion only.', ('text',), ''),
+}
+
+
+def _schema(name):
+    description, required, optional = FIELDS[name]
+    props = {key: {'type': 'string'} for key in (*required, *optional.split())}
+    for key in props:
+        if key in ('revision', 'base', 'offset'):
+            props[key] = {'type': 'integer', 'minimum': 0 if key == 'offset' else 1}
+        elif key in ('tags', 'sources', 'depends_on', 'derived_from'):
+            props[key] = {'type': 'array', 'items': {'type': 'string'}}
+        elif key == 'stage':
+            props[key]['enum'] = list(store.STAGES)
+    return dict(name=name, description=description,
+                inputSchema=dict(type='object', properties=props,
+                                 required=list(required), additionalProperties=False))
+
+
+def _validate(name, data):
+    schema = _schema(name)['inputSchema']
+    if (not isinstance(data, dict) or set(data) - schema['properties'].keys()
+            or not set(schema['required']) <= data.keys()):
+        raise ValueError('Invalid fields')
+    for key, value in data.items():
+        spec = schema['properties'][key]
+        if (type(value) is not {'string': str, 'integer': int, 'array': list}[spec['type']]
+                or (type(value) is int and not spec['minimum'] <= value < 2**63)
+                or (type(value) is list and not all(isinstance(v, str) for v in value))
+                or ('enum' in spec and value not in spec['enum'])):
+            raise ValueError('Invalid field')
+
+
+def _private(path, kind):
+    info = path.lstat()
+    if (not kind(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077):
+        raise ValueError('Expected a private, owner-only path')
+
+
+def _endpoint(home, args):
+    path = (args.socket or home / 'Workspace/broker.sock').expanduser().absolute()
+    _private(path.parent, stat.S_ISDIR)
+    if path.resolve().is_relative_to(home.resolve()) and path.parent.resolve() != home / 'Workspace':
+        raise ValueError('Choose a socket outside the vault or directly under Workspace')
+    if len(os.fsencode(path)) > 103:
+        raise ValueError('Socket path too long; supply --socket in a shorter private directory')
+    return path
+
+
+def _grants(home):
+    _private(home, stat.S_ISDIR)
+    _private(home / 'Workspace', stat.S_ISDIR)
+    folder = home / 'Workspace/grants'
+    folder.mkdir(exist_ok=True, mode=0o700)
+    _private(folder, stat.S_ISDIR)
+    return folder
+
+
+def _grant(home, args):
+    folder = _grants(home)
+    path = args.credential.expanduser().absolute()
+    if path.resolve().is_relative_to(home.resolve()) or not 1 <= args.hours <= 720:
+        raise ValueError('Use an external credential file and 1–720 hours')
+    _private(path.parent, stat.S_ISDIR)
+    endpoint = _endpoint(home, args)
+    secret = secrets.token_urlsafe(32)
+    gid = secrets.token_hex(16)
+    rule = dict(tool=slug(args.tool), scope=slug(args.scope),
+                profile=[slug(i) for i in args.profile], write=args.write,
+                expires=int(time.time()) + args.hours * 3600)
+    credential = dict(id=gid, token=secret, socket=str(endpoint), write=args.write)
+    with path.open('x', encoding='utf-8') as f:
+        os.fchmod(f.fileno(), 0o600)
+        f.write(dump(credential))
+    rule_hash = hashlib.sha256(secret.encode()).hexdigest()
+    atomic(folder / (gid + '.json'), dump(dict(rule, hash=rule_hash)))
+    # -P prevents a host's working directory from shadowing the trusted package.
+    server = {'command': sys.executable,
+              'args': ['-P', '-m', 'whyweft', 'mcp', '--credential', str(path)],
+              'env': {'PYTHONPATH': str(Path(__file__).resolve().parents[1]),
+                      'PYTHONNOUSERSITE': '1'}}
+    return dict(rule, id=gid, mcpServers={'whyweft': server})
+
+
+def _revoke(home, args):
+    (_grants(home) / (slug(args.id) + '.json')).unlink(missing_ok=True)
+    return {'revoked': args.id}
+
+
+def _dispatch(home, req):
+    gid, token, action = slug(req['id']), req['token'], req['action']
+    with locked(home):
+        rule = read(_grants(home) / (gid + '.json'))
+        if (not rule or time.time() >= rule['expires']
+                or not secrets.compare_digest(rule['hash'], hashlib.sha256(token.encode()).hexdigest())
+                or action not in READ + (WRITE if rule['write'] else ())):
+            raise ValueError('Access denied')
+        _validate(action, req['data'])
+        return api.call(home, rule['tool'], rule['scope'], action, req['data'], rule['profile'])
+
+
+def _line(conn):
+    with conn.makefile('rb') as stream:
+        line = stream.readline(LIMIT + 1)
+        if len(line) > LIMIT or not line.endswith(b'\n'):
+            raise ValueError('Invalid request')
+        return json.loads(line)
+
+
+def _serve(home, args):
+    _grants(home)
+    endpoint = _endpoint(home, args)
+    if endpoint.is_symlink():
+        raise ValueError("Unsafe socket path")
+    if endpoint.exists():
+        _private(endpoint, stat.S_ISSOCK)
+        with socket.socket(socket.AF_UNIX) as probe:
+            probe.settimeout(1)
+            try:
+                probe.connect(str(endpoint))
+            except ConnectionRefusedError:
+                endpoint.unlink()
+            else:
+                raise ValueError('Broker already running')
+    with socket.socket(socket.AF_UNIX) as listener:
+        listener.bind(str(endpoint))
+        endpoint.chmod(0o600)
+        listener.listen()
+        try:
+            while True:
+                conn, _ = listener.accept()
+                with conn:
+                    conn.settimeout(5)
+                    try:
+                        result = {'result': _dispatch(home, _line(conn))}
+                    except Exception:
+                        # Never relay vault paths, rejected content or Git diagnostics.
+                        result = {'error': 'Request denied, invalid, or unavailable'}
+                    try:
+                        conn.sendall((dump(result) + '\n').encode())
+                    except OSError:
+                        pass
+        finally:
+            endpoint.unlink(missing_ok=True)
+
+
+def _credentials(args):
+    path = args.credential.expanduser().absolute()
+    _private(path.parent, stat.S_ISDIR)
+    _private(path, stat.S_ISREG)
+    obj = read(path)
+    endpoint = Path(obj['socket'])
+    _private(endpoint.parent, stat.S_ISDIR)
+    _private(endpoint, stat.S_ISSOCK)
+    return obj
+
+
+def _request(args, action, data):
+    obj = _credentials(args)
+    payload = dump(dict(id=obj['id'], token=obj['token'], action=action, data=data)) + '\n'
+    if len(payload.encode()) > LIMIT:
+        raise ValueError('Request too large')
+    with socket.socket(socket.AF_UNIX) as conn:
+        conn.settimeout(60)
+        conn.connect(obj['socket'])
+        conn.sendall(payload.encode())
+        response = _line(conn)
+    if 'error' in response:
+        raise ValueError(response['error'])
+    return response['result']
+
+
+def _client(home, args):
+    raw = sys.stdin.buffer.read(LIMIT + 1) if args.data == '-' else args.data
+    return _request(args, args.action, json.loads(raw))
+
+
+def _mcp(home, args):
+    names = READ + (WRITE if _credentials(args)['write'] else ())
+    phase = 'new'
+    while line := sys.stdin.buffer.readline(LIMIT + 1):
+        if len(line) > LIMIT:
+            return
+        rid, code = None, -32700
+        try:
+            req = json.loads(line)
+            code = -32600
+            if not isinstance(req, dict) or req.get('jsonrpc') != '2.0':
+                raise ValueError()
+            method = req['method']
+            if 'id' not in req:
+                if method == 'notifications/initialized' and phase == 'starting':
+                    phase = 'ready'
+                continue
+            rid = req['id']
+            params = req.get('params', {})
+            code = -32602
+            if method == 'initialize' and phase == 'new':
+                version = params['protocolVersion']
+                result = dict(protocolVersion=version if version in VERSIONS else VERSIONS[0],
+                              capabilities={'tools': {}},
+                              serverInfo={'name': 'whyweft', 'version': '1.2.0'},
+                              instructions=layout.ROUTE)
+                phase = 'starting'
+            elif method == 'ping':
+                result = {}
+            elif phase != 'ready':
+                code = -32600
+                raise ValueError()
+            elif method == 'tools/list':
+                result = {'tools': [_schema(name) for name in names]}
+            elif method == 'tools/call':
+                name = params['name']
+                if name not in names:
+                    raise ValueError()
+                try:
+                    output = _request(args, name, params.get('arguments', {}))
+                    result = {'content': [{'type': 'text', 'text': dump(output)}]}
+                except (ValueError, OSError, KeyError, TypeError):
+                    result = {'isError': True, 'content': [{'type': 'text', 'text': 'Unavailable or denied'}]}
+            else:
+                code = -32601
+                raise ValueError()
+            response = {'result': result}
+        except (ValueError, KeyError, TypeError, RecursionError):
+            response = {'error': {'code': code, 'message': 'Invalid or unsupported request'}}
+        print(dump(dict(response, jsonrpc='2.0', id=rid)), flush=True)
+
+
+def commands(subparsers):
+    p = subparsers.add_parser('grant', help='Issue scoped local access, read-only by default')
+    p.add_argument('tool')
+    p.add_argument('scope')
+    p.add_argument('--profile', nargs='+', default=[])
+    p.add_argument('--write', action='store_true')
+    p.add_argument('--hours', type=int, default=24)
+    p.add_argument('--credential', type=Path, required=True)
+    p.add_argument('--socket', type=Path)
+    p.set_defaults(handler=_grant)
+    p = subparsers.add_parser('revoke-grant')
+    p.add_argument('id')
+    p.set_defaults(handler=_revoke)
+    p = subparsers.add_parser('serve')
+    p.add_argument('--socket', type=Path)
+    p.set_defaults(handler=_serve, unlocked=True)
+    for name, handler in [('client', _client), ('mcp', _mcp)]:
+        p = subparsers.add_parser(name)
+        p.add_argument('--credential', required=True, type=Path)
+        if name == 'client':
+            p.add_argument('action', choices=READ + WRITE)
+            p.add_argument('data', nargs='?', default='{}', help='JSON string or - for stdin')
+        p.set_defaults(handler=handler, unlocked=True)

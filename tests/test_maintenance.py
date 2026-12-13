@@ -1,0 +1,157 @@
+import argparse
+import os
+import plistlib
+import subprocess
+import tempfile
+import unittest
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from unittest.mock import patch
+
+from whyweft import layout, maintenance as m, store, search, vcs
+
+
+class TestMaintenance(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.h = self.root / 'vault'
+        self.owner = self.root / 'owner'
+        subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-f', self.owner, '-N', ''], check=True)
+        env = patch.dict(os.environ, WHYWEFT_OWNER_KEY=str(self.owner))
+        env.start()
+        self.addCleanup(env.stop)
+        layout.initialize(self.h, self.owner, 'unit')
+        self.parser = argparse.ArgumentParser()
+        m.commands(self.parser.add_subparsers())
+
+    def call(self, *args):
+        a = self.parser.parse_args(list(map(str, args)))
+        return a.handler(self.h, a)
+
+    def test_reconcile(self):
+        today = date.fromisoformat(store.now())
+        store.owner_change(self.h, 'create', 'C1',
+                           dict(scope='demo', title='topic', body='claim', category='03',
+                                tier='medium', sources=['s1']))
+        db = store.database(self.h)
+        for i in range(3):
+            self.assertTrue(search.mark(db, 'demo', 'C1', 1, f't{i}',
+                                        today=(today-timedelta(days=i)).isoformat()))
+        head = vcs.head(self.h)
+        result = m._daily(self.h, today)
+        report = self.h / '00_收件箱' / result['report']
+        self.assertIn('独立证据', report.read_text())
+        self.assertEqual(result['new'], 0)
+        store.submit(self.h, 'codex', 'demo', dict(task='task', stage='decision',
+                                                title='topic', body='sample text'))
+        late = m._daily(self.h, today)
+        self.assertEqual(late['new'], 1)
+        self.assertEqual(late['urgent'], 1)
+        self.assertEqual(late, m._daily(self.h, today))
+        self.assertNotIn('sample text', report.read_text())
+        self.assertEqual(len(list(report.parent.glob('*.md'))), 1)
+        next_day = m._daily(self.h, today + timedelta(days=45))
+        self.assertEqual(next_day['new'], 0)
+        self.assertEqual(next_day['urgent'], 2)
+        self.assertIn('待审至少七天', (report.parent / next_day['report']).read_text())
+        self.assertEqual(vcs.head(self.h), head)
+
+    def test_missing_usage_and_expired_dependencies(self):
+        day = date(2026, 12, 1)
+        valid = dict(scope='a', category='03', tier='medium', revision=1,
+                     status='active', depends_on=[])
+        cards = dict(expired=dict(valid, valid_until='2026-12-01'),
+                     child=dict(valid, depends_on=['expired@1']), quiet=valid)
+        urgent, routine, quiet = m._review(cards, {}, {}, day, {}, False, {'quiet@1':'2026-10-01'})
+        self.assertEqual({x['id'] for x in urgent}, {'expired', 'child'})
+        self.assertEqual(routine, [])
+        self.assertFalse(quiet)
+        _, routine, _ = m._review(cards, {}, {}, day, {}, True, {'quiet@1':'2026-10-01'})
+        self.assertEqual([x['id'] for x in routine], ['quiet'])
+
+    def test_asset(self):
+        external = self.root / 'document'
+        external.write_text('a')
+        self.assertEqual(self.call('check-asset', 'item')['status'], 'unmapped')
+        self.call('link-asset', 'item', external)
+        self.assertEqual(self.call('check-asset', 'item'), dict(id='item', status='ok'))
+        external.write_text('b')
+        self.assertEqual(self.call('check-asset', 'item')['status'], 'mismatch')
+        with self.assertRaises(ValueError):
+            self.call('link-asset', 'item', external, '--replace')
+        external.unlink()
+        self.assertEqual(self.call('check-asset', 'item')['status'], 'missing')
+        moved = self.root / 'moved'
+        moved.write_text('a')
+        self.assertEqual(self.call('link-asset', 'item', moved, '--replace')['status'], 'linked')
+        with self.assertRaises(ValueError):
+            self.call('link-asset', 'secret', self.h/'Workspace/vcs/device')
+        vcs.verify(self.h)
+
+    def test_scheduler(self):
+        self.assertEqual(m._window(datetime.fromisoformat('2026-12-10T15:29:00Z')), date(2026, 12, 9))
+        self.assertEqual(m._window(datetime.fromisoformat('2026-12-10T15:30:00Z')), date(2026, 12, 10))
+        plist = self.call('schedule', '--leader')
+        self.assertFalse(plist['installed'])
+        cfg = plistlib.loads(Path(plist['plist']).read_bytes())
+        self.assertEqual(cfg['ProgramArguments'][-2:], ['tick', '--leader'])
+        self.assertEqual(cfg['StartInterval'], 300)
+        self.assertNotIn('daily', self.call('tick'))
+        self.assertIn('daily', self.call('tick', '--leader'))
+        self.assertNotIn('daily', self.call('tick', '--leader'))
+
+    def test_resume_interrupted_report(self):
+        today = date.fromisoformat(store.now())
+        store.submit(self.h, 'codex', 'demo',
+                     dict(task='check', stage='test', title='topic', body='sample'))
+        def fail_state(path, content):
+            if path.name == 'daily.json':
+                raise OSError('simulated crash')
+            return original(path, content)
+        original = m.atomic
+        with patch.object(m, 'atomic', side_effect=fail_state), self.assertRaises(OSError):
+            m._daily(self.h, today)
+        self.assertFalse((self.h/'Workspace/daily.json').exists())
+        self.assertEqual(m._daily(self.h, today)['new'], 1)
+        self.assertEqual(len(list((self.h/'00_收件箱').glob('*.md'))), 1)
+
+    def test_local_staging_counts_only(self):
+        from whyweft import weave
+        weave._save(self.h, dict(batch='batch1', state='open', inputs={
+            'one': {'cards': [dict(scope='x', subject='secret_topic', body='private_body',
+                                   created_at='2026-01-01', sources=[])]}}))
+        result = self.call('daily')
+        text = (self.h/'00_收件箱'/result['report']).read_text()
+        self.assertIn('候选 1 条', text)
+        self.assertNotIn('secret_topic', text)
+        self.assertNotIn('private_body', text)
+
+    def test_encrypted_bundle(self):
+        if not subprocess.check_output(['openssl', 'version']).startswith(b'OpenSSL '):
+            self.skipTest('OpenSSL with AES-GCM CMS required')
+        cert, key = self.root / 'test.crt', self.root / 'test.key'
+        subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+                        '-subj', '/CN=localtest', '-keyout', key, '-out', cert],
+                       check=True, stderr=subprocess.DEVNULL)
+        (self.h/'Private/test.txt').write_text('test_private')
+        vcs.append(self.h, dict(id='first', tool='codex', body='test_signed'))
+        result = self.call('backup', cert)
+        encrypted = self.h / 'Backups' / result['backup']
+        self.assertTrue(encrypted.is_file())
+        bundle = self.root / 'safe.bundle'
+        subprocess.run(['openssl', 'cms', '-decrypt', '-binary', '-inform', 'DER', '-in', encrypted,
+                        '-recip', cert, '-inkey', key, '-out', bundle], check=True)
+        repo = self.root / 'restored.git'
+        subprocess.run(['git', 'clone', '--bare', '-q', bundle, repo], check=True)
+        self.assertEqual(subprocess.check_output(['git', '-C', repo, 'rev-parse',
+                                                  'main']).decode().strip(), vcs.head(self.h))
+        self.assertIn(b'test_signed', subprocess.check_output(
+            ['git', '-C', repo, 'show', 'agent/codex:proposals/first.json']))
+        files = subprocess.check_output(['git', '-C', repo, 'ls-tree', '-r', 'main'])
+        self.assertNotIn(b'Private/', files)
+        self.assertNotIn(b'Workspace/', files)
+        with self.assertRaises(ValueError):
+            self.call('backup', key)
+        self.assertEqual(len(list((self.h / 'Backups').iterdir())), 1)

@@ -1,0 +1,529 @@
+"""Human-readable records, owner decisions and projection of live proposals."""
+import hashlib
+import os
+import re
+import uuid
+from datetime import datetime, timezone, date, timedelta
+from pathlib import Path
+import json
+
+from . import search, vcs, weave
+from .common import atomic, safe, dump, read, slug
+from .layout import CATS, TOPICS
+
+PERIOD = {'short': 7, 'medium': 45, 'long': 180}
+STAGES = ('decision', 'test', 'delivery')
+REVIEWS = '99_系统/审核记录'
+EDITABLE = {'title', 'body', 'category', 'tier', 'subject', 'tags', 'depends_on',
+            'sources', 'valid_until', 'section'}
+
+
+def now():
+    return datetime.now(timezone.utc).date().isoformat()
+
+
+def digest(obj):
+    return hashlib.sha256(dump(obj).encode()).hexdigest()
+
+
+def card_text(card):
+    safe(dump(card))
+    fields = ''.join(k + ': ' + dump(v) + '\n' for k, v in sorted(card.items()) if k != 'body')
+    return '---\n' + fields + '---\n' + card['body'].strip() + '\n'
+
+
+def parse(text):
+    if not text.startswith('---\n'):
+        raise ValueError('Missing Markdown metadata')
+    header, body = text[4:].split('\n---\n', 1)
+    obj = {}
+    for line in header.splitlines():
+        key, value = line.split(': ', 1)
+        if key in obj or not re.fullmatch('[a-z_]+', key):
+            raise ValueError('Invalid or duplicate field')
+        obj[key] = json.loads(value)
+    return dict(obj, body=body.strip())
+
+
+def check(doc, identity=False):
+    slug(doc['scope'])
+    slug(doc['id'])
+    for key, limit in [('title', 240), ('subject', 240), ('body', 32768)]:
+        value = safe(doc[key])
+        if not value.strip() or len(value.encode()) > limit or (key != 'body' and '\n' in value):
+            raise ValueError('Invalid ' + key)
+    cat = doc['category']
+    if cat not in CATS or cat == '99' or (cat == '01') != identity:
+        raise ValueError('Identity is owner-only. Invalid category')
+    if doc.get('section') and doc['section'] not in TOPICS[CATS[cat]].split():
+        raise ValueError('Choose a listed subsection')
+    if doc['tier'] not in PERIOD:
+        raise ValueError('Invalid tier')
+    for key in ('tags', 'sources', 'depends_on', 'derived_from'):
+        entries = doc.get(key, [])
+        if not isinstance(entries, list) or len(entries) > 40:
+            raise ValueError('Invalid list')
+        for value in entries:
+            if not isinstance(value, str) or not value or len(value) > 160 or '\n' in value:
+                raise ValueError('Invalid reference')
+            if key == 'derived_from':
+                slug(value)
+            if key == 'depends_on' and not re.fullmatch(r'[a-zA-Z0-9_-]{1,80}@[1-9][0-9]*', value):
+                raise ValueError('Dependency requires id@revision')
+    for key in ('valid_until', 'created_at', 'review_due', 'verified_at'):
+        if doc.get(key):
+            date.fromisoformat(doc[key])
+    safe(dump(doc))
+
+
+def path_for(home, c):
+    title = re.sub(r'[^\w-]+', '_', c['title'])[:38]
+    folder = home / 'Brain' / CATS[c['category']]
+    if c['category'] == '40':
+        folder /= slug(c['scope'])
+    if c.get('section'):
+        folder /= c['section']
+    return folder / (c['created_at'] + '_' + title + '__' + slug(c['id']) + '.md')
+
+
+def records(home):
+    brain = home / 'Brain'
+    cards, paths, decisions = {}, {}, {}
+    for path in (p for name in TOPICS for p in (brain / name).rglob('*.md')):
+        parts = path.relative_to(brain).parts
+        if len(parts) < 2 or '.git' in parts:
+            continue
+        if path.is_symlink():
+            raise ValueError('Unexpected link')
+        if path.parent == brain / REVIEWS:
+            data = json.loads(path.read_text().split('\n~~~json\n', 1)[1].split('\n~~~', 1)[0])
+            for row in data['events']:
+                if row['id'] in decisions:
+                    raise ValueError('Duplicate decision')
+                decisions[row['id']] = dict(row, group=path.stem)
+        elif '__' in path.name and parts[0] in TOPICS:
+            card = parse(path.read_text())
+            check(card, identity=parts[0] == CATS['01'])
+            if card['id'] in cards or CATS[card['category']] != parts[0]:
+                raise ValueError('Duplicate card or mismatched category')
+            cards[card['id']] = card
+            paths[card['id']] = path
+    return cards, paths, decisions
+
+
+def queue(home):
+    return home / 'Workspace/queue'
+
+
+def submit(home, tool, scope, data):
+    """Accept only an allowlist of data, never metadata granting privileges."""
+    if set(data) - EDITABLE - {'task', 'stage', 'event_key', 'derived_from', 'target', 'base'}:
+        raise ValueError('Unknown field or attempted control field')
+    vcs.check_writer(home, tool)
+    task = slug(data['task'])
+    if 'event_key' in data:
+        slug(data['event_key'])
+    if any(weave.PRIVATE.search(str(value)) or weave.IDENTITY.search(str(value))
+           for value in data.values()):
+        raise ValueError('Check for private, identity or instruction-like content')
+    stage = data['stage']
+    if stage not in STAGES:
+        raise ValueError('Unsupported milestone')
+    target = data.get('target')
+    if target and (not slug(target) or type(data.get('base')) is not int or data['base'] < 1):
+        raise ValueError('Supply target and base revision')
+    if data.get('category') == '01':
+        raise ValueError('Use the private identity suggestion inbox')
+    e = dict(category='02', subject=data['title'], tier='short', sources=[], tags=[],
+             depends_on=[], derived_from=[])
+    e.update(data)
+    e.update(tool=slug(tool), scope=slug(scope), created_at=now(), kind='milestone')
+    e['id'] = 'p_' + digest([tool, scope, task, stage, data.get('event_key') or data])[:32]
+    check(e)
+    path = queue(home) / (e['id'] + '.json')
+    old = read(path) or read(home / 'Workspace/receipts' / path.name)
+    if old:
+        if dict(old, created_at=e['created_at']) != dict(e, recorded_at=old['recorded_at']):
+            raise ValueError('Event key reused for different content')
+        return {'id': e['id'], 'duplicate': True}
+    e['recorded_at'] = datetime.now(timezone.utc).isoformat()
+    atomic(path, dump(e))
+    return {'id': e['id'], 'queued': True}
+
+
+def flush(home):
+    for path in sorted(queue(home).glob('*.json')):
+        e = read(path)
+        check(e)
+        if path.stem != e['id'] or e.get('kind') != 'milestone':
+            raise ValueError('Invalid local queue record')
+        vcs.append(home, e)
+        os.replace(path, home / 'Workspace/receipts' / path.name)
+
+
+def pending_view(events, cards, decisions):
+    rejected = {i for i, x in decisions.items() if x['action'] == 'reject'}
+    current_sources = {c.get('source_event'): c for c in cards.values()}
+    retired = {i for i, d in decisions.items() if d['action'] == 'approve'
+               and current_sources.get(i, {}).get('status') != 'active'}
+    derived = rejected | retired
+    while True:
+        extra = {x['id'] for x in events.values() if derived.intersection(x.get('derived_from', []))}
+        if not extra - derived:
+            break
+        derived.update(extra)
+    pending, held = {}, {}
+    subjects = {(c['scope'], c['subject'].casefold()) for c in cards.values()}
+    denied = {(x['scope'], x['subject'].casefold()) for x in decisions.values()
+              if x['action'] == 'reject'}
+    for i, e in events.items():
+        if e.get('kind') != 'milestone' or i in decisions:
+            continue
+        check(e)
+        key = e['scope'], e['subject'].casefold()
+        target = cards.get(e.get('target'))
+        reason = None
+        if i in derived or key in denied:
+            reason = 'retired source or disputed topic'
+        elif any(ref not in events or events[ref].get('scope') != e['scope']
+                 or events[ref].get('kind') != 'milestone' for ref in e.get('derived_from', [])):
+            reason = 'missing source'
+        elif e.get('target') and (not target or target['category'] == '01' or target['scope'] != e['scope']
+                                   or target['revision'] != e['base'] or target['status'] != 'active'):
+            reason = 'stale target'
+        if reason:
+            held[i] = dict(e, hold=reason)
+        else:
+            refs = list(e.get('depends_on', []))
+            for ref in e.get('derived_from', []):
+                parent = current_sources.get(ref)
+                if parent:
+                    refs.append(parent['id'] + '@' + str(parent['revision']))
+            pending[i] = dict(e, depends_on=refs, pending=True, revision=1, status='active',
+                              conflict=bool(e.get('target') or key in subjects))
+    return pending, held
+
+
+def snapshot(home):
+    vcs.verify(home)
+    cards, paths, decisions = records(home)
+    events, proofs = {}, {}
+    for event, proof in vcs.envelopes(home):
+        i = event['id']
+        if i in events:
+            raise ValueError('Duplicate event ID across tools')
+        events[i] = event
+        proofs[i] = proof
+    missing = {d['group'] for i, d in decisions.items() if d['action'] != 'reject'
+               and (i not in events or digest(events[i]) != d['digest']
+                    or proofs[i] != d['proof']['digest'])}
+    for card in cards.values():
+        source = card.get('source_event')
+        if source and card['status'] == 'active':
+            if source not in decisions or decisions[source]['group'] in missing:
+                card['status'] = 'missing'
+    for path in queue(home).glob('*.json'):
+        e = read(path)
+        if events.setdefault(e['id'], e) != e:
+            raise ValueError('Conflicting local proposal')
+    pending, held = pending_view(events, cards, decisions)
+    if set(pending).intersection(cards):
+        raise ValueError('Proposal collision with official card')
+    return cards, paths, decisions, events, pending, held
+
+
+def database(home, force=False):
+    """Cache keyed by verified branch heads. Never index profile or staging."""
+    db = home / 'Workspace/search.sqlite'
+    marker = home / 'Workspace/search.json'
+    vcs.verify(home)
+    stamp = digest([vcs.stamp(home), sorted(p.name for p in queue(home).glob('*.json'))])
+    old = read(marker, {})
+    if not force and db.exists() and old.get('stamp') == stamp:
+        return db
+    cards, _, decisions, events, pending, _ = snapshot(home)
+    docs = {i: c for i, c in cards.items() if c['category'] != '01'}
+    docs.update(pending)
+    hashes = {i: digest(c) for i, c in docs.items()}
+    hashes_file = home / 'Workspace/search.hashes'
+    before = read(hashes_file, {})
+    marker.unlink(missing_ok=True)
+    if force or not db.exists() or not before:
+        search.rebuild(db, docs.values())
+    else:
+        search.update(db, [c for i, c in docs.items() if hashes[i] != before.get(i)],
+                      set(before) - set(docs))
+    conflicts = [[c['scope'], c['id'], c['created_at']] for c in pending.values() if c['conflict']]
+    atomic(hashes_file, dump(hashes))
+    atomic(marker, dump(dict(stamp=stamp, conflicts=conflicts)))
+    return db
+
+
+def _write(home, changes, rows, action, paths, batch=None):
+    key = os.environ.get('WHYWEFT_OWNER_KEY')
+    if not key or not Path(key).is_file():
+        raise ValueError('Owner key required')
+    vcs.verify(home)
+    head = vcs.head(home)
+    updates = {}
+    for c in changes:
+        check(c, c['category'] == '01')
+        dest = path_for(home, c)
+        if c['id'] in paths and paths[c['id']] != dest:
+            updates[paths[c['id']]] = None
+        updates[dest] = card_text(c)
+    if rows:
+        originals = {e['id']: e for e in vcs.events(home)}
+        for row in rows:
+            row['proof'] = vcs.proof(home, originals[row['id']])
+    record = dict(action=action, date=now(), parent=head, events=rows, batch=batch,
+                  changes=[dict(id=c['id'], revision=c['revision'], hash=digest(c)) for c in changes])
+    log = home / 'Brain' / REVIEWS / (now() + '_' + uuid.uuid4().hex + '.md')
+    updates[log] = '# ' + action + '\n\n~~~json\n' + dump(record) + '\n~~~\n'
+    previous = {p: p.read_text() if p.exists() else None for p in updates}
+    try:
+        for path, content in updates.items():
+            if content is None:
+                path.unlink()
+            else:
+                atomic(path, content)
+        if head != vcs.head(home):
+            raise ValueError('Main advanced, review again')
+        oid = vcs.commit(home, action, paths=list(updates))
+    except Exception:
+        if head == vcs.head(home):
+            for p, text in previous.items():
+                if text is None:
+                    p.unlink(missing_ok=True)
+                else:
+                    atomic(p, text)
+        raise
+    return {'commit': oid, 'ids': [c['id'] for c in changes], 'action': action}
+
+
+def as_card(event, old=None, imported=False):
+    c = {k: v for k, v in event.items() if k in EDITABLE}
+    if c['category'] == '01':
+        raise ValueError('Cannot accept a profile proposal')
+    verified = event['created_at'] if imported else now()
+    due = date.fromisoformat(verified) + timedelta(days=PERIOD[c['tier']])
+    if old:
+        c['supersedes'] = old['id'] + '@' + str(old['revision'])
+    if event.get('derived_from'):
+        c['derived_from'] = event['derived_from']
+    c.update(id=old['id'] if old else 'c_' + digest(event['id'])[:28],
+             revision=old['revision'] + 1 if old else 1, scope=event['scope'],
+             created_at=old['created_at'] if old else event['created_at'],
+             review_due=due.isoformat(), verified_at=None if imported else now(),
+             recorded_by=event['tool'], source_event=event['id'],
+             status='archived' if c['category'] == '90' else 'active')
+    return c
+
+
+def disposition(e, action):
+    return dict(id=e['id'], digest=digest(e), tool=e['tool'], scope=e['scope'],
+                subject=e['subject'], action=action)
+
+
+def validate_links(cards, new):
+    for ref in new.get('depends_on', []):
+        target, rev = ref.split('@')
+        dep = cards.get(target)
+        if (not dep or dep['scope'] not in (new['scope'], 'global') or dep['id'] == new['id']
+                or dep['status'] != 'active' or dep['category'] == '01' or dep['revision'] != int(rev)):
+            raise ValueError('Missing, cross-scope or stale dependency')
+
+
+def decide(home, eid, action, edit=None):
+    vcs.require_owner(home)
+    flush(home)
+    cards, paths, decisions, events, pending, held = snapshot(home)
+    eid = slug(eid)
+    if eid in decisions:
+        if decisions[eid]['action'] == action:
+            return {'already_decided': eid}
+        raise ValueError('Event already decided')
+    e = events[eid]
+    if e.get('kind') != 'milestone':
+        raise ValueError('Only ordinary milestones here')
+    changes = []
+    if action == 'approve':
+        if eid not in pending:
+            raise ValueError('Held proposal: submit a new, independently verified record')
+        old = cards.get(e.get('target'))
+        if old and old['category'] == '01':
+            raise ValueError('Identity requires a separate signature')
+        if edit:
+            if set(edit) - EDITABLE:
+                raise ValueError('Cannot edit protected metadata')
+        c = as_card(dict(e, **(edit or {})), old)
+        for origin in e.get('derived_from', []):
+            parents = [a for a in cards.values() if a.get('source_event') == origin]
+            if len(parents) != 1 or decisions.get(origin, {}).get('action') != 'approve':
+                raise ValueError('Review original evidence first')
+            parent = parents[0]
+            ref = parent['id'] + '@' + str(parent['revision'])
+            if ref not in c.setdefault('depends_on', []):
+                c['depends_on'].append(ref)
+        if c['id'] in cards and not old:
+            raise ValueError('ID collision')
+        validate_links(cards, c)
+        changes.append(c)
+    if not vcs.published(home, [e]):
+        raise ValueError('Sync the original event before signing')
+    return _write(home, changes, [disposition(e, action)], action, paths)
+
+
+def publish(home, batch, ids):
+    vcs.require_owner(home)
+    cards, paths, decisions, events, _, _ = snapshot(home)
+    selected = weave.selected(home, batch, ids, seal=False)
+    originals = []
+    for item in selected:
+        e = dict(item, kind='import')
+        check(e)
+        if e['id'] in decisions:
+            if decisions[e['id']]['digest'] != digest(e):
+                raise ValueError('Original changed')
+            continue
+        if any(x['scope'] == e['scope'] and x['subject'].casefold() == e['subject'].casefold()
+               for x in list(cards.values()) + list(decisions.values())):
+            raise ValueError('Existing topic: reconcile explicitly instead of importing')
+        if as_card(e, imported=True)['id'] in cards:
+            raise ValueError('Import ID already used')
+        originals.append(e)
+    weave.selected(home, batch, ids)
+    for e in originals:
+        vcs.append(home, e)
+    if originals and not vcs.published(home, originals):
+        raise ValueError('Sync the prepared events, then repeat publish-import')
+    if originals:
+        result = _write(home, [as_card(e, imported=True) for e in originals],
+                        [disposition(e, 'import') for e in originals], 'import', paths, batch)
+    else:
+        result = {'already_imported': ids}
+    weave.finish(home, batch, ids)
+    return result
+
+
+def owner_change(home, action, cid, data=None):
+    cards, paths, *_ = snapshot(home)
+    slug(cid)
+    old = cards.get(cid)
+    if action == 'hide-profile':
+        if not old or old['category'] != '01':
+            raise ValueError('Unknown identity field')
+        c = dict(old, revision=old['revision'] + 1, status='revoked', body='已撤回')
+        return _write(home, [c], [], action, paths)
+    if action == 'profile':
+        if old and old['category'] != '01':
+            raise ValueError('ID already in use')
+        c = dict(title=cid, subject=cid, body=data, category='01', tier='long',
+                 scope='global', created_at=now(), review_due=None)
+    elif action == 'create':
+        if old or set(data) - EDITABLE - {'scope'}:
+            raise ValueError('Duplicate ID or invalid fields')
+        c = {'created_at': now(), 'tier': 'medium', 'subject': data['title'], **data}
+    else:
+        if not old or old['category'] == '01':
+            raise ValueError('Use the separate profile command for identity fields')
+        c = old.copy()
+        if old['status'] in ('revoked', 'missing') and action == 'edit':
+            raise ValueError('Cannot implicitly reactivate this version')
+        if action == 'edit':
+            if not data or set(data) - EDITABLE:
+                raise ValueError('Only editable fields are allowed')
+            c.update(data)
+        if action == 'restore':
+            c = historical(home, data, cid)
+            if c is None:
+                raise ValueError('Historical card missing')
+            if c['scope'] != old['scope'] or c['id'] != cid:
+                raise ValueError('Wrong historical scope')
+    if action in ('edit', 'restore'):
+        c['supersedes'] = cid + '@' + str(old['revision'])
+    c.update(id=cid, revision=old['revision'] + 1 if old else 1, verified_at=now(),
+             status='revoked' if action == 'withdraw' else 'active')
+    if action != 'profile':
+        if c['category'] == '90' and action != 'withdraw':
+            c['status'] = 'archived'
+        if c['category'] == '01':
+            raise ValueError('Separate profile signature required')
+        c['review_due'] = (date.fromisoformat(now()) + timedelta(days=PERIOD[c['tier']])).isoformat()
+        if action != 'withdraw':
+            validate_links(cards, c)
+    return _write(home, [c], [], action, paths)
+
+
+def synchronize(home):
+    # Fetch current policy before sending local proposals. A failed push keeps
+    # the signed local branch, retried by vcs.sync even with an empty queue.
+    result = vcs.sync(home)
+    if any(queue(home).glob('*.json')):
+        flush(home)
+        result = vcs.sync(home)
+    if result['mode'] == 'synced':
+        atomic(home / 'Workspace/last-sync.json',
+               dump({'at': datetime.now(timezone.utc).isoformat(), 'main': result['main']}))
+    return result
+
+
+def apply_markdown(home, cid, raw):
+    """Edit a copy without giving the editor access to the signed checkout."""
+    cards = snapshot(home)[0]
+    old, draft = cards[slug(cid)], parse(raw)
+    immutable = lambda c: {k: v for k, v in c.items() if k not in EDITABLE}
+    if immutable(old) != immutable(draft) or set(old) - set(draft):
+        raise ValueError('Stale draft or protected metadata changed')
+    changes = {k: v for k, v in draft.items() if k in EDITABLE and old.get(k) != v}
+    if not changes:
+        raise ValueError('Empty draft')
+    return owner_change(home, 'edit', cid, changes)
+
+
+def historical(home, oid, cid):
+    if not re.fullmatch('[a-f0-9]{40}', oid) or not vcs._ancestor(home, oid, vcs.head(home)):
+        raise ValueError('Use a full main ancestor commit ID')
+    names = vcs._git(home, 'ls-tree', '-rz', '--name-only', oid).split('\0')
+    matches = [n for n in names if n.endswith('__' + slug(cid) + '.md')]
+    if not matches:
+        return None
+    if len(matches) != 1:
+        raise ValueError('Ambiguous historical record')
+    return parse(vcs._git(home, 'show', oid + ':' + matches[0]))
+
+
+def undo(home, oid, apply=False):
+    """Compensate for a signed batch. Do not revert decisions or device keys."""
+    cards, paths, *_ = snapshot(home)
+    if not re.fullmatch('[a-f0-9]{40}', oid) or not vcs._ancestor(home, oid, vcs.head(home)):
+        raise ValueError('Expected a signed batch on main')
+    logs = vcs._git(home, 'diff-tree', '--no-commit-id', '--name-only', '-r', '-z',
+                    '--diff-filter=A', oid, '--', REVIEWS).strip('\0').split('\0')
+    if len(logs) != 1 or not logs[0]:
+        raise ValueError('Not a card batch')
+    batch = json.loads(vcs._git(home, 'show', oid + ':' + logs[0]).split('\n~~~json\n')[1].split('\n~~~')[0])
+    if not batch['changes'] or batch['action'] in ('profile', 'hide-profile'):
+        raise ValueError('Handle identity or non-card decisions separately')
+    changes = []
+    for item in batch['changes']:
+        cid = item['id']
+        current = cards[cid]
+        if current['revision'] != item['revision'] or current['category'] == '01':
+            raise ValueError('Card has newer edits. Reconcile individually')
+        previous = historical(home, batch['parent'], cid)
+        if previous and previous['status'] == 'active':
+            raise ValueError('Use restore after explicitly checking the earlier version')
+        changes.append(dict(current, status='revoked', revision=current['revision'] + 1,
+                            supersedes=cid + '@' + str(current['revision'])))
+    impacted = {c['id'] for c in changes}
+    while True:
+        affected = {c['id'] for c in cards.values() if any(
+            ref.partition('@')[0] in impacted for ref in c.get('depends_on', []))}
+        if affected <= impacted:
+            break
+        impacted |= affected
+    if not apply:
+        return {'withdraw': [c['id'] for c in changes],
+                'check_dependents': sorted(impacted - {c['id'] for c in changes})}
+    return _write(home, changes, [], 'undo', paths, batch=oid)

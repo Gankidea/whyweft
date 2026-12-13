@@ -1,0 +1,283 @@
+"""Owner-only maintenance. No handler in this module signs main."""
+import hashlib
+import os
+import plistlib
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+from contextlib import closing
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+from . import store, vcs, weave
+from .common import atomic, dump, read, slug
+
+SHANGHAI = ZoneInfo('Asia/Shanghai')
+
+
+def _usage(db, day):
+    path = Path(str(db) + '.usage')
+    if not path.exists():
+        return {}
+    with closing(sqlite3.connect(path)) as conn:
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='uses'").fetchone():
+            return {}
+        return {(cid, revision): (tasks, days) for cid, revision, tasks, days in
+                conn.execute('SELECT id,rev,count(*),count(DISTINCT day) FROM uses '
+                             'WHERE day BETWEEN ? AND ? GROUP BY id,rev',
+                             ((day - timedelta(days=29)).isoformat(), day.isoformat()))}
+
+
+def _review(cards, pending, held, day, uses, single, idle):
+    urgent, routine, quiet = [], [], {}
+    for eid, event in sorted((pending | held).items()):
+        age = (day - date.fromisoformat(event['created_at'])).days
+        flags = []
+        if eid in held:
+            flags.append('隔离待复核')
+        if event.get('conflict'):
+            flags.append('冲突')
+        if age >= 7:
+            flags.append('待审至少七天')
+        verb = '修订' if event.get('target') else '新增'
+        (urgent if flags else routine).append({
+            'id': eid, 'scope': event['scope'], 'tool': event['tool'], 'stage': event['stage'],
+            'sources': len(set(event.get('sources', []))), 'action': '、'.join(flags) or verb})
+    # Invalidate inactive dependencies transitively without recursive traversal.
+    unavailable = set()
+    dependents = {}
+    for cid, card in cards.items():
+        if card['category'] == '01' or card['status'] != 'active':
+            unavailable.add(cid)
+            continue
+        if any(card.get(k) and card[k] <= day.isoformat() for k in ('review_due', 'valid_until')):
+            unavailable.add(cid)
+        for ref in card.get('depends_on', []):
+            dep, rev = ref.rsplit('@', 1)
+            dependents.setdefault(dep, set()).add(cid)
+            if cards.get(dep, {}).get('revision') != int(rev):
+                unavailable.add(cid)
+    stack = list(unavailable)
+    while stack:
+        new = dependents.get(stack.pop(), set()) - unavailable
+        unavailable.update(new)
+        stack.extend(new)
+    for cid, card in sorted(cards.items()):
+        if card['category'] == '01' or card['status'] in ('revoked', 'archived'):
+            continue
+        revision, tier = card['revision'], card['tier']
+        count, days = uses.get((cid, revision), (0, 0))
+        row = {'id': cid, 'revision': revision, 'scope': card['scope'], 'uses': count}
+        if cid in unavailable:
+            if card.get('valid_until') and card['valid_until'] <= day.isoformat():
+                message = '已过期，建议归档'
+            elif card.get('review_due') and card['review_due'] <= day.isoformat():
+                message = '复查到期，请核验证据'
+            else:
+                message = '依赖或来源失效，待复核'
+            urgent.append(dict(row, action=message))
+        elif count >= 3 and days >= 2 and tier != 'long' and card.get('sources'):
+            routine.append(dict(row, action='请核实独立证据后升级至' +
+                                ('中期' if tier == 'short' else '长期')))
+        elif single and count == 0 and tier != 'short':
+            # Only uninterrupted observations on the same revision qualify.
+            key = f'{cid}@{revision}'
+            quiet[key] = idle.get(key, day.isoformat())
+            if (day - date.fromisoformat(quiet[key])).days >= (14 if tier == 'medium' else 60):
+                routine.append(dict(row, action='两轮未用，建议降一级'))
+    return urgent, routine, quiet
+
+
+def _daily(home, day):
+    cards, _, _, events, pending, held = store.snapshot(home)
+    db = store.database(home)
+    uses = _usage(db, day)
+    single = len(vcs._trust(home)['devices']) == 1 and Path(str(db) + '.usage').exists()
+    state = home / 'Workspace/daily.json'
+    last = read(state, {})
+    yesterday = (day - timedelta(days=1)).isoformat()
+    idle = last.get('idle', {}) if last.get('date') in (yesterday, day.isoformat()) else {}
+    urgent, routine, quiet = _review(cards, pending, held, day, uses, single, idle)
+    sources = {e['id']: store.digest(e) for e in events.values() if e['kind'] == 'milestone'}
+    # A daily retry with late events refreshes one report. Keep the original baseline.
+    baseline = last.get('baseline' if last.get('date') == day.isoformat() else 'events', {})
+    new = sum(baseline.get(i) != h for i, h in sources.items())
+    report = home / '00_收件箱' / f'{day}_日结.md'
+    lines = [f'# {day} · Whyweft 日结', '', '## 必须看']
+    for label, rows in (('', urgent), ('## 可批量审核', routine)):
+        if label:
+            lines.extend(['', label])
+        for row in rows:
+            if 'tool' in row:
+                origin = f"{row['tool']} / {row['stage']}，来源 {row['sources']}"
+            else:
+                origin = f"v{row['revision']}，近 30 天有用 {row['uses']} 次"
+            lines.append(f"- {row['scope']} · `{row['id']}` · {row['action']}（{origin}）")
+        if not rows:
+            lines.append('- 无')
+    imports = []
+    for manifest in sorted((home / 'Workspace/First-Weave').glob('*/manifest.json')):
+        try:
+            doc = weave._load(home, manifest.parent.name)
+            if doc['state'] in ('open', 'prepared'):
+                imports.append(f"- `{doc['batch']}` · 候选 {len(weave._cards(doc))} 条，待本人核对")
+        except (ValueError, OSError, KeyError, TypeError):
+            imports.append('- 导入清单异常，请检查本机暂存区')
+    if imports:
+        lines.extend(['', '## 首次导入（仅本机）', *imports])
+    lines.extend(['', '## 仅统计', f'- 本轮新增 {new} 条小结' if new else '- 未收到新小结',
+                  f'- 待审 {len(pending)}，隔离 {len(held)}',
+                  '- 使用覆盖仅本机' if single else '- 使用覆盖未知，不按低频降级',
+                  f'- 主线 `{vcs.head(home)}`', ''])
+    text = '\n'.join(lines)
+    if report.is_symlink():
+        raise ValueError('Unsafe report location')
+    if not report.exists() or report.read_text() != text:
+        atomic(report, text)
+    # Report is durable before advancing the checkpoint. A crash only replays an overwrite.
+    atomic(state, dump({'date': day.isoformat(), 'events': sources, 'baseline': baseline,
+                        'idle': quiet, 'report': report.name}))
+    return {'report': report.name, 'new': new, 'urgent': len(urgent), 'routine': len(routine)}
+
+
+def _asset(home, args):
+    key = slug(args.id)
+    index = home / 'Workspace/links' / (key + '.json')
+    if index.parent.is_symlink():
+        raise ValueError('Unsafe mapping location')
+    old = read(index)
+    if args.bind:
+        if old and not args.replace:
+            raise ValueError('Existing asset. Check it first, then use --replace to rebind')
+        source = args.file.expanduser().absolute()
+    elif old:
+        source = Path(old['path'])
+    else:
+        return {'id': key, 'status': 'unmapped'}
+    if source.is_symlink() or source.resolve().is_relative_to(home.resolve()):
+        raise ValueError('Only external regular asset files are permitted')
+    if not source.is_file():
+        if args.bind:
+            raise ValueError('Asset missing')
+        return {'id': key, 'status': 'missing'}
+    if source.stat().st_nlink != 1:
+        raise ValueError('Refusing hard-linked assets')
+    with source.open('rb') as stream:
+        digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+    if args.bind:
+        if old and old['sha256'] != digest:
+            raise ValueError('Different content requires a new asset ID')
+        atomic(index, dump({'path': str(source.resolve()), 'sha256': digest}))
+        return {'id': key, 'status': 'linked'}
+    return {'id': key, 'status': 'ok' if digest == old['sha256'] else 'mismatch'}
+
+
+def _backup(home, recipient):
+    """Stream a verified bundle into CMS. No plaintext backup on disk."""
+    vcs.verify(home)
+    cert = recipient.expanduser().resolve(strict=True)
+    if not cert.is_file() or cert.is_relative_to(home.resolve()):
+        raise ValueError('Expected an external public recipient certificate')
+    trust = vcs._trust(home)
+    refs = ['refs/heads/main']
+    for name, oid in vcs._heads(home).items():
+        m = vcs.BRANCH.fullmatch(name)
+        if m and vcs._branch(trust, m[1]) == name:
+            vcs._check_branch(home, vcs._state(home), trust, m[1], oid)
+            refs.append('refs/heads/' + name)
+    folder = home / 'Backups'
+    if folder.is_symlink():
+        raise ValueError('Invalid backup location')
+    folder.mkdir(mode=0o700, exist_ok=True)
+    name = datetime.now(SHANGHAI).strftime('%Y%m%dT%H%M%S%f') + '.bundle.cms'
+    env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+    env.update(GIT_NO_REPLACE_OBJECTS='1', GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1')
+    with tempfile.TemporaryDirectory(dir=folder) as tmp:
+        output = Path(tmp) / name
+        with subprocess.Popen(['git', '-C', str(home / 'Brain'), '-c', 'core.hooksPath=/dev/null',
+                               'bundle', 'create', '-q', '-', *refs],
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env) as proc:
+            try:
+                with proc.stdout:
+                    result = subprocess.run(['openssl', 'cms', '-encrypt', '-binary', '-outform',
+                                             'DER', '-aes-256-gcm', '-out', str(output), str(cert)],
+                                            stdin=proc.stdout, stderr=subprocess.DEVNULL, timeout=300)
+                if proc.wait(timeout=30) or result.returncode or not output.stat().st_size:
+                    raise ValueError('Encrypted bundle failed; check OpenSSL CMS and recipient')
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+        output.chmod(0o600)
+        os.replace(output, folder / name)
+    return {'backup': name, 'head': vcs.head(home)}
+
+
+def _window(clock):
+    local = clock.astimezone(SHANGHAI)
+    return (local - timedelta(hours=23, minutes=30)).date()
+
+
+def _tick(home, args):
+    day = _window(datetime.now(SHANGHAI))
+    if args.recipient and not args.leader:
+        raise ValueError('Only the designated leader can schedule backups')
+    result = {}
+    try:
+        result['sync'] = store.synchronize(home)
+    except (ValueError, OSError, subprocess.SubprocessError):
+        result['sync'] = {'mode': 'failed'}
+    if args.leader:
+        if read(home / 'Workspace/schedule-date.json', '') < day.isoformat():
+            # Catch up all unseen events in one current-day reconciliation.
+            result['daily'] = _daily(home, datetime.now(SHANGHAI).date())
+            atomic(home / 'Workspace/schedule-date.json', dump(day.isoformat()))
+        if args.recipient and read(home / 'Workspace/backup-date.json', '') < day.isoformat():
+            result.update(_backup(home, args.recipient))
+            atomic(home / 'Workspace/backup-date.json', dump(day.isoformat()))
+    if result['sync']['mode'] == 'failed':
+        raise ValueError('Synchronization failed. Local review and backup run independently; retry next tick.')
+    return result
+
+
+def _schedule(home, args):
+    vcs.verify(home)
+    opts = [sys.executable, '-m', 'whyweft', '--home', str(home.resolve()), 'tick']
+    if args.leader:
+        opts.append('--leader')
+    if args.recipient:
+        if not args.leader:
+            raise ValueError('Only the designated leader can schedule backups')
+        opts.extend(['--recipient', str(args.recipient.expanduser().resolve(strict=True))])
+    label = 'local.whyweft.' + store.digest(str(home.resolve()))[:12]
+    path = home / 'Workspace' / (label + '.plist')
+    dirs = sorted({str(Path(shutil.which(name)).parent) for name in ('git', 'openssl', 'ssh-keygen', 'gh')
+                   if shutil.which(name)})
+    config = {'Label': label, 'ProgramArguments': opts, 'RunAtLoad': True, 'StartInterval': 300,
+              'WorkingDirectory': str(Path(__file__).resolve().parent.parent),
+              'EnvironmentVariables': {'PYTHONNOUSERSITE': '1', 'PYTHONDONTWRITEBYTECODE': '1', 'PATH': ':'.join(dirs + ['/usr/bin', '/bin'])}}
+    atomic(path, plistlib.dumps(config).decode())
+    return {'plist': str(path), 'installed': False}
+
+
+def commands(subparsers):
+    p = subparsers.add_parser('daily', help='Reconcile locally without approving proposals')
+    p.set_defaults(handler=lambda h, a: _daily(h, datetime.now(SHANGHAI).date()))
+    for name, func in [('schedule', _schedule), ('tick', _tick)]:
+        p = subparsers.add_parser(name, help='Generate a launchd plist' if name == 'schedule'
+                                  else 'Synchronize and catch up due work')
+        p.add_argument('--leader', action='store_true')
+        p.add_argument('--recipient', type=Path)
+        p.set_defaults(handler=func)
+    p = subparsers.add_parser('backup', help='Encrypt selected Git refs to a CMS recipient')
+    p.add_argument('recipient', type=Path)
+    p.set_defaults(handler=lambda h, a: _backup(h, a.recipient))
+    for command in ('link-asset', 'check-asset'):
+        p = subparsers.add_parser(command)
+        p.add_argument('id')
+        if command == 'link-asset':
+            p.add_argument('file', type=Path)
+            p.add_argument('--replace', action='store_true')
+        p.set_defaults(handler=_asset, bind=command == 'link-asset')

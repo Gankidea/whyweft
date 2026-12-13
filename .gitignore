@@ -1,0 +1,20 @@
+# Publish only source, tests and the listed public documentation.
+/*
+!/.gitignore
+!/demo.py
+!/benchmark.py
+!/Whyweft.command
+!/README.md
+!/GETTING-STARTED.md
+!/IMPORT.md
+!/SYNC.md
+!/AGENT-GUIDE.md
+!/MAINTENANCE.md
+!/VERIFICATION.md
+!/benchmark-run.jsonl
+!/tests/
+!/whyweft/
+tests/*
+whyweft/*
+!/tests/*.py
+!/whyweft/*.py
