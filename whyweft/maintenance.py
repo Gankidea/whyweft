@@ -13,6 +13,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from . import store, vcs, weave
+from .layout import CATS
 from .common import atomic, dump, read, slug
 
 SHANGHAI = ZoneInfo('Asia/Shanghai')
@@ -91,8 +92,42 @@ def _review(cards, pending, held, day, uses, single, idle):
     return urgent, routine, quiet
 
 
+def _catalog(home, day, cards, paths):
+    """Owner-only file navigation. Never send titles to Git or assistant APIs."""
+    path = home / '记忆目录.md'
+    marker = '<!-- Whyweft local catalog -->'
+    if path.is_symlink():
+        return
+    old = path.read_text() if path.exists() else ''
+    if path.exists() and not old.startswith(marker):
+        return
+    groups = {}
+    for cid, card in cards.items():
+        if card['status'] != 'active' or card['category'] == '01':
+            continue
+        scope = card['scope']
+        title = card['title'].replace('\\', '＼').replace('[', '［').replace(']', '］')
+        title = title.replace('<', '＜').replace('>', '＞').replace('!', '！')
+        target = paths[cid].relative_to(home).as_posix()
+        due = card['review_due']
+        groups.setdefault(scope, []).append(
+            f"- {CATS[card['category']]} · [{title}]({target}) · v{card['revision']} · {due} 复核")
+    lines = [marker, '# 我的记忆目录', '',
+             f'{day} 日结生成，手动修改会被下次日结覆盖。只列正式卡片，不含身份与待审内容。'
+             '到期或依赖失效时，以接口实时可用性为准。']
+    if not groups:
+        lines.extend(['', '尚无正式卡片。首次导入候选和日常提案的数量见 00_收件箱 的日结。'])
+    for scope in sorted(groups, key=lambda x: (x != 'global', x)):
+        name = '全局共享' if scope == 'global' else '项目 ' + scope
+        lines.extend(['', f'## {name}（{len(groups[scope])} 条）', '', *sorted(groups[scope])])
+    text = '\n'.join(lines) + '\n'
+    if text != old:
+        atomic(path, text)
+
+
 def _daily(home, day):
-    cards, _, _, events, pending, held = store.snapshot(home)
+    cards, paths, _, events, pending, held = store.snapshot(home)
+    _catalog(home, day, cards, paths)
     db = store.database(home)
     uses = _usage(db, day)
     single = len(vcs._trust(home)['devices']) == 1 and Path(str(db) + '.usage').exists()

@@ -194,6 +194,20 @@ class Workflow(unittest.TestCase):
         self.assertEqual(len(self.call('search',text='回调')['approved']),1)
 
 
+    def test_global_directory_is_bounded_and_not_a_profile(self):
+        from whyweft import search
+        docs = [dict(id='g'+str(i),category='05',revision=1,scope='global',title='标题'*35,
+                     created_at=store.now(),body='全文不得出现在目录',tier='long') for i in range(32)]
+        db=self.root/'fake.sqlite'
+        search.rebuild(db,docs)
+        with patch.object(store,'database',return_value=db), patch.object(api,'read',return_value={'conflicts':[]}):
+            result=self.call()
+        self.assertTrue(result['global_index_truncated'])
+        self.assertTrue(result['global_index'])
+        self.assertNotIn('全文',dump(result['global_index']))
+        self.assertLessEqual(len(dump(result).encode()),6144)
+        self.assertFalse(result['profile'])
+
     def test_open_includes_approved_and_only_milestones_are_accepted(self):
         self.create()
         self.create('other', scope='elsewhere', body='OUT_OF_SCOPE')

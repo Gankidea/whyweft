@@ -40,7 +40,7 @@ def call(home, tool, scope, action, data, profile=()):
         if start < 0:
             raise ValueError('Invalid offset')
         piece = clip(item['body'][start:], 2048)
-        return dict(id=item['id'], revision=item['revision'], body=piece,
+        return dict(id=item['id'], scope=item['scope'], revision=item['revision'], body=piece,
                     status='未核实' if item.get('pending') else '已审核',
                     tool=item.get('tool'), sources=item.get('sources', [])[:2],
                     next=start+len(piece) if start+len(piece)<len(item['body']) else None)
@@ -55,7 +55,7 @@ def call(home, tool, scope, action, data, profile=()):
             raise ValueError('Oversize route')
         result['route'] = route
         result['profile'] = {}
-        if profile:
+        if profile and not data.get('global_only'):
             cards = store.records(home)[0]
             for i in profile:
                 c = cards.get(i)
@@ -67,32 +67,47 @@ def call(home, tool, scope, action, data, profile=()):
     category = data.get('category')
     if category and (category not in CATS or category in ('01','99')):
         raise ValueError('Invalid category')
+    shared_only = data.get('global_only') is True
     for channel, budget in [('pending', 1024), ('approved', 2048)]:
         pending = channel == 'pending'
-        if action != "open" and not pending and not text and not data.get('symbol') and not category:
+        if shared_only and pending:
             continue
         seen = set()
-        for c in search.query(db, scope, text, pending=pending, limit=24,
+        for c in search.query(db, 'global' if shared_only else scope, text, pending=pending,
+                              limit=24, briefing=action == 'open',
                               symbol=data.get('symbol'), category=category):
             group = (c.get('task'), c['subject']) if pending else c['id']
             if group in seen:
                 continue
             seen.add(group)
-            row = {k: c[k] for k in ('id', 'category', 'revision', 'title', 'reason', 'created_at')}
+            row = {k: c[k] for k in ('id', 'scope', 'category', 'revision', 'title', 'reason', 'created_at')}
             row['summary'] = clip(c['body'], 180)
             row['sources'] = c.get('sources', [])[:1]
             if pending:
                 row.update(status='未核实', tool=c['tool'], conflict=c['conflict'],
                            target=c.get('target'), base=c.get('base'))
-            if pending and len(dump([row]).encode()) > budget:
+            if len(dump([row]).encode()) > 1024:
                 row['summary'] = ''
                 row['title'] = clip(row['title'], 96)
-                row['sources'] = ['详见原提案']
+                row['sources'] = ['详见原文']
             if len(dump(result[channel]+[row]).encode()) <= budget:
                 result[channel].append(row)
             if len(result[channel]) == (3 if pending else 5):
                 break
     if not result['approved']:
         result['notice'] = '暂无有效结论'
-    result['conflicts'] = sum(s == scope for s, _, _ in read(db.with_name('search.json'))['conflicts'])
+    result['conflicts'] = 0 if shared_only else sum(
+        s == scope for s, _, _ in read(db.with_name('search.json'))['conflicts'])
+    if action == 'open':
+        result['project_scope'] = scope
+        result['global_index'] = []
+        result['global_index_truncated'] = False
+        # Make shared knowledge discoverable without sending full bodies or any drafts.
+        for doc in search.query(db, 'global', '', limit=25):
+            entry = {k: doc[k] for k in ('id', 'title', 'revision')}
+            result['global_index'].append(entry)
+            if len(result['global_index']) > 24 or len(dump(result).encode()) > 6144:
+                result['global_index'].pop()
+                result['global_index_truncated'] = True
+                break
     return result

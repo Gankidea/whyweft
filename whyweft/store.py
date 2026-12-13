@@ -237,12 +237,23 @@ def database(home, force=False):
     db = home / 'Workspace/search.sqlite'
     marker = home / 'Workspace/search.json'
     vcs.verify(home)
-    stamp = digest([vcs.stamp(home), sorted(p.name for p in queue(home).glob('*.json'))])
+    aliases = read(home / 'Workspace/search-aliases.json', {})
+    stamp = digest([vcs.stamp(home), sorted(p.name for p in queue(home).glob('*.json')), aliases])
     old = read(marker, {})
     if not force and db.exists() and old.get('stamp') == stamp:
         return db
     cards, _, decisions, events, pending, _ = snapshot(home)
     docs = {i: c for i, c in cards.items() if c['category'] != '01'}
+    # Local vocabulary affects only approved global search projections, never source cards.
+    if not isinstance(aliases, dict):
+        raise ValueError('Invalid search aliases')
+    for i, card in docs.items():
+        if card['scope'] == 'global' and card['subject'] in aliases:
+            extra = aliases[card['subject']]
+            if (not isinstance(extra, list) or len(extra) > 24 or
+                    any(not isinstance(t, str) or not 0 < len(t) <= 64 for t in extra)):
+                raise ValueError('Invalid search aliases')
+            docs[i] = dict(card, tags=card.get('tags', []) + [safe(t) for t in extra])
     docs.update(pending)
     hashes = {i: digest(c) for i, c in docs.items()}
     hashes_file = home / 'Workspace/search.hashes'

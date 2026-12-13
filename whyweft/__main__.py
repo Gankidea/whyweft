@@ -21,6 +21,7 @@ def cli():
     init.add_argument('--device', required=True)
     for cmd in ('status', 'sync', 'reindex'):
         sub.add_parser(cmd)
+    sub.add_parser('review-queue', help='Owner-only compact list of pending proposals')
     review = sub.add_parser('review', help='Owner-only queue and evidence')
     review.add_argument('--scope')
     review.add_argument('--show', action='store_true')
@@ -74,6 +75,12 @@ def run(h, a):
     if cmd == 'reindex':
         store.database(h, force=True)
         return {'rebuilt': True, 'main': vcs.head(h)}
+    if cmd == 'review-queue':
+        _, _, _, _, pending, _ = store.snapshot(h)
+        return {'pending': [dict(id=e['id'], tool=e['tool'], scope=e['scope'],
+                                 stage=e.get('stage'), title=e['title'],
+                                 created_at=e['created_at'])
+                            for e in sorted(pending.values(), key=lambda e: e['created_at'])]}
     if cmd in ('status', 'review', 'show'):
         cards, paths, decisions, events, pending, held = store.snapshot(h)
         if cmd == 'show':

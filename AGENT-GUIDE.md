@@ -82,3 +82,61 @@ python3 -m whyweft client --credential "$RUN/workbuddy/demo.key" search '{"text"
 2. 按上文用 client open 确认代理响应。若拒绝请求，核对代理路径、文件权限、凭证到期时间和最近同步时间。
 3. 打开新的项目会话，让 Codex 调用 open，再通过一条脱敏测试结果验证 submit 和同项目读回。确认出现“未核实”且另一项目不可见。接口可用和会话自动调用需要分别验证。
 4. 停用时先 revoke-grant，再移除本项目的 whyweft 配置和指引。停止自己启动的代理，并按[维护手册](MAINTENANCE.md)卸载已加载的定时任务。保留个人库、签名密钥和备份。升级时先在隔离目录验证新版演示，再更新客户端和后台进程的源码路径并重启。
+
+## 只查全局记忆
+
+已授权的项目默认可读该项目正式记录、全局正式记录和本项目待审摘要。无关键词的 open 为全局和项目分别预留位置。结果中的 scope 标识归属。search 可传 `{"global_only":true,"text":"沟通"}`，只返回有效的全局正式记录，不会授权切换到另一项目。省略关键词时返回有长度限制的摘要，调用 read 取得指定版本。工具清单仍是旧版时重启 MCP 客户端。
+
+### 验证全局读取
+
+先用 `open({})` 检查 `project_scope` 和 `global_index`。目录最多 24 条，开场响应最多 6 KiB。若 `global_index_truncated` 为真，按关键词继续查。用 `search({"global_only":true})` 浏览全局正式摘要，按返回的 id 和 revision 调用 read 核实正文。空搜索结果只代表此查询没有可见命中。旧客户端缺少字段时，重新连接已配置的 MCP 服务。
+
+运行 `python3 -m whyweft client --credential "$MY_CREDENTIAL" check` 能用自己的凭证核对开场、全局搜索及一条正式记录的版本与正文。输出省略内容。状态 `no_visible_global` 表示连接成功但没有可见全局记录。命令行成功仍需在宿主中实测 MCP。
+
+连续中文短语无完整命中时会尝试匹配多个词组。精确 symbol 搜索保持原有规则。本人可在本机 Workspace/search-aliases.json 中为全局主题设置检索别名，例如 `{"planning/review":["方案评审"]}`。每个主题最多 24 个短语，每个最多 64 字符。只使用可共享的词。更改或移除文件后下次查询自动更新索引，源卡片和签名保持原样。
+
+### Claude Code 首轮简报
+
+从已经绑定的项目目录运行 `claude mcp get whyweft` 检查连接。Local 作用域按项目路径生效。Claude Code 支持[按需发现 MCP 工具](https://code.claude.com/docs/en/mcp#scale-with-mcp-tool-search)，Whyweft 对 open 声明了优先加载。若首轮没有简报且看不到工具，可先用 ToolSearch 搜索 whyweft。
+
+需要自动开场时，将下列配置合并到本项目的 `.claude/settings.local.json`，保留已有钩子。首次启动时 [SessionStart 早于 MCP 就绪](https://code.claude.com/docs/en/hooks#events-that-fire-before-mcp-servers-are-available)，此处使用 UserPromptSubmit。仅在信任的项目内启用，开场简报会进入模型上下文。钩子不传用户问题，不返回个人画像、来源或待审正文。
+
+```json
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "mcp_tool",
+            "server": "whyweft",
+            "tool": "open",
+            "input": { "claude_session": "${session_id}" },
+            "timeout": 8
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+每次提交消息都会触发钩子。同一 MCP 进程会记住上一次成功开场的会话标识，连续同会话只在首次读取并注入简报。进程重连或会话切换后可能重新注入。需要刷新时直接调用 `open({})`。普通工具调用无需传 claude_session。验收时在新会话发送普通项目问题，核对首个请求的钩子上下文，不能仅凭 Connected 判定自动读取。
+
+## V1.3 · 跨项目全局接入
+
+凭证新增 `global_access` 与 `scopes` 字段。代理按调用方工作目录解析范围：目录命中已注册且已授权的项目时使用该项目范围；否则凭证允许全局时回退为全局只读加全局提案；旧凭证行为不变。项目专属记忆不会因全局访问而跨项目可见。
+
+本人管理命令：
+
+```sh
+ww project add <scope> <目录>     # 注册项目目录
+ww project list / remove
+ww grant-policy <授权ID> --global on|off --scopes a b   # 原地调整，不换凭证
+ww grant <tool> global --write --global ...             # personal agent 全局凭证
+ww review-queue                   # 本人只读查看待审队列
+```
+
+CLI 包装器与 MCP 动作对齐：check、open、search、read、submit、mark、suggest。写入仍由凭证 write 位与内容过滤约束，审批与签名不属于任何工具凭证。
+
+personal agent 审核助手 `~/.whyweft-run/bin/whyweft-review`：`list` 只读列出待审；`approve <ID>...` 经钥匙串口令解锁本人密钥短时签名后逐条批准并同步。仅在本人明确下达审核指令后调用 approve。

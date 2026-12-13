@@ -87,6 +87,19 @@ class SearchTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.ids("a"*513)
 
+    def test_separated_chinese_words_and_no_partial_single_pair_guess(self):
+        search.rebuild(self.db, [
+            card("resume", title="长任务的进度与续接", body="使用检查点", scope="global"),
+            card("plan", title="方案风险审核", body="流程分段"),
+            card("other", title="任务续接", scope="private"),
+            card("expired", title="任务续接", review_due=TODAY),
+            card("wrong", title="任务", body="不相关")])
+        self.assertEqual(self.ids("任务续接"), ["resume"])
+        self.assertEqual(self.ids("方案审核"), ["plan"])
+        self.assertEqual(self.ids("任务缴费"), [])
+        self.assertEqual(self.ids(symbol="任务续接"), [])
+        self.assertEqual(self.ids("任务续接", category="05"), [])
+
     def test_rank_complete_before_frequent_partial_and_no_guess(self):
         search.rebuild(self.db, [card("full", title="缓存 迁移", verified_at="2026-11-01"),
                                  card("partial", title="缓存")])
@@ -142,6 +155,16 @@ class SearchTests(unittest.TestCase):
         search.rebuild(self.db, [card("a", pending=True), card("b", pending=True,
                                   created_at="2026-12-12", conflict=True)])
         self.assertEqual(self.ids(pending=True, limit=1), ["b"])
+
+    def test_briefing_reserves_both_scopes_before_limit(self):
+        docs = [card(f"new{i}") for i in range(40)] + [
+            card("shared", scope="global", created_at="2026-12-01", category="05"),
+            card("draft", scope="global", pending=True)]
+        search.rebuild(self.db, docs)
+        result = self.ids(briefing=True, limit=2)
+        self.assertIn("shared", result)
+        self.assertIn("new0", result)
+        self.assertEqual(self.ids("回滚", limit=2), ["new0", "new1"])
 
 
 if __name__ == "__main__":

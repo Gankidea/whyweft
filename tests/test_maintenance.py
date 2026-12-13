@@ -128,6 +128,29 @@ class TestMaintenance(unittest.TestCase):
         self.assertNotIn('secret_topic', text)
         self.assertNotIn('private_body', text)
 
+    def test_local_catalog_separates_scopes_and_omits_sensitive_or_unapproved_content(self):
+        store.owner_change(self.h, 'profile', 'intro', 'private profile')
+        for scope in ['global', 'demo']:
+            store.owner_change(self.h, 'create', 'c_'+scope,
+                               dict(scope=scope, category='05', title='title_'+scope, body='body'))
+        store.submit(self.h, 'codex', 'demo',
+                     dict(task='check', stage='test', title='pending title', body='pending content'))
+        self.call('daily')
+        catalog = self.h/'记忆目录.md'
+        text = catalog.read_text()
+        self.assertIn('title_global', text)
+        self.assertIn('title_demo', text)
+        self.assertNotIn('private profile', text)
+        self.assertNotIn('pending title', text)
+        self.assertNotIn('body', text)
+        self.assertEqual(text.count('](Brain/'), 2)
+        store.owner_change(self.h, 'withdraw', 'c_demo')
+        self.call('daily')
+        self.assertNotIn('title_demo', catalog.read_text())
+        catalog.write_text('owner notes')
+        self.call('daily')
+        self.assertEqual(catalog.read_text(), 'owner notes')
+
     def test_encrypted_bundle(self):
         if not subprocess.check_output(['openssl', 'version']).startswith(b'OpenSSL '):
             self.skipTest('OpenSSL with AES-GCM CMS required')

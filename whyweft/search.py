@@ -229,7 +229,7 @@ def _candidates(conn, scopes, pending, day, units, subject, bound, exact, catego
             """, (match, *params, bound))
 
 
-def query(db, scope, text, *, limit=5, pending=False, today=None, symbol=None, category=None):
+def query(db, scope, text, *, limit=5, pending=False, today=None, symbol=None, category=None, briefing=False):
     """Return bounded candidates with authority checked before scoring."""
     if not 1 <= limit <= 100:
         raise ValueError("limit must be between 1 and 100")
@@ -244,6 +244,7 @@ def query(db, scope, text, *, limit=5, pending=False, today=None, symbol=None, c
     exact = re.compile(r"(?<!\w)" + re.escape(symbol) + r"(?!\w)") if symbol else None
     scopes = [scope] if pending or scope == "global" else [scope, "global"]
     candidates, memo = {}, {}
+    fallback = False
     with closing(sqlite3.connect(db)) as conn:
         conn.execute("BEGIN")
         if exact:
@@ -259,6 +260,17 @@ def query(db, scope, text, *, limit=5, pending=False, today=None, symbol=None, c
                 continue
             if _valid(conn, doc, day, memo):
                 candidates[doc["id"]] = doc
+        # A single unsegmented Chinese phrase may span separate words in a title.
+        # Only retry failed full phrases. Keep all SQL and dependency checks in force.
+        if (not candidates and not symbol and 4 <= len(subject) <= 24
+                and re.fullmatch(_HAN + "+", subject)):
+            fallback = True
+            units = list(dict.fromkeys(subject[i:i+2] for i in range(len(subject)-1)))
+            for (data,) in _candidates(conn, scopes, pending, day, units, subject,
+                                       max(80, limit*2), None, category):
+                doc = json.loads(data)
+                if doc["id"] not in candidates and _valid(conn, doc, day, memo):
+                    candidates[doc["id"]] = doc
         uses = _counts(conn, db, now, list(candidates)) if candidates else {}
 
     ranked = []
@@ -269,6 +281,12 @@ def query(db, scope, text, *, limit=5, pending=False, today=None, symbol=None, c
         hits = sum(bool(w) for w in weights)
         if units and not hits:
             continue
+        if fallback:
+            matched = {w for w, weight in zip(units, weights) if weight}
+            offsets = [i for i in range(len(subject)-1) if subject[i:i+2] in matched]
+            covered = set(offsets) | {i+1 for i in offsets}
+            if hits < 2 or len(covered) < max(4, (len(subject)+1)//2):
+                continue
         verified = doc.get("verified_at") or doc.get("created_at")
         age = max(0, (now - _date(verified)).days) if verified else 99999
         similarity = sum(weights) / (3 * len(units)) if units else 0
@@ -279,6 +297,8 @@ def query(db, scope, text, *, limit=5, pending=False, today=None, symbol=None, c
         if units:
             match = subject == _norm(doc.get("subject", ""))
             doc["reason"] = f"命中 {hits}/{len(units)}，距核验或记录 {age} 天，近期引用 {uses.get(key, 0)} 次"
+            if fallback:
+                doc["reason"] = "中文分词匹配，" + doc["reason"]
             order = (-match, -hits, -score, key)
         else:
             doc["reason"] = "未决冲突" if doc.get("conflict") else "最近记录"
@@ -286,4 +306,10 @@ def query(db, scope, text, *, limit=5, pending=False, today=None, symbol=None, c
             order = (-bool(doc.get("conflict")), tuple(-ord(ch) for ch in recorded), key)
         ranked.append((order, doc))
     ranked.sort(key=lambda p: p[0])
+    if briefing and not units and not pending and scope != "global":
+        # Reserve space before truncation so a busy project cannot hide all shared guidance.
+        shared = [r for r in ranked if r[1]["scope"] == "global"]
+        local = [r for r in ranked if r[1]["scope"] == scope]
+        shared.sort(key=lambda r: r[1]["category"] != "05")
+        ranked = local[:1] + shared[:1] + local[1:2] + shared[1:2] + local[2:] + shared[2:]
     return [doc for _, doc in ranked[:limit]]
