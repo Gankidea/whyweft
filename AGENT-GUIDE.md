@@ -141,6 +141,18 @@ CLI 包装器与 MCP 动作对齐：check、open、search、read、submit、mark
 
 personal agent 审核助手 `~/.whyweft-run/bin/whyweft-review`：`list` 只读列出待审；`approve <ID>...` 经钥匙串口令解锁本人密钥短时签名后逐条批准并同步。仅在本人明确下达审核指令后调用 approve。
 
+### 远程审核桥（personal agent 在另一台设备）
+
+personal agent 跑在独立设备、拿不到本机凭证时，用私有仓库的 `bridge` 分支做消息通道，无需开放网络端口：
+
+- `queue.json`　本机定时刷新，待审索引，每条含 `summary` 正文预览。
+- `proposals/<id>.json`　提案全文，含 `body`、`category`、`tier`、`sources`、`conflict`。
+- `inbox/<id>.json`　personal agent 在本人下令后写入的批准命令 `{"action":"approve","ids":[...]}`。
+- `outbox/<id>.json`　本机执行结果，`approved` 或 `error` 附原因。
+
+本机桥接器只接受 approve、只处理真实待审 ID，签名走钥匙串短时解锁。能写该私有仓库者即可发命令，这是信任边界；停用桥接器即收回。Mac 离线时命令排队，上线后执行。
+
+
 ## V1.4 · 单一配置源与一键重接
 
 协议权威版本在 `layout.PROTOCOL`，经 MCP `instructions` 下发；`layout.ROUTE` 是写入
