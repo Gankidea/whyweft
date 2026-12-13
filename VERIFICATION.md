@@ -1,6 +1,22 @@
 # Whyweft 本地验收记录
 
-2026-12-13 · macOS arm64 · Python 3.14.3 · SQLite 3.53.0
+## 2026-12-14 · 公开源码复验
+
+在 macOS arm64、Python 3.14.3、SQLite 3.53.0、Git 2.54.0 上，对 [589d79c](https://github.com/Gankidea/whyweft/commit/589d79cbcc9b80a2a3bf449ed0015c6ce448ecdd) 的干净源码副本执行以下命令。72 项通过，无跳过。另从公开仓库克隆运行演示，确认两份摘要合为一条、跨项目不可见、签署产生 v2、恢复产生 v3，最后生成日结。
+
+```sh
+PYTHONPATH="$PWD" python3 -B -m unittest discover -v
+python3 demo.py
+```
+
+- [本机代理](tests/test_bridge.py)与[跨项目授权](tests/test_v13.py)使用临时套接字。普通 global 查询可见同范围待审，限定全局查询只返回已审核结果。
+- [批量审核测试](tests/test_end_to_end.py)使用本机裸仓库，逐条签署和同步。它没有运行手机端或外部桥。
+- [检索样本](tests/test_retrieval_budget.py)含预设别名，不能外推为自然语言准确率。已观察到大量依赖失效的候选排在有效记录前时，列表可能漏掉仍可按 ID 和版本读取的记录。
+- [宿主测试](tests/test_hosts.py)核对文件处理，不代表五个真实客户端都会自动开场。
+
+## 2026-12-13 · 历史基线
+
+macOS arm64 · Python 3.14.3 · SQLite 3.53.0
 
 在隔离目录运行 `python3 -B -m unittest discover -v`。48 项全部通过，耗时 54.528 秒，无跳过。全程使用合成内容、临时 Git 仓库和一次性密钥。涉及本机 Unix 套接字的用例在允许创建套接字的环境运行。
 

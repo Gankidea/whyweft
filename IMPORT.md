@@ -1,11 +1,11 @@
 # First Weave · 首次合并
 
-使用已初始化的库和本人终端。先按账号、项目和时间范围挑选来源。不要把整个配置目录、会话数据库、ZIP、原始对话、身份文件或云端凭据交给导入器。首次导入不会改写原工具。将选定的导出摘要暂存在库外、其他 Agent 无权访问的本机目录中。
+以下示例沿用[建库指南](GETTING-STARTED.md)的命令行目录。使用启动器或自选目录时，请改为实际路径。先按账号、项目和时间范围挑选来源。不要把整个配置目录、会话数据库、ZIP、原始对话、身份文件或云端凭据交给导入器。首次导入不会改写原工具。将选定的导出摘要暂存在库外、其他 Agent 无权访问的本机目录中。
 
 ## 1　识别来源
 
 ```sh
-python3 -m whyweft --home "$HOME/Documents/Whyweft" discover
+python3 -m whyweft --home "$HOME/WhyweftLocal" discover
 ```
 
 该命令只检查当前账号下六款工具的常见目录和文件是否存在。它不会打开正文。空目录或未找到入口不能证明不存在历史，可能还有其他账号、配置和未开放的存储。当前版本没有自动遍历对话或批量启动各 Agent 的权限。
@@ -32,7 +32,7 @@ python3 -m whyweft --home "$HOME/Documents/Whyweft" discover
 ```
 
 ```sh
-ww() { python3 -m whyweft --home "$HOME/Documents/Whyweft" "$@"; }
+ww() { python3 -m whyweft --home "$HOME/WhyweftLocal" "$@"; }
 ww stage-import orders-v1 --scope orders --tool codex orders.jsonl
 ww review-import orders-v1
 ww review-import orders-v1 --show
@@ -60,7 +60,7 @@ ww publish-import orders-v1 "$ID1" "$ID2"
 在本人控制的空白位置生成六个独立的 REQUEST.md。以下日期必须按所选历史范围调整。
 
 ~~~sh
-VAULT="$HOME/Documents/Whyweft"
+VAULT="$HOME/WhyweftLocal"
 ww() { python3 -m whyweft --home "$VAULT" "$@"; }
 OUT="$HOME/whyweft-orders-exchange"
 ww first-weave orders-01 --scope orders --since 2024-01-01 --output "$OUT"
