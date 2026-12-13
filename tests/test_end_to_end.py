@@ -194,6 +194,29 @@ class Workflow(unittest.TestCase):
         self.assertEqual(len(self.call('search',text='回调')['approved']),1)
 
 
+    def test_batch_approve_requires_sync_between_each(self):
+        remote = self.root/'batch.git'
+        subprocess.run(['git','init','-q','--bare',str(remote)],check=True)
+        self.cli('remote',str(remote))
+        self.cli('sync')
+        ids = []
+        for i in range(3):
+            work = dict(self.work, task='t'+str(i), subject='payment/dedup'+str(i),
+                        title='回调'+str(i))
+            ids.append(self.call('submit',**work)['id'])
+        self.cli('sync')
+        self.cli('approve',ids[0])
+        # 批准后本地 main 前进，未同步时下一条的一致性检查必须失败
+        err = self.cli('approve',ids[1],fail=True)
+        self.assertIn('Sync the original event', err['error'])
+        # 每条之间同步后即可继续，桥脚本据此逐条 sync
+        for pid in ids[1:]:
+            self.cli('sync')
+            self.cli('approve',pid)
+        self.cli('sync')
+        self.assertEqual(self.cli('review-queue')['pending'], [])
+        self.assertEqual(len(self.call('search',text='回调')['approved']), 3)
+
     def test_global_directory_is_bounded_and_not_a_profile(self):
         from whyweft import search
         docs = [dict(id='g'+str(i),category='05',revision=1,scope='global',title='标题'*35,
