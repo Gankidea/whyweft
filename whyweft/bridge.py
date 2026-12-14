@@ -31,7 +31,7 @@ FIELDS = {
 
 def _schema(name):
     description, required, optional = FIELDS[name]
-    props = {key: {'type': 'string'} for key in (*required, *optional.split())}
+    props: dict[str, dict[str, object]] = {key: {'type': 'string'} for key in (*required, *optional.split())}
     for key in props:
         if key in ('revision', 'base', 'offset'):
             props[key] = {'type': 'integer', 'minimum': 0 if key == 'offset' else 1}
@@ -105,12 +105,15 @@ def _grant(home, args):
         f.write(dump(credential))
     rule_hash = hashlib.sha256(secret.encode()).hexdigest()
     atomic(folder / (gid + '.json'), dump(dict(rule, hash=rule_hash)))
+    return dict(rule, id=gid, mcpServers={'whyweft': mcp_server(path)})
+
+
+def mcp_server(path):
     # -P prevents a host's working directory from shadowing the trusted package.
-    server = {'command': sys.executable,
-              'args': ['-P', '-m', 'whyweft', 'mcp', '--credential', str(path)],
-              'env': {'PYTHONPATH': str(Path(__file__).resolve().parents[1]),
-                      'PYTHONNOUSERSITE': '1'}}
-    return dict(rule, id=gid, mcpServers={'whyweft': server})
+    return {'command': sys.executable,
+            'args': ['-P', '-m', 'whyweft', 'mcp', '--credential', str(path)],
+            'env': {'PYTHONPATH': str(Path(__file__).resolve().parents[1]),
+                    'PYTHONNOUSERSITE': '1', 'PYTHONDONTWRITEBYTECODE': '1'}}
 
 
 def _grant_policy(home, args):
@@ -333,6 +336,7 @@ def _mcp(home, args):
     names = READ + (WRITE if _credentials(args)['write'] else ())
     phase = 'new'
     last_session = None
+    result: dict[str, object]
     while line := sys.stdin.buffer.readline(LIMIT + 1):
         if len(line) > LIMIT:
             return
@@ -354,7 +358,7 @@ def _mcp(home, args):
                 version = params['protocolVersion']
                 result = dict(protocolVersion=version if version in VERSIONS else VERSIONS[0],
                               capabilities={'tools': {}},
-                              serverInfo={'name': 'whyweft', 'version': '1.3.0'},
+                              serverInfo={'name': 'whyweft', 'version': layout.PROTOCOL_VERSION},
                               instructions=layout.PROTOCOL)
                 phase = 'starting'
             elif method == 'ping':

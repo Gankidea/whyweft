@@ -2,6 +2,7 @@
 from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
 import hashlib
+from itertools import islice
 import json
 import os
 from pathlib import Path
@@ -205,28 +206,41 @@ def _quoted(s):
 
 
 def _candidates(conn, scopes, pending, day, units, subject, bound, exact, category):
+    memo: dict[str, bool] = {}
+
+    def visible(rows):
+        for (data,) in rows:
+            doc = json.loads(data)
+            if exact:
+                fields = (doc["title"], doc.get("subject", ""), *doc.get("tags", []), doc["body"])
+                if not exact.search("\n".join(fields)):
+                    continue
+            if _valid(conn, doc, day, memo):
+                yield doc["id"], doc
+
+    # Limit each ordered stream after dependency checks so stale hits cost no slots.
     base = "cards.scope=? AND cards.pending=? AND cards.expires>?"
     if category:
         base += " AND json_extract(cards.data, '$.category')=?"
     for scope in scopes:
         params = (scope, pending, day) + ((category,) if category else ())
         if not units:
-            yield from conn.execute(
-                f"SELECT data FROM cards WHERE {base} ORDER BY conflict DESC,created DESC,id LIMIT ?",
-                (*params, bound))
+            rows = conn.execute(
+                f"SELECT data FROM cards WHERE {base} ORDER BY conflict DESC,created DESC,id", params)
+            yield from islice(visible(rows), bound)
             continue
-        condition = " AND exact_symbol(cards.data)" if exact else ""
-        yield from conn.execute(f"SELECT data FROM cards WHERE {base} AND subject=?{condition} LIMIT ?",
-                                (*params, subject, bound))
+        rows = conn.execute(f"SELECT data FROM cards WHERE {base} AND subject=?", (*params, subject))
+        yield from islice(visible(rows), bound)
         words = [_quoted(w.rjust(3, "~")) for w in units]
         if exact and re.fullmatch("[a-z0-9_]+", subject):
             words = [_quoted("!" + subject + "!")]
         for op in ([" AND ", " OR "] if len(words) > 1 else [" AND "]):
             match = _quoted(_channel(scope, pending)) + " AND (" + op.join(words) + ")"
-            yield from conn.execute(f"""
+            rows = conn.execute(f"""
                 SELECT data FROM terms CROSS JOIN cards ON cards.rowid=terms.rowid
-                WHERE terms MATCH ? AND {base}{condition} ORDER BY terms.rowid DESC LIMIT ?
-            """, (match, *params, bound))
+                WHERE terms MATCH ? AND {base} ORDER BY terms.rowid DESC
+            """, (match, *params))
+            yield from islice(visible(rows), bound)
 
 
 def query(db, scope, text, *, limit=5, pending=False, today=None, symbol=None, category=None, briefing=False):
@@ -243,39 +257,23 @@ def query(db, scope, text, *, limit=5, pending=False, today=None, symbol=None, c
         return []
     exact = re.compile(r"(?<!\w)" + re.escape(symbol) + r"(?!\w)") if symbol else None
     scopes = [scope] if pending or scope == "global" else [scope, "global"]
-    candidates, memo = {}, {}
     fallback = False
     with closing(sqlite3.connect(db)) as conn:
         conn.execute("BEGIN")
-        if exact:
-            def exact_symbol(raw):
-                doc = json.loads(raw)
-                fields = (doc["title"], doc.get("subject", ""), *doc.get("tags", []), doc["body"])
-                return bool(exact.search("\n".join(fields)))
-            conn.create_function("exact_symbol", 1, exact_symbol)
-        for (data,) in _candidates(conn, scopes, pending, day, units, subject,
-                                   max(80, limit*2), exact, category):
-            doc = json.loads(data)
-            if doc["id"] in candidates:
-                continue
-            if _valid(conn, doc, day, memo):
-                candidates[doc["id"]] = doc
+        bound = max(80, limit*2) if units or len(scopes) > 1 else limit
+        candidates = dict(_candidates(conn, scopes, pending, day, units, subject, bound, exact, category))
         # A single unsegmented Chinese phrase may span separate words in a title.
         # Only retry failed full phrases. Keep all SQL and dependency checks in force.
         if (not candidates and not symbol and 4 <= len(subject) <= 24
                 and re.fullmatch(_HAN + "+", subject)):
             fallback = True
             units = list(dict.fromkeys(subject[i:i+2] for i in range(len(subject)-1)))
-            for (data,) in _candidates(conn, scopes, pending, day, units, subject,
-                                       max(80, limit*2), None, category):
-                doc = json.loads(data)
-                if doc["id"] not in candidates and _valid(conn, doc, day, memo):
-                    candidates[doc["id"]] = doc
+            candidates = dict(_candidates(conn, scopes, pending, day, units, subject, bound, None, category))
         uses = _counts(conn, db, now, list(candidates)) if candidates else {}
 
     ranked = []
     for key, doc in candidates.items():
-        title, tags, body = _fields(doc)
+        title, tags, body = _fields(doc) if units else ("", "", "")
         weights = [3 if exact or w in title else 2 if w in tags else
                    1 if len(w) >= 2 and w in body else 0 for w in units]
         hits = sum(bool(w) for w in weights)
@@ -294,6 +292,7 @@ def query(db, scope, text, *, limit=5, pending=False, today=None, symbol=None, c
         used = min(uses.get(key, 0), 5) / 5
         score = .60 * similarity + .25 * freshness + .15 * used
         doc["score"] = round(score, 6)
+        order: tuple[int, int, float, str] | tuple[int, tuple[int, ...], str]
         if units:
             match = subject == _norm(doc.get("subject", ""))
             doc["reason"] = f"命中 {hits}/{len(units)}，距核验或记录 {age} 天，近期引用 {uses.get(key, 0)} 次"

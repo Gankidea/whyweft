@@ -276,7 +276,7 @@ def _write(home, changes, rows, action, paths, batch=None):
         raise ValueError('Owner key required')
     vcs.verify(home)
     head = vcs.head(home)
-    updates = {}
+    updates: dict[Path, str | None] = {}
     for c in changes:
         check(c, c['category'] == '01')
         dest = path_for(home, c)

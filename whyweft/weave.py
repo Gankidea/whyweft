@@ -158,7 +158,7 @@ def _candidate(row, args):
     except (TypeError, ValueError):
         return None, 'unknown_date'
     title = row.get('title', '').strip()
-    body = row.get('summary', row.get('body', '')).strip()
+    body = (row['summary'] if 'summary' in row else row.get('body', '')).strip()
     if IDENTITY.search(title + '\n' + body):
         return None, 'identity'
     # Opaque identifiers deliberately omit paths, host usernames and raw titles.
@@ -192,8 +192,8 @@ def _cards(doc):
 
 def _report(doc, show=False):
     cards = _cards(doc)
-    held = Counter()
-    processed = Counter()
+    held: Counter[str] = Counter()
+    processed: Counter[str] = Counter()
     topics = defaultdict(list)
     seen = 0
     for entry in doc['inputs'].values():
@@ -232,7 +232,8 @@ def stage(home, args):
         if path.resolve().is_relative_to(home.resolve()):
             raise ValueError('Select only external note exports, never files inside the vault')
         rows = _read(path)
-        held, cards = Counter(), []
+        held: Counter[str] = Counter()
+        cards = []
         for row in rows:
             if request and (not isinstance(row, dict) or row.get('project') != scope):
                 held['unknown_or_mixed_project'] += 1

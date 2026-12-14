@@ -1,5 +1,4 @@
-"""Lock retrieval precision and per-call context budget so future ranking
-changes cannot silently bloat context or degrade top-1 relevance."""
+"""Known queries and aliases. API size limits are exercised in test_end_to_end."""
 from pathlib import Path
 import tempfile
 import unittest
@@ -60,19 +59,6 @@ class RetrievalBudget(unittest.TestCase):
 
     def test_no_false_positive_symbol(self):
         self.assertIsNone(self.top("sp_compose", symbol="sp_compose"))
-
-    def test_read_pagination_budget(self):
-        long_body = "记忆正文" * 2000
-        search.rebuild(self.db, [card("long", "长正文", long_body, "global")])
-        page = search.get(self.db, "global", "long", 1, today=TODAY)
-        self.assertIsNotNone(page)
-        # api.read clips to 2048 bytes; verify the raw card is retrievable and large
-        self.assertGreater(len(page["body"].encode()), 2048)
-
-    def test_briefing_item_caps(self):
-        rows = search.query(self.db, "global", "", today=TODAY, briefing=True, limit=24)
-        self.assertLessEqual(len(rows), 24)
-
 
 if __name__ == "__main__":
     unittest.main()

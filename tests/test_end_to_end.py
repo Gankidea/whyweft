@@ -55,6 +55,9 @@ class Workflow(unittest.TestCase):
         self.assertLessEqual(len(dump(brief).encode()), 6144)
         self.assertFalse(self.cli('call','claude','other','open')['pending'])
         self.assertEqual(self.cli('review')[0]['id'], pid)
+        proposal, = self.cli('review-queue')['pending']
+        self.assertEqual((proposal['id'], proposal['target'], proposal['base'], proposal['body']),
+                         (pid, 'd17', 1, data['body']))
         self.cli('approve',pid)
         self.assertFalse(self.call()['pending'])
         self.assertEqual(self.call('read',id='d17',revision=2)['body'],data['body'])
@@ -219,17 +222,38 @@ class Workflow(unittest.TestCase):
 
     def test_global_directory_is_bounded_and_not_a_profile(self):
         from whyweft import search
-        docs = [dict(id='g'+str(i),category='05',revision=1,scope='global',title='标题'*35,
-                     created_at=store.now(),body='全文不得出现在目录',tier='long') for i in range(32)]
-        db=self.root/'fake.sqlite'
-        search.rebuild(db,docs)
-        with patch.object(store,'database',return_value=db), patch.object(api,'read',return_value={'conflicts':[]}):
-            result=self.call()
-        self.assertTrue(result['global_index_truncated'])
-        self.assertTrue(result['global_index'])
-        self.assertNotIn('全文',dump(result['global_index']))
-        self.assertLessEqual(len(dump(result).encode()),6144)
-        self.assertFalse(result['profile'])
+        db = self.root / 'fake.sqlite'
+        for title in ('短', '标题' * 35):
+            docs = [dict(id=f'g{i}', category='05', revision=1, scope='global', title=title,
+                         created_at=store.now(), body='全文不得出现在目录', tier='long') for i in range(32)]
+            search.rebuild(db, docs)
+            with patch.object(store, 'database', return_value=db), patch.object(api, 'read', return_value={'conflicts': []}):
+                result = self.call()
+            index = result['global_index']
+            self.assertTrue(result['global_index_truncated'])
+            self.assertTrue(index)
+            if title == '短':
+                self.assertEqual(len(index), 24)
+                self.assertEqual(len(result['approved']), 5)
+            else:
+                self.assertLess(len(index), 24)
+            self.assertNotIn('全文', dump(index))
+            self.assertLessEqual(len(dump(result).encode()), 6144)
+            self.assertFalse(result['profile'])
+
+    def test_read_pages_reassemble_multibyte_body(self):
+        body = '支付🔎' * 2400
+        self.create(body=body)
+        offset = 0
+        while offset < len(body):
+            page = self.call('read', id='d17', revision=1, offset=offset)
+            piece = page['body']
+            self.assertTrue(piece)
+            self.assertLessEqual(len(piece.encode()), 2048)
+            self.assertTrue(body.startswith(piece, offset))
+            offset += len(piece)
+            self.assertEqual(page['next'], offset if offset < len(body) else None)
+        self.assertEqual(offset, len(body))
 
     def test_open_includes_approved_and_only_milestones_are_accepted(self):
         self.create()

@@ -33,7 +33,9 @@ def _usage(db, day):
 
 
 def _review(cards, pending, held, day, uses, single, idle):
-    urgent, routine, quiet = [], [], {}
+    urgent: list[dict[str, str | int]] = []
+    routine: list[dict[str, str | int]] = []
+    quiet = {}
     for eid, event in sorted((pending | held).items()):
         age = (day - date.fromisoformat(event['created_at'])).days
         flags = []
@@ -49,7 +51,7 @@ def _review(cards, pending, held, day, uses, single, idle):
             'sources': len(set(event.get('sources', []))), 'action': '、'.join(flags) or verb})
     # Invalidate inactive dependencies transitively without recursive traversal.
     unavailable = set()
-    dependents = {}
+    dependents: dict[str, set[str]] = {}
     for cid, card in cards.items():
         if card['category'] == '01' or card['status'] != 'active':
             unavailable.add(cid)
@@ -101,7 +103,7 @@ def _catalog(home, day, cards, paths):
     old = path.read_text() if path.exists() else ''
     if path.exists() and not old.startswith(marker):
         return
-    groups = {}
+    groups: dict[str, list[str]] = {}
     for cid, card in cards.items():
         if card['status'] != 'active' or card['category'] == '01':
             continue
@@ -236,6 +238,7 @@ def _backup(home, recipient):
                                'bundle', 'create', '-q', '-', *refs],
                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env) as proc:
             try:
+                assert proc.stdout is not None
                 with proc.stdout:
                     result = subprocess.run(['openssl', 'cms', '-encrypt', '-binary', '-outform',
                                              'DER', '-aes-256-gcm', '-out', str(output), str(cert)],
@@ -288,8 +291,8 @@ def _schedule(home, args):
         opts.extend(['--recipient', str(args.recipient.expanduser().resolve(strict=True))])
     label = 'local.whyweft.' + store.digest(str(home.resolve()))[:12]
     path = home / 'Workspace' / (label + '.plist')
-    dirs = sorted({str(Path(shutil.which(name)).parent) for name in ('git', 'openssl', 'ssh-keygen', 'gh')
-                   if shutil.which(name)})
+    dirs = sorted({str(Path(executable).parent) for name in ('git', 'openssl', 'ssh-keygen', 'gh')
+                   if (executable := shutil.which(name))})
     config = {'Label': label, 'ProgramArguments': opts, 'RunAtLoad': True, 'StartInterval': 300,
               'WorkingDirectory': str(Path(__file__).resolve().parent.parent),
               'EnvironmentVariables': {'PYTHONNOUSERSITE': '1', 'PYTHONDONTWRITEBYTECODE': '1', 'PATH': ':'.join(dirs + ['/usr/bin', '/bin'])}}

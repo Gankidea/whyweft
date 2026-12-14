@@ -7,7 +7,7 @@ import sqlite3
 import subprocess
 import sys
 
-from . import api, layout, store, vcs, weave
+from . import api, bridge, hosts, layout, maintenance, store, vcs, weave
 from .common import dump, locked, slug
 
 
@@ -22,9 +22,9 @@ def cli():
     for cmd in ('status', 'sync', 'reindex'):
         sub.add_parser(cmd)
     sub.add_parser('review-queue', help='Owner-only compact list of pending proposals')
-    uh = sub.add_parser('upgrade-hosts', help='Regenerate all agent wiring from the authoritative protocol')
+    uh = sub.add_parser('upgrade-hosts', help='Refresh host instructions and supported MCP registrations')
     uh.add_argument('--tools', nargs='+')
-    uh.set_defaults(handler=lambda h, a: __import__('whyweft.hosts', fromlist=['upgrade_hosts']).upgrade_hosts(h, a.tools))
+    uh.set_defaults(handler=lambda h, a: hosts.upgrade_hosts(h, a.tools))
     review = sub.add_parser('review', help='Owner-only queue and evidence')
     review.add_argument('--scope')
     review.add_argument('--show', action='store_true')
@@ -45,12 +45,11 @@ def cli():
     a = sub.add_parser('call', help='Owner-only local call, JSON via --file or stdin')
     a.add_argument('tool')
     a.add_argument('scope')
-    a.add_argument('action', choices=['open','search','read','submit','suggest','mark'])
+    a.add_argument('action', choices=bridge.READ + bridge.WRITE)
     a.add_argument('--file', type=Path)
     a.add_argument('--profile', action='append', default=[])
     vcs.commands(sub)
     weave.commands(sub)
-    from . import bridge, maintenance
     bridge.commands(sub)
     maintenance.commands(sub)
     return p
@@ -78,21 +77,14 @@ def run(h, a):
     if cmd == 'reindex':
         store.database(h, force=True)
         return {'rebuilt': True, 'main': vcs.head(h)}
-    if cmd == 'review-queue':
-        _, _, _, _, pending, _ = store.snapshot(h)
-        rows = []
-        for e in sorted(pending.values(), key=lambda e: e['created_at']):
-            rows.append(dict(id=e['id'], tool=e['tool'], scope=e['scope'],
-                             stage=e.get('stage'), title=e['title'],
-                             created_at=e['created_at'], category=e.get('category'),
-                             tier=e.get('tier'), subject=e.get('subject'),
-                             body=e.get('body', ''), sources=e.get('sources', []),
-                             conflict=bool(e.get('conflict')),
-                             depends_on=e.get('depends_on', []),
-                             derived_from=e.get('derived_from', [])))
-        return {'pending': rows}
-    if cmd in ('status', 'review', 'show'):
-        cards, paths, decisions, events, pending, held = store.snapshot(h)
+    if cmd in ('status', 'review', 'review-queue', 'show'):
+        cards, _, decisions, events, pending, held = store.snapshot(h)
+        if cmd == 'review-queue':
+            fields = ('id', 'tool', 'scope', 'stage', 'title', 'created_at', 'category', 'tier',
+                      'subject', 'body', 'sources', 'conflict', 'target', 'base', 'depends_on', 'derived_from')
+            rows = sorted(pending.values(), key=lambda e: e['created_at'])
+            return {'pending': [{'sources': [], 'derived_from': []} |
+                                {k: e[k] for k in fields if k in e} for e in rows]}
         if cmd == 'show':
             return cards[slug(a.id)]
         if cmd == 'status':

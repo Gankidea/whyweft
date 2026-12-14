@@ -44,6 +44,14 @@ class SearchTests(unittest.TestCase):
         self.assertEqual(self.ids('回滚', category='21'), ['rare'])
         self.assertFalse(self.ids(category='60'))
 
+    def test_invalid_dependencies_do_not_fill_the_candidate_window(self):
+        search.rebuild(self.db, [card("old", created_at="2026-12-12")] +
+                       [card(f"new{i}", depends_on=["missing@1"]) for i in range(100)])
+        self.assertIsNotNone(search.get(self.db, "alpha", "old", 1, today=TODAY))
+        for query in ({}, {"text": "回滚"}, {"symbol": "validate_cache"}):
+            with self.subTest(query=query):
+                self.assertEqual(self.ids(**query), ["old"])
+
     def test_deadlines_pending_and_status(self):
         search.rebuild(self.db, [card("archived", status="archived"),
                                  card("removed", status="revoked"),
