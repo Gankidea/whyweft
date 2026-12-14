@@ -1,6 +1,6 @@
-{"size": 100000, "skew": false, "seed": 20261213, "sqlite": "3.53.0", "os": "macOS-27.2.1-arm64-arm-64bit-Mach-O", "arch": "arm64", "python": "3.14.3", "build_s": 40.3, "index_MiB": 649.85}
-{"readers": 1, "samples": 500, "ms": {"p50": 7.12, "p95": 15.12, "p99": 18.07}}
-{"readers": 4, "samples": 500, "ms": {"p50": 23.72, "p95": 55.51, "p99": 60.5}}
-{"write_read_ms": {"p50": 9.15, "p95": 12.12, "p99": 21.18}}
-{"restarts": 30, "first_ms": {"p50": 57.75, "p95": 62.8, "p99": 85.88}}
-{"peak_MiB": 41.4}
+{"size": 100000, "skew": false, "seed": 20261213, "sqlite": "3.53.0", "os": "macOS-27.2.1-arm64-arm-64bit-Mach-O", "arch": "arm64", "python": "3.14.3", "build_s": 35.93, "index_MiB": 649.85}
+{"readers": 1, "samples": 500, "ms": {"p50": 7.2, "p95": 13.76, "p99": 14.56}}
+{"readers": 4, "samples": 500, "ms": {"p50": 27.64, "p95": 55.6, "p99": 59.54}}
+{"write_read_ms": {"p50": 8.14, "p95": 10.9, "p99": 19.26}}
+{"restarts": 30, "first_ms": {"p50": 53.5, "p95": 57.12, "p99": 85.63}}
+{"peak_MiB": 45.2}

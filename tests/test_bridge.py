@@ -9,7 +9,7 @@ import tempfile
 import time
 import unittest
 
-from whyweft import layout
+from whyweft import __version__, layout
 from whyweft.common import atomic, dump, read
 
 
@@ -108,7 +108,9 @@ class BridgeTest(unittest.TestCase):
         self.assertIn('route', replies[2]['result']['content'][0]['text'])
         self.assertIn('error', replies[3])
         self.assertTrue(replies[4]['result']['isError'])
-        self.assertEqual(replies[0]['result']['serverInfo']['version'], layout.PROTOCOL_VERSION)
+        version = subprocess.check_output([*self.command, '--version'], text=True, env=self.clean)
+        self.assertEqual(version.strip(), 'whyweft ' + __version__)
+        self.assertEqual(replies[0]['result']['serverInfo']['version'], __version__)
         self.assertEqual(replies[0]['result']['instructions'], layout.PROTOCOL)
         tools = replies[1]['result']['tools']
         self.assertEqual([t['name'] for t in tools if t.get('_meta', {}).get('anthropic/alwaysLoad')], ['open'])

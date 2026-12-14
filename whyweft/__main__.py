@@ -7,12 +7,13 @@ import sqlite3
 import subprocess
 import sys
 
-from . import api, bridge, hosts, layout, maintenance, store, vcs, weave
+from . import __version__, api, bridge, hosts, layout, maintenance, receipts, store, vcs, weave
 from .common import dump, locked, slug
 
 
 def cli():
     p = argparse.ArgumentParser(prog='whyweft', description='Whyweft · 本地文件记忆库')
+    p.add_argument('--version', action='version', version='%(prog)s ' + __version__)
     local = Path.home() / 'WhyweftLocal'
     default = local if (local / 'Workspace/vcs/state.json').is_file() else Path.home() / 'Documents/Whyweft'
     p.add_argument('--home', type=Path, default=default)
@@ -80,11 +81,7 @@ def run(h, a):
     if cmd in ('status', 'review', 'review-queue', 'show'):
         cards, _, decisions, events, pending, held = store.snapshot(h)
         if cmd == 'review-queue':
-            fields = ('id', 'tool', 'scope', 'stage', 'title', 'created_at', 'category', 'tier',
-                      'subject', 'body', 'sources', 'conflict', 'target', 'base', 'depends_on', 'derived_from')
-            rows = sorted(pending.values(), key=lambda e: e['created_at'])
-            return {'pending': [{'sources': [], 'derived_from': []} |
-                                {k: e[k] for k in fields if k in e} for e in rows]}
+            return {'pending': receipts.pending_rows(pending)}
         if cmd == 'show':
             return cards[slug(a.id)]
         if cmd == 'status':

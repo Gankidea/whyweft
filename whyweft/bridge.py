@@ -10,7 +10,7 @@ import stat
 import sys
 import time
 
-from . import api, layout, store
+from . import __version__, api, layout, store
 from .common import atomic, dump, locked, read, slug
 
 LIMIT = 65536
@@ -358,7 +358,7 @@ def _mcp(home, args):
                 version = params['protocolVersion']
                 result = dict(protocolVersion=version if version in VERSIONS else VERSIONS[0],
                               capabilities={'tools': {}},
-                              serverInfo={'name': 'whyweft', 'version': layout.PROTOCOL_VERSION},
+                              serverInfo={'name': 'whyweft', 'version': __version__},
                               instructions=layout.PROTOCOL)
                 phase = 'starting'
             elif method == 'ping':

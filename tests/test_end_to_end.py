@@ -13,7 +13,7 @@ from whyweft import api, store, layout, vcs, weave
 from whyweft.common import dump
 
 
-class Workflow(unittest.TestCase):
+class WorkflowCase(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -42,6 +42,8 @@ class Workflow(unittest.TestCase):
             scope='orders', subject='payment/dedup', title='订单回调', body='按订单号去重',
             category='03') | extra)
 
+
+class Workflow(WorkflowCase):
     def test_milestone_cli_and_new_revision(self):
         self.create()
         data = self.work | dict(target='d17', base=1)

@@ -2,7 +2,7 @@
 
 下列指令从可信的 Whyweft 源码目录运行，使用 Python 3.11+。先按[建库指南](GETTING-STARTED.md)初始化。下文沿用命令行示例目录，使用启动器或自选目录时请修改 VAULT。
 
-[启动代理](#运行代理) · [验证接力](#验证工具接力) · [选择客户端](#六款宿主的起点) · [全局查询](#只查全局记忆)
+[启动代理](#运行代理) · [验证接力](#验证工具接力) · [选择客户端](#六款宿主的起点) · [全局查询](#只查全局记忆) · [审核回执](#逐条核对审核结果) · [升级接入](#升级助手接入)
 
 ## 先确定可读边界
 
@@ -142,18 +142,46 @@ ww grant-policy "$GRANT_ID" --global on
 
 要恢复单项目使用，先撤下其他目录的入口，再执行 `ww grant-policy "$GRANT_ID" --global off`。移除登记用 `ww project remove demo "$PROJECT_DIR"`。调整授权不会刷新有效期或写权限。
 
-### 远程审核桥（personal agent 在另一台设备）
+## 逐条核对审核结果
 
-**本仓库提供本机审核命令。** 本人用 `ww review-queue` 查看待审正文、分类和来源，用 `ww review --show` 核对目标版本与隔离项。工具凭证不含审核和签名权限。`check` 仅供命令行自检，MCP 提供三项读取工具和按授权开放的三项写入工具。
+本机用 `ww review-queue` 查看待审正文、来源和修订的目标版本。用 `ww review --show` 另查隔离项。工具凭证不含审核或签名权限。`check` 仅供命令行自检。
 
-如自行部署远程桥，可在私有分支用 `queue.json` 保存预览、`proposals/<id>.json` 保存全文、`inbox` 和 `outbox` 分别传递请求与逐项结果。该桥、手机提醒和本机签名脚本均未随源码提供。分支写权限本身不能证明本人已同意，审核前须在可信端核对提案与版本。远端模式每次签署后先同步，失败时对照剩余 ID，避免整批重放。
+### 手机端只查结果
 
-## V1.4 · 单一配置源与一键重接
+已接入[回执模块](whyweft/receipts.py)的审核桥支持 `status`。将以下内容写入 `inbox/<新请求名>.json`，把示例 ID 换成原提案的完整 ID。这个请求不会调用签名程序。
+
+```json
+{
+  "action": "status",
+  "ids": [
+    "p_0123456789abcdef0123456789abcdef"
+  ]
+}
+```
+
+读取 `outbox/<同名>.json`，看核对时间 `checked_at` 和 `results` 里的每一项。旧回执保留当时的结果。想确认现状时换一个请求名，保留原提案 ID。
+
+| effective | 含义与下一步 |
+|---|---|
+| `true` | 已批准且对应版本可读。核对 `card_id` 和 `revision`。远端模式还会检查当前主线的同步记录。 |
+| `false` | 当前未生效。检查 `detail`，区分待审、驳回、隔离、撤回或版本替换等情况。 |
+| `null` | 暂时无法确认。若为 `sync_pending`，等 Mac 同步后再查，无需重新批准。 |
+
+### 自建审核桥
+
+在可信端调用 `whyweft.receipts.process(home, root, approve)`。`home` 是本机库路径，`root` 是专用的桥目录，两者均传入 `pathlib.Path`。`approve` 接收待审 ID 列表，由部署方核实本人批准意愿并逐条签署。远端模式每次签署后先同步，再处理下一条。传输、手机提醒和签名脚本需自行提供。
+
+- 该函数会扫描整个 `inbox`。只接收已核实来源的请求，分支写权限本身不能证明本人同意。目录中的 `queue.json` 含预览，`proposals` 含待审全文。使用私有通道，限定可读范围。
+- `approve` 请求去掉重复 ID，跳过已批准项。同批含未知、已驳回或隔离项时不会启动签署。执行途中仍可能部分成功。队列和回执取自处理后的同一份记录，超时后用 `status` 查证。
+- 同名回执已存在时跳过请求。隐藏草稿不会执行。[查看临时库测试](tests/test_receipts.py)
+
+## 升级助手接入
 
 [服务端协议](whyweft/layout.py)通过 MCP 初始化的 `instructions` 提供。[MCP 规范](https://modelcontextprotocol.io/specification/2025-11-25/schema#initializeresult)允许客户端自行决定是否采用这段提示。更新源码后重启代理并重新连接客户端。
 
-`ww upgrade-hosts --tools codex` 会修改当前系统用户的全局指令。省略 `--tools` 会处理全部五个入口，先检查[宿主路径与运行时假设](whyweft/hosts.py)。变更前已有文件备份到 `~/.whyweft-run/host-backups/`。恢复时对照备份，只还原对应改动。
+`ww upgrade-hosts --tools codex` 会修改当前系统用户的全局指令。省略 `--tools` 会处理全部五个入口，先检查[各宿主使用的路径](whyweft/hosts.py)。变更前已有文件备份到 `~/.whyweft-run/host-backups/`。恢复时对照备份，只还原对应改动。
 
 - Codex、DeepSeek Harness 处理指令文件。Claude、Antigravity、WorkBuddy 还可向已有 JSON 配置补充缺失的 MCP 条目，保留同名条目。
-- 公开版自动补写使用预设的 Homebrew Python、运行目录和每工具的 `whyweft.key`。上文的 `demo.key` 示例应直接使用 grant 返回的启动配置。路径不符或存在多个 WorkBuddy 用户时不要自动补写。
+- 自动补写与 `grant` 使用同一套启动参数，取当前 Python 解释器和源码目录。自动接入只查找 `~/.whyweft-run/<工具名>/whyweft.key`。使用上文的 `demo.key` 时，直接采用 `grant` 返回的启动配置。
+- 先看 `skipped`。宿主目录、凭证文件或所需 JSON 配置缺失，以及无法确定唯一 WorkBuddy 用户时会跳过。看到 `manual-mcp` 需自行核对 MCP 注册，指令文件可能已经更新。
 - 该命令不签发凭证、不安装开场钩子。`unchanged` 只表示文件没有变化。仍需验证客户端识别、实际调用、新会话首轮及切换目录后的范围。
