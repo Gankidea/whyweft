@@ -53,6 +53,7 @@ def cli():
     weave.commands(sub)
     bridge.commands(sub)
     maintenance.commands(sub)
+    receipts.commands(sub)
     return p
 
 

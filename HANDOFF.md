@@ -41,8 +41,8 @@
 | `whyweft/weave.py` | `first-weave` 首次历史导入、敏感/身份正则拦截、同源去重与冲突检测 |
 | `whyweft/maintenance.py` | 每日对账日报、外部附件 SHA-256 绑定、`launchd` 调度生成与 CMS 加密备份 |
 | `whyweft/hosts.py` | 单源宿主指令块同步与可支持宿主 JSON MCP 注册升级（含变更前备份） |
-| `whyweft/receipts.py` | 手机/外部审核桥批处理核心 `process(home, root, approve)` 与逐项状态核验 |
-| `tests/` | 10 个单元测试模块（`test_bridge`、`test_end_to_end`、`test_hosts`、`test_maintenance`、`test_receipts`、`test_retrieval_budget`、`test_search`、`test_v13`、`test_vcs`、`test_weave`），共 83 项测试 |
+| `whyweft/receipts.py` | 手机/外部审核桥批处理核心 `process(home, root, approve=None, reject=None)`、逐项状态核验与受保护 `review-bridge` CLI |
+| `tests/` | 10 个单元测试模块（`test_bridge`、`test_end_to_end`、`test_hosts`、`test_maintenance`、`test_receipts`、`test_retrieval_budget`、`test_search`、`test_v13`、`test_vcs`、`test_weave`），`handoff` 当前共 87 项测试（`v1.5.0` 基线 83 项） |
 
 ---
 
@@ -99,7 +99,7 @@
 |---|---|---|---|
 | M1 | 开源许可证文件 `LICENSE` | 根目录补充本人选定的 `LICENSE` 并纳入 `.gitignore` 白名单，同时更新 `README.md` 许可证声明 | 需要本人决策并授权采用的开源协议类型 |
 | M2 | 手机审核桥外部传输、通知推送与独立签名包装器 | 提供独立、可配置的传输投递、超时重试与本人解锁签名触发脚本，与 `receipts.process` 对接跑通 | 手机端接入载体、加密传输通道与 macOS 本人钥匙串/签名环境 |
-| M3 | `receipts.py` 的 `reject` 动作支持及桥接 CLI 子命令 | `receipts` 支持按请求执行 `reject`（或在白名单中明确支持/拒批语义），并在 `__main__.py` 暴露受保护的 `review-bridge` 命令并附完整单测 | 确认手机端是否需要直接驳回能力与审核安全策略 |
+| M3 | `receipts.py` 的 `reject` 动作支持及桥接 CLI 子命令 | **已在 `handoff` 完成离线实现与单测**（默认安全禁用的显式 `reject` 回调、混合批/重复/远端同步防护，以及默认纯只读、`--apply` 显式启用的 `review-bridge` CLI） | 待与真机链路（R1/M2）一并实机联调与合入主线授权 |
 | M4 | `hosts.py` 对 `gemini` CLI 的支持，以及 `codex`（TOML）/ `deepseek-harness` 的 MCP 自动配置 | `hosts.wiring()` 覆盖 `gemini`（如 `.gemini/GEMINI.md` 与 `.gemini/settings.json`），并对 `manual-mcp` 宿主提供安全解析或明确体检报告，附隔离单测 | 明确目标宿主各版本的稳定配置文件格式 |
 | M5 | `Private` 目录自动加密与多宿主自动历史爬虫 | **当前有意设计为缺失以保障安全边界**；如需改变需单独立项评审加密密钥托管与跨账号权限隔离方案 | 本人安全边界决策与专用密钥体系 |
 
@@ -110,7 +110,7 @@
 | 编号 | 优化点 | 依据类型 | 具体线索与建议 |
 |---|---|---|---|
 | O1 | `search.py` 按 `category` 过滤依赖 `json_extract` 且密集失效场景检查开销上升 | **已有证据** | `whyweft/search.py:224` 使用 `json_extract(cards.data, '$.category')=?`，且 `VERIFICATION.md:50` 明确指出失效候选密集时会检查更多记录。建议在 SQLite `cards` 表新增独立的 `category TEXT` 索引列（需同步迁移旧索引），并在 `benchmark.py` 增加密集依赖失效场景基准对比。 |
-| O2 | `receipts.py` 对远端 24 小时同步过期报错提示过于笼统 | **已有证据** | `whyweft/receipts.py:71-75` 仅特判 `'No available version'`，而 `api.call` 在远端超 24 小时未同步时会抛出 `'Sync the vault to refresh expired authorization'`，当前会被归入模糊的 `unverified`。建议识别该状态返回明确 `stale_sync` 提示与下一步指引，并补充单元测试。 |
+| O2 | `receipts.py` 对远端 24 小时同步过期报错提示过于笼统 | **已在 `handoff` 完成优化** | `whyweft/api.py` 抽取 `STALE_SYNC_ERROR` 并兼容缺失 `at` 时间戳；`whyweft/receipts.py` 精准返回 `stale_sync`（`effective: None`）与同步后 `status` 查证指引，已在 `tests/test_receipts.py` 补齐离线回归测试。 |
 | O3 | `hosts.py` 跳过已有同名 MCP 条目时无法发现路径漂移 | **已有证据** | `whyweft/hosts.py:56-59` 检测到 `'whyweft' in servers` 即返回 `None`，若用户移动了源码目录（见 `CHANGELOG.md:20`），旧 `PYTHONPATH` 或 Python 路径不会被发现。建议新增 `--dry-run` 预检与可选的路径一致性诊断/刷新模式。 |
 | O4 | 大库重建索引期间 `locked(home)` 串行锁与 5 秒套接字超时潜在竞争 | **待复现假设** | `whyweft/bridge.py:192-200` 在全局文件锁内同步执行 `store.database(home)` 重建，而客户端/服务端 `conn.settimeout(5)`（`bridge.py:234`）。当万级卡片触发冷重建且并发写入时是否会超时，需先用高并发隔离脚本复现后再决定优化方向。 |
 | O5 | 缺少离线只读自动化 CI（GitHub Actions） | **待复现假设** | 当前依赖人工运行 `unittest` 与 `demo.py`（见 `VERIFICATION.md` 每次发布人工统计）；若后续持续演进，增加纯合成数据的 GitHub Actions 回归检查可防止引入退化，但需本人授权放入 `.github/workflows/` 及白名单。 |
@@ -127,10 +127,10 @@
 
 ### 7.2 手机暂不可用时可继续推进的小批
 
-- **小批 A：审核桥离线稳健性增强（对应 M3 + O2）**
-  - 为 `whyweft/receipts.py` 细化远端 24 小时同步过期提示（`stale_sync`）；
-  - 评估并实现受控的 `reject` 动作支持（或清晰的可配置策略）与 CLI 入口设计；
-  - 在 `tests/test_receipts.py` 补充完整离线单元测试并全量回归。
+- **小批 A：审核桥离线稳健性增强（对应 M3 + O2）— 已在 `handoff` 完成**
+  - 已在 `whyweft/api.py` 与 `whyweft/receipts.py` 细化远端 24 小时同步过期回执（`stale_sync`，`effective: None`）及恢复路径；
+  - 已实现默认安全的显式 `reject` 回调支持（重复幂等、防误伤已批准/隔离/未知项、同轮冲突拦截、远端 `sync_pending` 对称提示）与受保护的 `review-bridge` CLI（默认只读、显式 `--apply approve/reject` 才用本机密钥逐条签署并同步）；
+  - 已在 `tests/test_receipts.py` 扩展至 10 项离线单测并完成全量 87 项零跳过回归。
 - **小批 B：检索分类索引与密集失效压测（对应 O1）**
   - 为 `whyweft/search.py` 增加 `category` 索引列及旧索引无缝重建逻辑；
   - 在 `benchmark.py` 补充密集依赖失效过滤场景压测与回归断言（`tests/test_search.py`）；

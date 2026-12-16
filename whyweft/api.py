@@ -5,6 +5,9 @@ from .common import dump, slug, read, safe, atomic
 from .layout import CATS
 
 
+STALE_SYNC_ERROR = 'Sync the vault to refresh expired authorization'
+
+
 def clip(value, size):
     return value.encode()[:size].decode('utf-8', errors='ignore')
 
@@ -16,8 +19,9 @@ def call(home, tool, scope, action, data, profile=()):
     if 'cut' in vcs._trust(home)['devices'].get(state['device'], {'cut': {}}):
         raise ValueError('Revoked device')
     last = read(home / 'Workspace/last-sync.json', {})
-    stale = state.get('url') and (not last or
-        datetime.now(timezone.utc) - datetime.fromisoformat(last['at']) >= timedelta(hours=24))
+    at = last.get('at')
+    stale = bool(state.get('url')) and (not at or
+        datetime.now(timezone.utc) - datetime.fromisoformat(at) >= timedelta(hours=24))
     if action == 'submit':
         return store.submit(home, tool, scope, data)
     if action == 'suggest':
@@ -27,7 +31,7 @@ def call(home, tool, scope, action, data, profile=()):
         atomic(home / 'Workspace/身份建议' / (store.digest([tool, text]) + '.md'), text)
         return {'status': '仅本人可见'}
     if stale:
-        raise ValueError('Sync the vault to refresh expired authorization')
+        raise ValueError(STALE_SYNC_ERROR)
     db = store.database(home)
     if action == 'mark':
         return {'counted': search.mark(db, scope, slug(data['id']), int(data['revision']),

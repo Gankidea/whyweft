@@ -165,14 +165,15 @@ ww grant-policy "$GRANT_ID" --global on
 |---|---|
 | `true` | 已批准且对应版本可读。核对 `card_id` 和 `revision`。远端模式还会检查当前主线的同步记录。 |
 | `false` | 当前未生效。检查 `detail`，区分待审、驳回、隔离、撤回或版本替换等情况。 |
-| `null` | 暂时无法确认。若为 `sync_pending`，等 Mac 同步后再查，无需重新批准。 |
+| `null` | 暂时无法确认。若为 `sync_pending`，等 Mac 同步后再查；若为 `stale_sync`，表示远端同步已超 24 小时，先在 Mac 执行 `sync` 再用 `status` 查证，均无需重新批准或驳回。 |
 
 ### 自建审核桥
 
-在可信端调用 `whyweft.receipts.process(home, root, approve)`。`home` 是本机库路径，`root` 是专用的桥目录，两者均传入 `pathlib.Path`。`approve` 接收待审 ID 列表，由部署方核实本人批准意愿并逐条签署。远端模式每次签署后先同步，再处理下一条。传输、手机提醒和签名脚本需自行提供。
+在可信端调用 `whyweft.receipts.process(home, root, approve=None, reject=None)`。`home` 是本机库路径，`root` 是位于库外的专用桥目录，两者均传入 `pathlib.Path`。`approve` 与 `reject` 均为显式回调，接收待审 ID 列表，由部署方核实本人意愿并逐条签署；默认不启用 `reject`，未传的写动作不会执行。远端模式每次签署后先同步，再处理下一条。传输、手机提醒和签名脚本需自行提供。
 
 - 该函数会扫描整个 `inbox`。只接收已核实来源的请求，分支写权限本身不能证明本人同意。目录中的 `queue.json` 含预览，`proposals` 含待审全文。使用私有通道，限定可读范围。
-- `approve` 请求去掉重复 ID，跳过已批准项。同批含未知、已驳回或隔离项时不会启动签署。执行途中仍可能部分成功。队列和回执取自处理后的同一份记录，超时后用 `status` 查证。
+- `approve` 与 `reject` 请求均会去重并跳过此前同类决议项；同批含另一决议、未知或隔离项时整批拦截不执行。执行途中仍可能部分成功。队列和回执取自处理后的同一份记录，超时后用 `status` 查证。
+- 所有者本机 CLI 提供受保护的 `ww review-bridge <桥目录>`：默认以**纯只读模式**运行（刷新 `queue.json`/`proposals` 并仅响应 `status` 请求，保留待签请求不消费，无需 `WHYWEFT_OWNER_KEY`）；仅在可信端核验来源后显式传入 `--apply approve` 和/或 `--apply reject` 时，才使用本机 `WHYWEFT_OWNER_KEY` 逐条签署并在远端模式下每条后同步。桥目录禁止位于库内或使用符号链接。
 - 同名回执已存在时跳过请求。隐藏草稿不会执行。[查看临时库测试](tests/test_receipts.py)
 
 ## 升级助手接入
