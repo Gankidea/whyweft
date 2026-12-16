@@ -42,7 +42,7 @@
 | `whyweft/maintenance.py` | 每日对账日报、外部附件 SHA-256 绑定、`launchd` 调度生成与 CMS 加密备份 |
 | `whyweft/hosts.py` | 单源宿主指令块同步与可支持宿主 JSON MCP 注册升级（含变更前备份） |
 | `whyweft/receipts.py` | 手机/外部审核桥批处理核心 `process(home, root, approve=None, reject=None)`、逐项状态核验与受保护 `review-bridge` CLI |
-| `tests/` | 10 个单元测试模块（`test_bridge`、`test_end_to_end`、`test_hosts`、`test_maintenance`、`test_receipts`、`test_retrieval_budget`、`test_search`、`test_v13`、`test_vcs`、`test_weave`），`handoff` 当前共 87 项测试（`v1.5.0` 基线 83 项） |
+| `tests/` | 10 个单元测试模块（`test_bridge`、`test_end_to_end`、`test_hosts`、`test_maintenance`、`test_receipts`、`test_retrieval_budget`、`test_search`、`test_v13`、`test_vcs`、`test_weave`），`handoff` 当前共 92 项测试（`v1.5.0` 基线 83 项） |
 
 ---
 
@@ -109,7 +109,7 @@
 
 | 编号 | 优化点 | 依据类型 | 具体线索与建议 |
 |---|---|---|---|
-| O1 | `search.py` 按 `category` 过滤依赖 `json_extract` 且密集失效场景检查开销上升 | **已有证据** | `whyweft/search.py:224` 使用 `json_extract(cards.data, '$.category')=?`，且 `VERIFICATION.md:50` 明确指出失效候选密集时会检查更多记录。建议在 SQLite `cards` 表新增独立的 `category TEXT` 索引列（需同步迁移旧索引），并在 `benchmark.py` 增加密集依赖失效场景基准对比。 |
+| O1 | `search.py` 按 `category` 过滤依赖 `json_extract` 且密集失效场景检查开销上升 | **已在 `handoff` 完成优化** | `whyweft/search.py`（`SCHEMA_VERSION = 2`）新增独立 `category TEXT` 列、`recent_category`/`subjects` 复合索引、查询内依赖查找缓存及旧索引自动原子重建，`whyweft/store.py` 纳入 schema 版本校验；`benchmark.py` 新增密集依赖失效与分类过滤场景并输出 P50/P95/P99 与检查开销，`tests/test_search.py` 已补齐回归单测。 |
 | O2 | `receipts.py` 对远端 24 小时同步过期报错提示过于笼统 | **已在 `handoff` 完成优化** | `whyweft/api.py` 抽取 `STALE_SYNC_ERROR` 并兼容缺失 `at` 时间戳；`whyweft/receipts.py` 精准返回 `stale_sync`（`effective: None`）与同步后 `status` 查证指引，已在 `tests/test_receipts.py` 补齐离线回归测试。 |
 | O3 | `hosts.py` 跳过已有同名 MCP 条目时无法发现路径漂移 | **已有证据** | `whyweft/hosts.py:56-59` 检测到 `'whyweft' in servers` 即返回 `None`，若用户移动了源码目录（见 `CHANGELOG.md:20`），旧 `PYTHONPATH` 或 Python 路径不会被发现。建议新增 `--dry-run` 预检与可选的路径一致性诊断/刷新模式。 |
 | O4 | 大库重建索引期间 `locked(home)` 串行锁与 5 秒套接字超时潜在竞争 | **待复现假设** | `whyweft/bridge.py:192-200` 在全局文件锁内同步执行 `store.database(home)` 重建，而客户端/服务端 `conn.settimeout(5)`（`bridge.py:234`）。当万级卡片触发冷重建且并发写入时是否会超时，需先用高并发隔离脚本复现后再决定优化方向。 |
@@ -131,10 +131,10 @@
   - 已在 `whyweft/api.py` 与 `whyweft/receipts.py` 细化远端 24 小时同步过期回执（`stale_sync`，`effective: None`）及恢复路径；
   - 已实现默认安全的显式 `reject` 回调支持（重复幂等、防误伤已批准/隔离/未知项、同轮冲突拦截、远端 `sync_pending` 对称提示）与受保护的 `review-bridge` CLI（默认只读、显式 `--apply approve/reject` 才用本机密钥逐条签署并同步）；
   - 已在 `tests/test_receipts.py` 扩展至 10 项离线单测并完成全量 87 项零跳过回归。
-- **小批 B：检索分类索引与密集失效压测（对应 O1）**
-  - 为 `whyweft/search.py` 增加 `category` 索引列及旧索引无缝重建逻辑；
-  - 在 `benchmark.py` 补充密集依赖失效过滤场景压测与回归断言（`tests/test_search.py`）；
-  - 记录优化前后的对比数据。
+- **小批 B：检索分类索引与密集失效压测（对应 O1）— 已在 `handoff` 完成**
+  - 已在 `whyweft/search.py`（`SCHEMA_VERSION = 2`）与 `whyweft/store.py` 落地独立 `category TEXT` 列、复合索引（`recent_category`、`subjects`）、单次查询内依赖查找缓存，以及旧索引（缺 `category` 列或 schema 过旧）自动原子重建与失败回退保护；
+  - 已在 `benchmark.py` 补充 5 组密集依赖失效与分类过滤压测场景（保留全部既有参数与 JSONL 输出兼容），输出 P50/P95/P99 与检查开销指标；
+  - 已在 `tests/test_search.py` 扩展至 18 项单测并完成全量 92 项零跳过回归。
 - **小批 C：宿主升级体检与路径漂移诊断（对应 O3 + M4）**
   - 为 `whyweft/hosts.py` 增加只读预检（`--dry-run`）与源码路径/解释器路径漂移检查；
   - 评估补齐 `gemini` CLI 配置路径支持并在 `tests/test_hosts.py` 完成全隔离单测验证。

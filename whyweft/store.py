@@ -238,9 +238,10 @@ def database(home, force=False):
     marker = home / 'Workspace/search.json'
     vcs.verify(home)
     aliases = read(home / 'Workspace/search-aliases.json', {})
-    stamp = digest([vcs.stamp(home), sorted(p.name for p in queue(home).glob('*.json')), aliases])
+    stamp = digest([search.SCHEMA_VERSION, vcs.stamp(home),
+                    sorted(p.name for p in queue(home).glob('*.json')), aliases])
     old = read(marker, {})
-    if not force and db.exists() and old.get('stamp') == stamp:
+    if not force and db.exists() and old.get('stamp') == stamp and search.compatible(db):
         return db
     cards, _, decisions, events, pending, _ = snapshot(home)
     docs = {i: c for i, c in cards.items() if c['category'] != '01'}
@@ -259,7 +260,7 @@ def database(home, force=False):
     hashes_file = home / 'Workspace/search.hashes'
     before = read(hashes_file, {})
     marker.unlink(missing_ok=True)
-    if force or not db.exists() or not before:
+    if force or not db.exists() or not before or not search.compatible(db):
         search.rebuild(db, docs.values())
     else:
         search.update(db, [c for i, c in docs.items() if hashes[i] != before.get(i)],

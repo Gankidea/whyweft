@@ -1,12 +1,45 @@
+from contextlib import closing
+import json
+import os
 from pathlib import Path
 import sqlite3
+import stat
+import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from whyweft import search
+from whyweft import api, layout, search, store
 
 
 TODAY = "2026-12-13"
+LEGACY_V1_SCHEMA = """
+CREATE TABLE cards (
+  id TEXT PRIMARY KEY, scope TEXT, pending INTEGER, rev INTEGER,
+  subject TEXT, created TEXT, conflict INTEGER, expires TEXT, data TEXT
+);
+CREATE INDEX recent ON cards(scope,pending,conflict DESC,created DESC,id);
+CREATE INDEX subjects ON cards(scope,pending,subject);
+CREATE VIRTUAL TABLE terms USING fts5(
+  text, tokenize='trigram case_sensitive 1', content=''
+);
+"""
+
+
+def build_legacy_v1(db, docs):
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.executescript(LEGACY_V1_SCHEMA)
+        for doc in docs:
+            created = doc.get("created_at") or ""
+            pending = bool(doc.get("pending"))
+            cursor = conn.execute(
+                "INSERT INTO cards VALUES (?,?,?,?,?,?,?,?,?)", (
+                    doc["id"], doc["scope"], pending, doc["revision"],
+                    search._norm(doc.get("subject", "")), doc.get("recorded_at", created),
+                    bool(doc.get("conflict")), "9999-12-31",
+                    json.dumps(doc, ensure_ascii=False, separators=(",", ":"))))
+            conn.execute("INSERT INTO terms(rowid,text) VALUES (?,?)",
+                         (cursor.lastrowid, search._index_text(doc)))
 
 
 def card(key, **kwargs):
@@ -173,6 +206,177 @@ class SearchTests(unittest.TestCase):
         self.assertIn("shared", result)
         self.assertIn("new0", result)
         self.assertEqual(self.ids("回滚", limit=2), ["new0", "new1"])
+
+    def test_category_column_indexes_and_scoped_queries(self):
+        search.rebuild(self.db, [
+            card("a03", scope="alpha", category="03"),
+            card("a21", scope="alpha", category="21"),
+            card("a21p", scope="alpha", category="21", pending=True),
+            card("b21", scope="beta", category="21"),
+            card("g05", scope="global", category="05"),
+            card("g21", scope="global", category="21"),
+        ])
+        self.assertTrue(search.compatible(self.db))
+        with closing(sqlite3.connect(self.db)) as conn:
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], search.SCHEMA_VERSION)
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(cards)")}
+            self.assertIn("category", cols)
+            idxs = {row[1] for row in conn.execute("PRAGMA index_list(cards)")}
+            self.assertTrue({"recent", "recent_category", "subjects"} <= idxs)
+            plan = " ".join(
+                row[3] for row in conn.execute(
+                    "EXPLAIN QUERY PLAN SELECT data FROM cards "
+                    "WHERE cards.scope=? AND cards.pending=? AND cards.expires>? "
+                    "AND cards.category=? ORDER BY conflict DESC,created DESC,id",
+                    ("alpha", 0, TODAY, "21")))
+            self.assertIn("recent_category", plan)
+            self.assertNotIn("TEMP B-TREE", plan)
+        self.assertEqual(self.ids(briefing=True, category="21"), ["a21", "g21"])
+        self.assertEqual(self.ids("回滚", category="21"), ["a21", "g21"])
+        self.assertEqual(self.ids("回滚", scope="global", category="21"), ["g21"])
+        self.assertEqual(self.ids("", scope="global", category="05"), ["g05"])
+        self.assertEqual(self.ids("", category="21", pending=True), ["a21p"])
+
+    def test_legacy_schema_auto_rebuilds_atomically_and_preserves_usage(self):
+        docs = [card("old03", category="03"), card("old21", category="21"),
+                card("g05", scope="global", category="05")]
+        build_legacy_v1(self.db, docs)
+        self.assertFalse(search.compatible(self.db))
+        # Seed a citation on the legacy index, which also verifies get/mark work seamlessly.
+        self.assertTrue(search.mark(self.db, "alpha", "old21", 1, "task1", today=TODAY))
+        self.assertTrue(search.compatible(self.db))
+        self.assertEqual(search.counts(self.db, today=TODAY), {"old21": 1})
+
+        # Re-create legacy v1 DB (preserving the existing .usage file) and open via query().
+        self.db.unlink()
+        build_legacy_v1(self.db, docs)
+        self.assertFalse(search.compatible(self.db))
+        self.assertEqual(self.ids("回滚", category="21"), ["old21"])
+        self.assertEqual(self.ids("", scope="global", category="05"), ["g05"])
+        self.assertTrue(search.compatible(self.db))
+        self.assertEqual(stat.S_IMODE(self.db.stat().st_mode), 0o600)
+        self.assertEqual(search.counts(self.db, today=TODAY), {"old21": 1})
+
+        # Failed update on a legacy DB must leave the existing snapshot intact.
+        self.db.unlink()
+        build_legacy_v1(self.db, [card("x", category="03")])
+        self.assertFalse(search.compatible(self.db))
+        with self.assertRaises(sqlite3.IntegrityError):
+            search.update(self.db, [card("x", body="不要保存"), card("x")])
+        self.assertFalse(search.compatible(self.db))
+        self.assertEqual(self.ids("回滚", category="03"), ["x"])
+        self.assertEqual(self.ids("不要保存"), [])
+
+        # Valid update on a legacy DB upgrades atomically and applies the change.
+        self.db.unlink()
+        build_legacy_v1(self.db, [card("x", category="03")])
+        search.update(self.db, [card("y", category="21")])
+        self.assertTrue(search.compatible(self.db))
+        self.assertEqual(self.ids("", category="03"), ["x"])
+        self.assertEqual(self.ids("", category="21"), ["y"])
+
+    def test_failed_legacy_rebuild_leaves_snapshot_untouched(self):
+        build_legacy_v1(self.db, [card("ok", category="03")])
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("UPDATE cards SET data='{bad json' WHERE id='ok'")
+        before = self.db.read_bytes()
+        with self.assertRaises(json.JSONDecodeError):
+            self.ids("回滚", category="03")
+        self.assertEqual(self.db.read_bytes(), before)
+
+    def test_dense_invalid_dependencies_with_category_filter(self):
+        docs = [
+            card("stale_root", revision=2, category="03", created_at="2026-12-09", body="已升级"),
+            card("valid_21", category="21", created_at="2026-12-10"),
+            card("valid_03", category="03", created_at="2026-12-10"),
+            card("global_05", scope="global", category="05", created_at="2026-12-10"),
+        ]
+        for i in range(120):
+            dep = "stale_root@1" if i < 100 else f"missing_{i}@1"
+            docs.append(card(f"bad_{i}", category="03", created_at=TODAY, depends_on=[dep]))
+        search.rebuild(self.db, docs)
+
+        # Filtering by category 21 skips all 120 invalid category-03 rows before dependency checks.
+        for kw in ({"text": ""}, {"text": "回滚"}, {"symbol": "validate_cache"}):
+            with self.subTest(target="21", kw=kw):
+                st = {}
+                rows = search.query(self.db, "alpha", kw.get("text", ""),
+                                    symbol=kw.get("symbol"), category="21", today=TODAY, stats=st)
+                self.assertEqual([r["id"] for r in rows], ["valid_21"])
+                self.assertEqual(st["rows_checked"], 1)
+                self.assertEqual(st["invalid_skipped"], 0)
+                self.assertEqual(st["dep_lookups"], 0)
+
+        # Same-category dense invalidation recovers valid_03 and caches shared stale_root@1 lookup.
+        for kw in ({"text": ""}, {"text": "回滚"}, {"symbol": "validate_cache"}):
+            with self.subTest(target="03", kw=kw):
+                st = {}
+                rows = search.query(self.db, "alpha", kw.get("text", ""),
+                                    symbol=kw.get("symbol"), category="03", today=TODAY, stats=st)
+                self.assertIn("valid_03", [r["id"] for r in rows])
+                self.assertTrue(all(r["category"] == "03" for r in rows))
+                self.assertEqual(st["invalid_skipped"], 120)
+                self.assertEqual(st["dep_lookups"], 21)
+
+        # global_only + category isolates shared records from project invalid noise.
+        st = {}
+        rows = search.query(self.db, "global", "", category="05", today=TODAY, stats=st)
+        self.assertEqual([r["id"] for r in rows], ["global_05"])
+        self.assertEqual(st["rows_checked"], 1)
+        self.assertEqual(st["invalid_skipped"], 0)
+
+    def test_store_database_rebuilds_legacy_index_and_api_category_queries(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            key = root / "owner"
+            home = root / "vault"
+            subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True)
+            with patch.dict(os.environ, WHYWEFT_OWNER_KEY=str(key)):
+                layout.initialize(home, key, "mac")
+                store.owner_change(home, "create", "p03", dict(
+                    scope="orders", subject="ord/dec", title="订单决策回滚",
+                    body="项目决策回滚记录", category="03"))
+                store.owner_change(home, "create", "p21", dict(
+                    scope="orders", subject="ord/tech", title="订单技术回滚",
+                    body="项目技术回滚方案", category="21"))
+                store.owner_change(home, "create", "g21", dict(
+                    scope="global", subject="pub/tech", title="通用技术回滚",
+                    body="全局技术回滚方案", category="21"))
+                store.owner_change(home, "create", "g05", dict(
+                    scope="global", subject="pub/rule", title="通用规范回滚",
+                    body="全局规范回滚准则", category="05"))
+
+                opened = api.call(home, "claude", "orders", "open", {"category": "21"})
+                self.assertEqual({r["id"] for r in opened["approved"]}, {"p21", "g21"})
+                searched = api.call(home, "claude", "orders", "search",
+                                    {"text": "回滚", "category": "21"})
+                self.assertEqual({r["id"] for r in searched["approved"]}, {"p21", "g21"})
+                shared = api.call(home, "claude", "orders", "search",
+                                  {"text": "回滚", "category": "21", "global_only": True})
+                self.assertEqual([r["id"] for r in shared["approved"]], ["g21"])
+                shared_open = api.call(home, "claude", "orders", "open",
+                                       {"category": "05", "global_only": True})
+                self.assertEqual([r["id"] for r in shared_open["approved"]], ["g05"])
+
+                # Replace the live cache with a legacy v1 SQLite file while keeping search.json intact.
+                db = home / "Workspace/search.sqlite"
+                cards = store.records(home)[0]
+                db.unlink()
+                build_legacy_v1(db, [c for c in cards.values() if c["category"] != "01"])
+                self.assertFalse(search.compatible(db))
+
+                rebuilt = api.call(home, "claude", "orders", "search",
+                                   {"text": "回滚", "category": "21"})
+                self.assertEqual({r["id"] for r in rebuilt["approved"]}, {"p21", "g21"})
+                self.assertTrue(search.compatible(db))
+
+                # Corrupted cache file is also safely rebuilt from authoritative Markdown cards.
+                db.write_bytes(b"not a valid sqlite database")
+                self.assertFalse(search.compatible(db))
+                recovered = api.call(home, "claude", "orders", "open",
+                                     {"category": "05", "global_only": True})
+                self.assertEqual([r["id"] for r in recovered["approved"]], ["g05"])
+                self.assertTrue(search.compatible(db))
 
 
 if __name__ == "__main__":
