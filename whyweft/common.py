@@ -23,8 +23,11 @@ _SECRET = re.compile(
     r"|(?<![a-z0-9])(?:1[3-9]\d{9}|\d{15,19}|\d{17}X)(?![a-z0-9])", re.I)
 
 
+_CTRL = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f]')
+
+
 def safe(text: str) -> str:
-    if not isinstance(text, str) or any(ord(c) < 32 and c not in '\n\t\r' for c in text):
+    if not isinstance(text, str) or _CTRL.search(text):
         raise ValueError("Invalid text")
     if _SECRET.search(text):
         raise ValueError("Possible secret, personal number or local path. Redact before submitting")

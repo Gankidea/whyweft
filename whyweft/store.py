@@ -2,13 +2,14 @@
 import hashlib
 import os
 import re
+import tempfile
 import uuid
 from datetime import datetime, timezone, date, timedelta
 from pathlib import Path
 import json
 
 from . import search, vcs, weave
-from .common import atomic, safe, dump, read, slug
+from .common import atomic, safe, dump, locked, read, slug
 from .layout import CATS, TOPICS
 
 PERIOD = {'short': 7, 'medium': 45, 'long': 180}
@@ -73,7 +74,7 @@ def check(doc, identity=False):
     for key in ('valid_until', 'created_at', 'review_due', 'verified_at'):
         if doc.get(key):
             date.fromisoformat(doc[key])
-    safe(dump(doc))
+    safe(dump({k: v for k, v in doc.items() if k != 'body'}))
 
 
 def path_for(home, c):
@@ -204,7 +205,7 @@ def pending_view(events, cards, decisions):
     return pending, held
 
 
-def snapshot(home):
+def _base_snapshot(home):
     vcs.verify(home)
     cards, paths, decisions = records(home)
     events, proofs = {}, {}
@@ -222,6 +223,11 @@ def snapshot(home):
         if source and card['status'] == 'active':
             if source not in decisions or decisions[source]['group'] in missing:
                 card['status'] = 'missing'
+    return cards, paths, decisions, events
+
+
+def _merge_queue(home, cards, decisions, base_events):
+    events = dict(base_events)
     for path in queue(home).glob('*.json'):
         e = read(path)
         if events.setdefault(e['id'], e) != e:
@@ -229,25 +235,29 @@ def snapshot(home):
     pending, held = pending_view(events, cards, decisions)
     if set(pending).intersection(cards):
         raise ValueError('Proposal collision with official card')
+    return events, pending, held
+
+
+def snapshot(home):
+    cards, paths, decisions, base_events = _base_snapshot(home)
+    events, pending, held = _merge_queue(home, cards, decisions, base_events)
     return cards, paths, decisions, events, pending, held
 
 
-def database(home, force=False):
-    """Cache keyed by verified branch heads. Never index profile or staging."""
-    db = home / 'Workspace/search.sqlite'
-    marker = home / 'Workspace/search.json'
+def _db_state(home):
     vcs.verify(home)
+    vcs_stamp = vcs.stamp(home)
     aliases = read(home / 'Workspace/search-aliases.json', {})
-    stamp = digest([search.SCHEMA_VERSION, vcs.stamp(home),
-                    sorted(p.name for p in queue(home).glob('*.json')), aliases])
-    old = read(marker, {})
-    if not force and db.exists() and old.get('stamp') == stamp and search.compatible(db):
-        return db
-    cards, _, decisions, events, pending, _ = snapshot(home)
-    docs = {i: c for i, c in cards.items() if c['category'] != '01'}
-    # Local vocabulary affects only approved global search projections, never source cards.
     if not isinstance(aliases, dict):
         raise ValueError('Invalid search aliases')
+    stamp = digest([search.SCHEMA_VERSION, vcs_stamp,
+                    sorted(p.name for p in queue(home).glob('*.json')), aliases])
+    return vcs_stamp, aliases, stamp
+
+
+def _project_docs(cards, aliases, pending):
+    docs = {i: c for i, c in cards.items() if c['category'] != '01'}
+    # Local vocabulary affects only approved global search projections, never source cards.
     for i, card in docs.items():
         if card['scope'] == 'global' and card['subject'] in aliases:
             extra = aliases[card['subject']]
@@ -256,6 +266,30 @@ def database(home, force=False):
                 raise ValueError('Invalid search aliases')
             docs[i] = dict(card, tags=card.get('tags', []) + [safe(t) for t in extra])
     docs.update(pending)
+    return docs
+
+
+def database_if_ready(home):
+    """Return the index path when up to date and schema-compatible, else None."""
+    db = home / 'Workspace/search.sqlite'
+    marker = home / 'Workspace/search.json'
+    _, _, stamp = _db_state(home)
+    old = read(marker, {})
+    if db.exists() and old.get('stamp') == stamp and search.compatible(db):
+        return db
+    return None
+
+
+def database(home, force=False):
+    """Cache keyed by verified branch heads. Never index profile or staging."""
+    db = home / 'Workspace/search.sqlite'
+    marker = home / 'Workspace/search.json'
+    _, aliases, stamp = _db_state(home)
+    old = read(marker, {})
+    if not force and db.exists() and old.get('stamp') == stamp and search.compatible(db):
+        return db
+    cards, _, decisions, events, pending, _ = snapshot(home)
+    docs = _project_docs(cards, aliases, pending)
     hashes = {i: digest(c) for i, c in docs.items()}
     hashes_file = home / 'Workspace/search.hashes'
     before = read(hashes_file, {})
@@ -269,6 +303,66 @@ def database(home, force=False):
     atomic(hashes_file, dump(hashes))
     atomic(marker, dump(dict(stamp=stamp, conflicts=conflicts)))
     return db
+
+
+def refresh_database_unlocked(home):
+    """Build or scan outside locked(home), then commit atomically under a short lock."""
+    db = home / 'Workspace/search.sqlite'
+    marker = home / 'Workspace/search.json'
+    hashes_file = home / 'Workspace/search.hashes'
+    with locked(home):
+        vcs_stamp, aliases, stamp = _db_state(home)
+        old = read(marker, {})
+        if db.exists() and old.get('stamp') == stamp and search.compatible(db):
+            return db
+        before = read(hashes_file, {})
+        need_rebuild = not db.exists() or not before or not search.compatible(db)
+
+    with tempfile.TemporaryDirectory(dir=home / 'Workspace') as tmp:
+        staged = Path(tmp) / 'index'
+        try:
+            cards, _, decisions, base_events = _base_snapshot(home)
+            _, pending, _ = _merge_queue(home, cards, decisions, base_events)
+            docs = _project_docs(cards, aliases, pending)
+            hashes = {i: digest(c) for i, c in docs.items()}
+            if need_rebuild:
+                search.rebuild(staged, docs.values())
+        except Exception:
+            with locked(home):
+                return database(home)
+
+        with locked(home):
+            vcs_stamp_now, aliases_now, stamp_now = _db_state(home)
+            old = read(marker, {})
+            if db.exists() and old.get('stamp') == stamp_now and search.compatible(db):
+                return db
+            if vcs_stamp_now != vcs_stamp or aliases_now != aliases:
+                return database(home)
+            if stamp_now != stamp:
+                _, pending_now, _ = _merge_queue(home, cards, decisions, base_events)
+                docs_now = _project_docs(cards, aliases_now, pending_now)
+                hashes_now = {i: digest(c) for i, c in docs_now.items()}
+                if need_rebuild:
+                    changed = [c for i, c in docs_now.items() if hashes_now[i] != hashes.get(i)]
+                    removed = set(hashes) - set(hashes_now)
+                    if changed or removed:
+                        search.update(staged, changed, removed)
+                pending, docs, hashes = pending_now, docs_now, hashes_now
+            conflicts = [[c['scope'], c['id'], c['created_at']] for c in pending.values() if c['conflict']]
+            if need_rebuild:
+                marker.unlink(missing_ok=True)
+                staged.chmod(0o600)
+                os.replace(staged, db)
+            else:
+                before_now = read(hashes_file, {})
+                if not db.exists() or not before_now or not search.compatible(db):
+                    return database(home)
+                marker.unlink(missing_ok=True)
+                search.update(db, [c for i, c in docs.items() if hashes[i] != before_now.get(i)],
+                              set(before_now) - set(docs))
+            atomic(hashes_file, dump(hashes))
+            atomic(marker, dump(dict(stamp=stamp_now, conflicts=conflicts)))
+            return db
 
 
 def _write(home, changes, rows, action, paths, batch=None):

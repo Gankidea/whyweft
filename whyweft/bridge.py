@@ -1,5 +1,6 @@
 """Local owner broker and capability-limited CLI / MCP clients."""
 import argparse
+from contextlib import nullcontext
 import hashlib
 import json
 import os
@@ -8,12 +9,14 @@ import secrets
 import socket
 import stat
 import sys
+import threading
 import time
 
 from . import __version__, api, layout, store
 from .common import atomic, dump, locked, read, slug
 
 LIMIT = 65536
+_MAX_WORKERS = 16
 READ = ('open', 'search', 'read')
 WRITE = ('submit', 'mark', 'suggest')
 VERSIONS = ('2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05')
@@ -187,20 +190,42 @@ def _resolve_scope(home, rule, cwd):
     return rule['scope']
 
 
-def _dispatch(home, req):
+def _authorize(home, gid, token, action, data, cwd):
+    rule = read(_grants(home) / (gid + '.json'))
+    if (not rule or time.time() >= rule['expires']
+            or not secrets.compare_digest(rule['hash'], hashlib.sha256(token.encode()).hexdigest())
+            or action not in READ + (WRITE if rule['write'] else ())):
+        raise ValueError('Access denied')
+    _validate(action, data)
+    scope = _resolve_scope(home, rule, cwd)
+    return rule, scope
+
+
+def _dispatch(home, req, rebuild_lock=None):
     gid, token, action = slug(req['id']), req['token'], req['action']
     cwd = req.get('cwd', '')
     if not isinstance(cwd, str) or len(cwd) > 4096:
         raise ValueError('Invalid working directory')
+    data = req['data']
     with locked(home):
-        rule = read(_grants(home) / (gid + '.json'))
-        if (not rule or time.time() >= rule['expires']
-                or not secrets.compare_digest(rule['hash'], hashlib.sha256(token.encode()).hexdigest())
-                or action not in READ + (WRITE if rule['write'] else ())):
-            raise ValueError('Access denied')
-        _validate(action, req['data'])
-        scope = _resolve_scope(home, rule, cwd)
-        return api.call(home, rule['tool'], scope, action, req['data'], rule['profile'])
+        rule, scope = _authorize(home, gid, token, action, data, cwd)
+        if action in ('submit', 'suggest'):
+            return api.call(home, rule['tool'], scope, action, data, rule['profile'])
+        api.check_read_access(home)
+        db = store.database_if_ready(home)
+        if db is not None:
+            return api.call(home, rule['tool'], scope, action, data, rule['profile'], db=db)
+    with rebuild_lock or nullcontext():
+        with locked(home):
+            rule, scope = _authorize(home, gid, token, action, data, cwd)
+            api.check_read_access(home)
+            db = store.database_if_ready(home)
+            if db is not None:
+                return api.call(home, rule['tool'], scope, action, data, rule['profile'], db=db)
+        store.refresh_database_unlocked(home)
+    with locked(home):
+        rule, scope = _authorize(home, gid, token, action, data, cwd)
+        return api.call(home, rule['tool'], scope, action, data, rule['profile'])
 
 
 def _line(conn):
@@ -209,6 +234,43 @@ def _line(conn):
         if len(line) > LIMIT or not line.endswith(b'\n'):
             raise ValueError('Invalid request')
         return json.loads(line)
+
+
+def _handle_conn(home, conn, sem, rebuild_lock):
+    try:
+        with conn:
+            conn.settimeout(5)
+            try:
+                result = {'result': _dispatch(home, _line(conn), rebuild_lock)}
+            except Exception:
+                # Never relay vault paths, rejected content or Git diagnostics.
+                result = {'error': 'Request denied, invalid, or unavailable'}
+            try:
+                conn.sendall((dump(result) + '\n').encode())
+            except OSError:
+                pass
+    finally:
+        sem.release()
+
+
+def _serve_loop(home, listener):
+    sem = threading.BoundedSemaphore(_MAX_WORKERS)
+    rebuild_lock = threading.Lock()
+    while True:
+        sem.acquire()
+        try:
+            conn, _ = listener.accept()
+        except BaseException:
+            sem.release()
+            raise
+        try:
+            threading.Thread(
+                target=_handle_conn, args=(home, conn, sem, rebuild_lock), daemon=True
+            ).start()
+        except BaseException:
+            sem.release()
+            conn.close()
+            raise
 
 
 def _serve(home, args):
@@ -231,19 +293,7 @@ def _serve(home, args):
         endpoint.chmod(0o600)
         listener.listen()
         try:
-            while True:
-                conn, _ = listener.accept()
-                with conn:
-                    conn.settimeout(5)
-                    try:
-                        result = {'result': _dispatch(home, _line(conn))}
-                    except Exception:
-                        # Never relay vault paths, rejected content or Git diagnostics.
-                        result = {'error': 'Request denied, invalid, or unavailable'}
-                    try:
-                        conn.sendall((dump(result) + '\n').encode())
-                    except OSError:
-                        pass
+            _serve_loop(home, listener)
         finally:
             endpoint.unlink(missing_ok=True)
 

@@ -1,4 +1,7 @@
 """End-to-end tests for the real broker, CLI and MCP stdio client."""
+import argparse
+import concurrent.futures
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -6,11 +9,13 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
+from unittest.mock import patch
 
-from whyweft import __version__, layout
-from whyweft.common import atomic, dump, read
+from whyweft import __version__, bridge, layout, search, store
+from whyweft.common import atomic, dump, locked, read
 
 
 class BridgeTest(unittest.TestCase):
@@ -181,3 +186,192 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual([r['id'] for r in lookup()], ['plan_global'])
         aliases.unlink()
         self.assertFalse(lookup())
+
+
+class BridgeConcurrencyTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name).resolve()
+        self.root = root
+        self.home = root / 'v'
+        self.key = root / 'key'
+        self.writer = root / 'w.json'
+        self.reader = root / 'r.json'
+        self.sock = root / 'b.sock'
+        with socket.socket(socket.AF_UNIX) as probe:
+            try:
+                probe.bind(str(root / 'probe'))
+            except PermissionError:
+                self.skipTest('Unix sockets disallowed here; run outside the sandbox')
+        subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', str(self.key)], check=True)
+        prev_umask = os.umask(0o077)
+        try:
+            layout.initialize(self.home, self.key, 'test')
+            with patch.dict(os.environ, WHYWEFT_OWNER_KEY=str(self.key)):
+                store.owner_change(self.home, 'create', 'seed_card', dict(
+                    scope='a', subject='seed/topic', title='基础缓存策略',
+                    body='包含 validate_cache 回滚步骤', category='21'))
+            self.grant = bridge._grant(self.home, argparse.Namespace(
+                tool='codex', scope='a', profile=[], write=True, hours=24,
+                credential=self.writer, socket=self.sock, global_access=False, scopes=[]))
+            self.read_grant = bridge._grant(self.home, argparse.Namespace(
+                tool='workbuddy', scope='a', profile=[], write=False, hours=24,
+                credential=self.reader, socket=self.sock, global_access=False, scopes=[]))
+        finally:
+            os.umask(prev_umask)
+        self.listener = socket.socket(socket.AF_UNIX)
+        self.listener.bind(str(self.sock))
+        self.sock.chmod(0o600)
+        self.listener.listen()
+        self.addCleanup(self._stop_server)
+        self.server_thread = threading.Thread(
+            target=self._run_server, daemon=True)
+        self.server_thread.start()
+
+    def _run_server(self):
+        try:
+            bridge._serve_loop(self.home, self.listener)
+        except OSError:
+            pass
+
+    def _stop_server(self):
+        try:
+            self.listener.close()
+        finally:
+            self.sock.unlink(missing_ok=True)
+
+    def _req(self, cred_path, action, data=None, timeout=10.0):
+        obj = read(cred_path)
+        payload = dump(dict(id=obj['id'], token=obj['token'], action=action,
+                            data=data or {}, cwd=str(self.root))) + '\n'
+        with socket.socket(socket.AF_UNIX) as conn:
+            conn.settimeout(timeout)
+            conn.connect(obj['socket'])
+            conn.sendall(payload.encode())
+            resp = bridge._line(conn)
+        if 'error' in resp:
+            raise ValueError(resp['error'])
+        return resp['result']
+
+    def _drop_index(self):
+        for name in ('search.sqlite', 'search.json', 'search.hashes'):
+            (self.home / 'Workspace' / name).unlink(missing_ok=True)
+
+    def test_slow_cold_rebuild_does_not_hold_vault_lock_or_block_submit_and_coalesces_reads(self):
+        self._drop_index()
+        real_rebuild = search.rebuild
+        started = threading.Event()
+        release = threading.Event()
+        calls = 0
+        calls_lock = threading.Lock()
+
+        def slow_rebuild(db, docs):
+            nonlocal calls
+            with calls_lock:
+                calls += 1
+            started.set()
+            self.assertTrue(release.wait(timeout=5))
+            return real_rebuild(db, docs)
+
+        with patch.object(search, 'rebuild', side_effect=slow_rebuild):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
+                first_open = ex.submit(self._req, self.reader, 'open', {})
+                self.assertTrue(started.wait(timeout=5))
+
+                # Vault file lock must NOT be held while the slow cold rebuild is in flight.
+                fd = os.open(self.home, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(fd)
+
+                # submit must complete immediately without waiting for the cold rebuild.
+                submitted = self._req(self.writer, 'submit', {
+                    'task': 'mid_build', 'stage': 'test', 'event_key': 'k1',
+                    'title': '重建期间并发提交', 'body': '冷重建期间写入的新提案回滚说明',
+                }, timeout=3.0)
+                self.assertTrue(submitted['queued'])
+
+                # A second concurrent read coalesces behind the single-flight rebuild.
+                second_search = ex.submit(self._req, self.reader, 'search', {'text': '回滚'})
+                time.sleep(0.1)
+                self.assertEqual(calls, 1)
+
+                release.set()
+                opened = first_open.result(timeout=5)
+                searched = second_search.result(timeout=5)
+
+        self.assertEqual(calls, 1)
+        self.assertEqual([r['id'] for r in opened['approved']], ['seed_card'])
+        self.assertEqual([r['id'] for r in searched['approved']], ['seed_card'])
+        self.assertIn(submitted['id'], [r['id'] for r in searched['pending']])
+        self.assertTrue(search.compatible(self.home / 'Workspace/search.sqlite'))
+
+    def test_slow_silent_client_does_not_block_fast_requests(self):
+        # Warm index first.
+        self._req(self.reader, 'open', {})
+        silent = socket.socket(socket.AF_UNIX)
+        self.addCleanup(silent.close)
+        silent.connect(str(self.sock))
+        t0 = time.perf_counter()
+        result = self._req(self.reader, 'search', {'text': '回滚'}, timeout=3.0)
+        elapsed = time.perf_counter() - t0
+        self.assertEqual([r['id'] for r in result['approved']], ['seed_card'])
+        self.assertLess(elapsed, 2.0)
+
+    def test_owner_commit_during_unlocked_rebuild_discards_stale_snapshot(self):
+        self._drop_index()
+        real_rebuild = search.rebuild
+        started = threading.Event()
+        release = threading.Event()
+        calls = 0
+
+        def slow_first_rebuild(db, docs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                started.set()
+                self.assertTrue(release.wait(timeout=5))
+            return real_rebuild(db, docs)
+
+        with patch.object(search, 'rebuild', side_effect=slow_first_rebuild):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+                fut = ex.submit(self._req, self.reader, 'search', {'text': '新提交'})
+                self.assertTrue(started.wait(timeout=5))
+                with patch.dict(os.environ, WHYWEFT_OWNER_KEY=str(self.key)):
+                    with locked(self.home):
+                        store.owner_change(self.home, 'create', 'mid_card', dict(
+                            scope='a', subject='mid/topic', title='新提交卡片',
+                            body='在冷重建期间由所有者签署的新提交内容', category='21'))
+                release.set()
+                result = fut.result(timeout=5)
+
+        self.assertEqual([r['id'] for r in result['approved']], ['mid_card'])
+        self.assertTrue(search.compatible(self.home / 'Workspace/search.sqlite'))
+
+    def test_revoked_grant_during_unlocked_rebuild_is_still_denied(self):
+        self._drop_index()
+        real_rebuild = search.rebuild
+        started = threading.Event()
+        release = threading.Event()
+
+        def slow_rebuild(db, docs):
+            started.set()
+            self.assertTrue(release.wait(timeout=5))
+            return real_rebuild(db, docs)
+
+        with patch.object(search, 'rebuild', side_effect=slow_rebuild):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+                fut = ex.submit(self._req, self.writer, 'open', {})
+                self.assertTrue(started.wait(timeout=5))
+                with locked(self.home):
+                    (self.home / 'Workspace/grants' / (self.grant['id'] + '.json')).unlink()
+                release.set()
+                with self.assertRaises(ValueError):
+                    fut.result(timeout=5)
+
+        # Other valid grants remain unaffected and can use the freshly built index.
+        opened = self._req(self.reader, 'open', {})
+        self.assertEqual([r['id'] for r in opened['approved']], ['seed_card'])

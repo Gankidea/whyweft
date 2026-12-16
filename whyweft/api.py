@@ -12,7 +12,20 @@ def clip(value, size):
     return value.encode()[:size].decode('utf-8', errors='ignore')
 
 
-def call(home, tool, scope, action, data, profile=()):
+def check_read_access(home):
+    state = vcs._state(home)
+    if 'cut' in vcs._trust(home)['devices'].get(state['device'], {'cut': {}}):
+        raise ValueError('Revoked device')
+    last = read(home / 'Workspace/last-sync.json', {})
+    at = last.get('at')
+    stale = bool(state.get('url')) and (not at or
+        datetime.now(timezone.utc) - datetime.fromisoformat(at) >= timedelta(hours=24))
+    if stale:
+        raise ValueError(STALE_SYNC_ERROR)
+    return last
+
+
+def call(home, tool, scope, action, data, profile=(), *, db=None):
     slug(scope)
     slug(tool)
     state = vcs._state(home)
@@ -32,7 +45,7 @@ def call(home, tool, scope, action, data, profile=()):
         return {'status': '仅本人可见'}
     if stale:
         raise ValueError(STALE_SYNC_ERROR)
-    db = store.database(home)
+    db = db or store.database(home)
     if action == 'mark':
         return {'counted': search.mark(db, scope, slug(data['id']), int(data['revision']),
                                        slug(data['task']))}

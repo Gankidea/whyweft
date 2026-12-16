@@ -37,12 +37,12 @@
 | `whyweft/store.py` | 卡片解析与校验、`submit` 队列、审核决议、撤回/恢复与版本依赖传播 |
 | `whyweft/search.py` | SQLite FTS5 trigram + 中文二元索引、可解释排序、有效引用去重计数 |
 | `whyweft/api.py` | 面向助手的受限投影视图（`open`/`search`/`read`/`submit`/`mark`/`suggest`） |
-| `whyweft/bridge.py` | 本机 Unix 套接字代理、目录范围解析 `_resolve_scope`、MCP stdio 服务端与 `check` 自检 |
+| `whyweft/bridge.py` | 本机 Unix 套接字代理（有界并发工作线程 + 锁外单飞重建）、目录范围解析 `_resolve_scope`、MCP stdio 服务端与 `check` 自检 |
 | `whyweft/weave.py` | `first-weave` 首次历史导入、敏感/身份正则拦截、同源去重与冲突检测 |
 | `whyweft/maintenance.py` | 每日对账日报、外部附件 SHA-256 绑定、`launchd` 调度生成与 CMS 加密备份 |
 | `whyweft/hosts.py` | 单源宿主指令块同步、六宿主（含 `gemini` CLI）JSON MCP 注册升级、`--dry-run` 只读预检、路径漂移诊断（`--refresh-mcp` 显式刷新）及 Codex TOML 只读体检 |
 | `whyweft/receipts.py` | 手机/外部审核桥批处理核心 `process(home, root, approve=None, reject=None)`、逐项状态核验与受保护 `review-bridge` CLI |
-| `tests/` | 10 个单元测试模块（`test_bridge`、`test_end_to_end`、`test_hosts`、`test_maintenance`、`test_receipts`、`test_retrieval_budget`、`test_search`、`test_v13`、`test_vcs`、`test_weave`），`handoff` 当前共 99 项测试（`v1.5.0` 基线 83 项） |
+| `tests/` | 10 个单元测试模块（`test_bridge`、`test_end_to_end`、`test_hosts`、`test_maintenance`、`test_receipts`、`test_retrieval_budget`、`test_search`、`test_v13`、`test_vcs`、`test_weave`），`handoff` 当前共 103 项测试（`v1.5.0` 基线 83 项） |
 
 ---
 
@@ -112,7 +112,7 @@
 | O1 | `search.py` 按 `category` 过滤依赖 `json_extract` 且密集失效场景检查开销上升 | **已在 `handoff` 完成优化** | `whyweft/search.py`（`SCHEMA_VERSION = 2`）新增独立 `category TEXT` 列、`recent_category`/`subjects` 复合索引、查询内依赖查找缓存及旧索引自动原子重建，`whyweft/store.py` 纳入 schema 版本校验；`benchmark.py` 新增密集依赖失效与分类过滤场景并输出 P50/P95/P99 与检查开销，`tests/test_search.py` 已补齐回归单测。 |
 | O2 | `receipts.py` 对远端 24 小时同步过期报错提示过于笼统 | **已在 `handoff` 完成优化** | `whyweft/api.py` 抽取 `STALE_SYNC_ERROR` 并兼容缺失 `at` 时间戳；`whyweft/receipts.py` 精准返回 `stale_sync`（`effective: None`）与同步后 `status` 查证指引，已在 `tests/test_receipts.py` 补齐离线回归测试。 |
 | O3 | `hosts.py` 跳过已有同名 MCP 条目时无法发现路径漂移 | **已在 `handoff` 完成优化** | `whyweft/hosts.py` 与 `ww upgrade-hosts` 已新增只读 `--dry-run` 预检、已有 `whyweft` MCP 条目 `command`/`env.PYTHONPATH`/`--credential` 路径漂移诊断（默认保留不静默覆盖）以及显式备份后刷新的 `--refresh-mcp`，并在 `tests/test_hosts.py` 补齐 18 项全隔离单测。 |
-| O4 | 大库重建索引期间 `locked(home)` 串行锁与 5 秒套接字超时潜在竞争 | **待复现假设** | `whyweft/bridge.py:192-200` 在全局文件锁内同步执行 `store.database(home)` 重建，而客户端/服务端 `conn.settimeout(5)`（`bridge.py:234`）。当万级卡片触发冷重建且并发写入时是否会超时，需先用高并发隔离脚本复现后再决定优化方向。 |
+| O4 | 大库重建索引期间 `locked(home)` 串行锁与 5 秒套接字超时潜在竞争 | **已在 `handoff` 复现并完成最小修复** | 离线 1k/5k/10k/20k 合成库高并发复现证实：`bridge.py:237` 的 `conn.settimeout(5)` 仅作用于服务端连接 I/O（原生客户端 `_request` 为 60s，Claude 钩子为 8s），但单线程 `_serve` 循环 + 在 `locked(home)` 内同步执行 `snapshot`/`search.rebuild` 会导致慢客户端队头阻塞 5s、重建期阻塞 `submit`/外部 CLI，且并发 `submit` 反复触发全量 `snapshot`（5k 卡 5s 客户端超时率 50%~81%，10k 卡 100%，20k 卡 16 路混合总耗时 39.2s + 恢复 17.2s，超时后索引与锁均未损坏）。已在 `bridge.py`/`store.py`/`api.py`/`common.py` 落地有界并发线程（16）、锁外单飞重建 + 短锁原子切换（兼顾并发 `submit` 增量补齐与重建后重校验授权）及控制字符正则/去重扫描优化：冷重建耗时降 28%~35%，5k 卡 8 路 5s 超时清零（50%→0%），1k~20k 全部 `submit` 零超时（<1s），10k/20k 16 路 60s 总耗时由 22.8s/39.2s 降至 8.9s/17.3s，慢客户端阻塞由 5.06s 降至 0.12s；`tests/test_bridge.py` 新增 4 项确定性并发回归单测。注：≥10k 卡首次冷重建本身约 5.9s~12.0s，原生 60s 客户端零超时，若外部调用方设 ≤5s 读超时仍会等待冷建库完成。 |
 | O5 | 缺少离线只读自动化 CI（GitHub Actions） | **待复现假设** | 当前依赖人工运行 `unittest` 与 `demo.py`（见 `VERIFICATION.md` 每次发布人工统计）；若后续持续演进，增加纯合成数据的 GitHub Actions 回归检查可防止引入退化，但需本人授权放入 `.github/workflows/` 及白名单。 |
 
 ---
