@@ -180,9 +180,10 @@ ww grant-policy "$GRANT_ID" --global on
 
 [服务端协议](whyweft/layout.py)通过 MCP 初始化的 `instructions` 提供。[MCP 规范](https://modelcontextprotocol.io/specification/2025-11-25/schema#initializeresult)允许客户端自行决定是否采用这段提示。更新源码后重启代理并重新连接客户端。
 
-`ww upgrade-hosts --tools codex` 会修改当前系统用户的全局指令。省略 `--tools` 会处理全部五个入口，先检查[各宿主使用的路径](whyweft/hosts.py)。变更前已有文件备份到 `~/.whyweft-run/host-backups/`。恢复时对照备份，只还原对应改动。
+`ww upgrade-hosts --tools codex` 会修改当前系统用户的全局指令。省略 `--tools` 会处理全部六个入口（`codex`、`claude`、`gemini`、`antigravity`、`deepseek-harness`、`workbuddy`），先检查[各宿主使用的路径](whyweft/hosts.py)。正式修改前可先执行 `ww upgrade-hosts --dry-run` 进行只读预检：不写入任何文件、不创建备份目录，完整输出预计变更、跳过原因与路径漂移体检报告。实际变更前已有文件会备份到 `~/.whyweft-run/host-backups/`；恢复时对照备份，只还原对应改动。
 
-- Codex、DeepSeek Harness 处理指令文件。Claude、Antigravity、WorkBuddy 还可向已有 JSON 配置补充缺失的 MCP 条目，保留同名条目。
+- Claude、Gemini CLI、Antigravity、WorkBuddy 可向已有 JSON 配置补充缺失的 `mcpServers.whyweft` 条目；其中 Gemini CLI（`~/.gemini/settings.json`）与 Antigravity（`~/.gemini/config/mcp_config.json`）共用 `~/.gemini/GEMINI.md` 的中立受管协议块，但各自 MCP 配置与凭证严格隔离、互不覆盖。
 - 自动补写与 `grant` 使用同一套启动参数，取当前 Python 解释器和源码目录。自动接入只查找 `~/.whyweft-run/<工具名>/whyweft.key`。使用上文的 `demo.key` 时，直接采用 `grant` 返回的启动配置。
-- 先看 `skipped`。宿主目录、凭证文件或所需 JSON 配置缺失，以及无法确定唯一 WorkBuddy 用户时会跳过。看到 `manual-mcp` 需自行核对 MCP 注册，指令文件可能已经更新。
-- 该命令不签发凭证、不安装开场钩子。`unchanged` 只表示文件没有变化。仍需验证客户端识别、实际调用、新会话首轮及切换目录后的范围。
+- 若已有同名 `whyweft` MCP 条目，命令会比对 `command`、`env.PYTHONPATH` 与 `--credential` 路径并在 `drift` 与 `diagnostics` 中标出漂移字段与现状，默认保留原有配置绝不静默覆盖；确认无误后可显式传入 `--refresh-mcp` 在备份后刷新已漂移的 JSON 条目（不会改写 TOML 等手动配置）。
+- Codex、DeepSeek Harness 仅更新指令文件并标记 `manual-mcp`：其中 Codex 会安全只读体检 `~/.codex/config.toml` 的 `[mcp_servers.whyweft]` 路径漂移而不改写 TOML 注释与格式，DeepSeek Harness 需按对应运行档人工核对。
+- 先看 `skipped`。宿主目录、凭证文件或所需 JSON 配置缺失，以及无法确定唯一 WorkBuddy 用户时会跳过。该命令不签发凭证、不安装开场钩子。`unchanged` 只表示文件没有变化。仍需验证客户端识别、实际调用、新会话首轮及切换目录后的范围。

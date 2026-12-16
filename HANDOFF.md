@@ -40,9 +40,9 @@
 | `whyweft/bridge.py` | 本机 Unix 套接字代理、目录范围解析 `_resolve_scope`、MCP stdio 服务端与 `check` 自检 |
 | `whyweft/weave.py` | `first-weave` 首次历史导入、敏感/身份正则拦截、同源去重与冲突检测 |
 | `whyweft/maintenance.py` | 每日对账日报、外部附件 SHA-256 绑定、`launchd` 调度生成与 CMS 加密备份 |
-| `whyweft/hosts.py` | 单源宿主指令块同步与可支持宿主 JSON MCP 注册升级（含变更前备份） |
+| `whyweft/hosts.py` | 单源宿主指令块同步、六宿主（含 `gemini` CLI）JSON MCP 注册升级、`--dry-run` 只读预检、路径漂移诊断（`--refresh-mcp` 显式刷新）及 Codex TOML 只读体检 |
 | `whyweft/receipts.py` | 手机/外部审核桥批处理核心 `process(home, root, approve=None, reject=None)`、逐项状态核验与受保护 `review-bridge` CLI |
-| `tests/` | 10 个单元测试模块（`test_bridge`、`test_end_to_end`、`test_hosts`、`test_maintenance`、`test_receipts`、`test_retrieval_budget`、`test_search`、`test_v13`、`test_vcs`、`test_weave`），`handoff` 当前共 92 项测试（`v1.5.0` 基线 83 项） |
+| `tests/` | 10 个单元测试模块（`test_bridge`、`test_end_to_end`、`test_hosts`、`test_maintenance`、`test_receipts`、`test_retrieval_budget`、`test_search`、`test_v13`、`test_vcs`、`test_weave`），`handoff` 当前共 99 项测试（`v1.5.0` 基线 83 项） |
 
 ---
 
@@ -100,7 +100,7 @@
 | M1 | 开源许可证文件 `LICENSE` | 根目录补充本人选定的 `LICENSE` 并纳入 `.gitignore` 白名单，同时更新 `README.md` 许可证声明 | 需要本人决策并授权采用的开源协议类型 |
 | M2 | 手机审核桥外部传输、通知推送与独立签名包装器 | 提供独立、可配置的传输投递、超时重试与本人解锁签名触发脚本，与 `receipts.process` 对接跑通 | 手机端接入载体、加密传输通道与 macOS 本人钥匙串/签名环境 |
 | M3 | `receipts.py` 的 `reject` 动作支持及桥接 CLI 子命令 | **已在 `handoff` 完成离线实现与单测**（默认安全禁用的显式 `reject` 回调、混合批/重复/远端同步防护，以及默认纯只读、`--apply` 显式启用的 `review-bridge` CLI） | 待与真机链路（R1/M2）一并实机联调与合入主线授权 |
-| M4 | `hosts.py` 对 `gemini` CLI 的支持，以及 `codex`（TOML）/ `deepseek-harness` 的 MCP 自动配置 | `hosts.wiring()` 覆盖 `gemini`（如 `.gemini/GEMINI.md` 与 `.gemini/settings.json`），并对 `manual-mcp` 宿主提供安全解析或明确体检报告，附隔离单测 | 明确目标宿主各版本的稳定配置文件格式 |
+| M4 | `hosts.py` 对 `gemini` CLI 的支持，以及 `codex`（TOML）/ `deepseek-harness` 的 MCP 体检报告 | **已在 `handoff` 完成离线实现与单测**（`hosts.wiring()` 已补齐 `gemini` CLI 的 `~/.gemini/GEMINI.md` 与 `~/.gemini/settings.json` 隔离配置；`codex` 通过 Python 3.11+ 标准库 `tomllib` 只读诊断 `~/.codex/config.toml` 路径漂移且不改写 TOML，`deepseek-harness` 明确报告需人工核对） | 待随 R4 在真实多宿主环境实机增量复验与合入主线授权 |
 | M5 | `Private` 目录自动加密与多宿主自动历史爬虫 | **当前有意设计为缺失以保障安全边界**；如需改变需单独立项评审加密密钥托管与跨账号权限隔离方案 | 本人安全边界决策与专用密钥体系 |
 
 ---
@@ -111,7 +111,7 @@
 |---|---|---|---|
 | O1 | `search.py` 按 `category` 过滤依赖 `json_extract` 且密集失效场景检查开销上升 | **已在 `handoff` 完成优化** | `whyweft/search.py`（`SCHEMA_VERSION = 2`）新增独立 `category TEXT` 列、`recent_category`/`subjects` 复合索引、查询内依赖查找缓存及旧索引自动原子重建，`whyweft/store.py` 纳入 schema 版本校验；`benchmark.py` 新增密集依赖失效与分类过滤场景并输出 P50/P95/P99 与检查开销，`tests/test_search.py` 已补齐回归单测。 |
 | O2 | `receipts.py` 对远端 24 小时同步过期报错提示过于笼统 | **已在 `handoff` 完成优化** | `whyweft/api.py` 抽取 `STALE_SYNC_ERROR` 并兼容缺失 `at` 时间戳；`whyweft/receipts.py` 精准返回 `stale_sync`（`effective: None`）与同步后 `status` 查证指引，已在 `tests/test_receipts.py` 补齐离线回归测试。 |
-| O3 | `hosts.py` 跳过已有同名 MCP 条目时无法发现路径漂移 | **已有证据** | `whyweft/hosts.py:56-59` 检测到 `'whyweft' in servers` 即返回 `None`，若用户移动了源码目录（见 `CHANGELOG.md:20`），旧 `PYTHONPATH` 或 Python 路径不会被发现。建议新增 `--dry-run` 预检与可选的路径一致性诊断/刷新模式。 |
+| O3 | `hosts.py` 跳过已有同名 MCP 条目时无法发现路径漂移 | **已在 `handoff` 完成优化** | `whyweft/hosts.py` 与 `ww upgrade-hosts` 已新增只读 `--dry-run` 预检、已有 `whyweft` MCP 条目 `command`/`env.PYTHONPATH`/`--credential` 路径漂移诊断（默认保留不静默覆盖）以及显式备份后刷新的 `--refresh-mcp`，并在 `tests/test_hosts.py` 补齐 18 项全隔离单测。 |
 | O4 | 大库重建索引期间 `locked(home)` 串行锁与 5 秒套接字超时潜在竞争 | **待复现假设** | `whyweft/bridge.py:192-200` 在全局文件锁内同步执行 `store.database(home)` 重建，而客户端/服务端 `conn.settimeout(5)`（`bridge.py:234`）。当万级卡片触发冷重建且并发写入时是否会超时，需先用高并发隔离脚本复现后再决定优化方向。 |
 | O5 | 缺少离线只读自动化 CI（GitHub Actions） | **待复现假设** | 当前依赖人工运行 `unittest` 与 `demo.py`（见 `VERIFICATION.md` 每次发布人工统计）；若后续持续演进，增加纯合成数据的 GitHub Actions 回归检查可防止引入退化，但需本人授权放入 `.github/workflows/` 及白名单。 |
 
@@ -135,9 +135,10 @@
   - 已在 `whyweft/search.py`（`SCHEMA_VERSION = 2`）与 `whyweft/store.py` 落地独立 `category TEXT` 列、复合索引（`recent_category`、`subjects`）、单次查询内依赖查找缓存，以及旧索引（缺 `category` 列或 schema 过旧）自动原子重建与失败回退保护；
   - 已在 `benchmark.py` 补充 5 组密集依赖失效与分类过滤压测场景（保留全部既有参数与 JSONL 输出兼容），输出 P50/P95/P99 与检查开销指标；
   - 已在 `tests/test_search.py` 扩展至 18 项单测并完成全量 92 项零跳过回归。
-- **小批 C：宿主升级体检与路径漂移诊断（对应 O3 + M4）**
-  - 为 `whyweft/hosts.py` 增加只读预检（`--dry-run`）与源码路径/解释器路径漂移检查；
-  - 评估补齐 `gemini` CLI 配置路径支持并在 `tests/test_hosts.py` 完成全隔离单测验证。
+- **小批 C：宿主升级体检与路径漂移诊断（对应 O3 + M4）— 已在 `handoff` 完成**
+  - 已在 `whyweft/hosts.py` 与 `whyweft/__main__.py` 新增 `ww upgrade-hosts --dry-run` 只读预检（不写文件、不建备份目录）与已有 `whyweft` MCP 条目的 `command`/`env.PYTHONPATH`/`--credential` 路径漂移诊断（默认保留不静默覆盖，提供显式 `--refresh-mcp` 备份后安全刷新 JSON 条目）；
+  - 已在 `hosts.wiring()` 补齐 `gemini` CLI（`~/.gemini/GEMINI.md` 共享中立受管块 + `~/.gemini/settings.json`，与 `antigravity` 配置/凭证严格隔离、缺失目录或凭证安全跳过），并为 `codex`（`tomllib` 只读检查 `~/.codex/config.toml`）与 `deepseek-harness` 输出清晰的 `manual-mcp` 体检状态；
+  - 已同步更新 `AGENT-GUIDE.md` 与 `HANDOFF.md`，在 `tests/test_hosts.py` 扩展至 18 项全隔离单测并完成全量 99 项零跳过回归。
 - **小批 D：文档与工程治理（对应 M1 + O5，需本人授权确认）**
   - 若本人选定开源协议，新增 `LICENSE`、更新 `.gitignore` 白名单及 `README.md`；
   - 若本人授权，补充仅跑合成测试与 `demo.py` 的离线 CI 配置。
