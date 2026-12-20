@@ -1,19 +1,53 @@
 """Local owner broker and capability-limited CLI / MCP clients."""
 import argparse
+from contextlib import nullcontext
+import errno
 import hashlib
 import json
 import os
 from pathlib import Path
 import secrets
+import signal
 import socket
 import stat
 import sys
+import threading
 import time
 
 from . import __version__, api, layout, store
 from .common import atomic, dump, locked, read, slug
 
 LIMIT = 65536
+_MAX_WORKERS = 16
+_LISTEN_BACKLOG = 64
+_REQUEST_TIMEOUT = 5.0
+_CLIENT_TIMEOUT = 60.0
+_ACCEPT_TIMEOUT = 0.1
+_DRAIN_TIMEOUT = 5.0
+_ACCEPT_BACKOFF = 0.05
+_TRANSIENT_ACCEPT_ERRNOS = frozenset(
+    err for err in (
+        errno.EINTR,
+        errno.EAGAIN,
+        getattr(errno, 'EWOULDBLOCK', errno.EAGAIN),
+        errno.ECONNABORTED,
+        errno.EPROTO,
+        errno.ENOBUFS,
+        errno.ENOMEM,
+        errno.EMFILE,
+        errno.ENFILE,
+    )
+    if err is not None
+)
+_BACKOFF_ACCEPT_ERRNOS = frozenset(
+    err for err in (
+        errno.ENOBUFS,
+        errno.ENOMEM,
+        errno.EMFILE,
+        errno.ENFILE,
+    )
+    if err is not None
+)
 READ = ('open', 'search', 'read')
 WRITE = ('submit', 'mark', 'suggest')
 VERSIONS = ('2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05')
@@ -187,31 +221,184 @@ def _resolve_scope(home, rule, cwd):
     return rule['scope']
 
 
-def _dispatch(home, req):
+def _authorize(home, gid, token, action, data, cwd):
+    rule = read(_grants(home) / (gid + '.json'))
+    if (not rule or time.time() >= rule['expires']
+            or not secrets.compare_digest(rule['hash'], hashlib.sha256(token.encode()).hexdigest())
+            or action not in READ + (WRITE if rule['write'] else ())):
+        raise ValueError('Access denied')
+    _validate(action, data)
+    scope = _resolve_scope(home, rule, cwd)
+    return rule, scope
+
+
+def _dispatch(home, req, rebuild_lock=None):
     gid, token, action = slug(req['id']), req['token'], req['action']
     cwd = req.get('cwd', '')
     if not isinstance(cwd, str) or len(cwd) > 4096:
         raise ValueError('Invalid working directory')
+    data = req['data']
     with locked(home):
-        rule = read(_grants(home) / (gid + '.json'))
-        if (not rule or time.time() >= rule['expires']
-                or not secrets.compare_digest(rule['hash'], hashlib.sha256(token.encode()).hexdigest())
-                or action not in READ + (WRITE if rule['write'] else ())):
-            raise ValueError('Access denied')
-        _validate(action, req['data'])
-        scope = _resolve_scope(home, rule, cwd)
-        return api.call(home, rule['tool'], scope, action, req['data'], rule['profile'])
+        rule, scope = _authorize(home, gid, token, action, data, cwd)
+        if action in ('submit', 'suggest'):
+            return api.call(home, rule['tool'], scope, action, data, rule['profile'])
+        ctx = api.check_read_access(home)
+        db = store.database_if_ready(home, ctx=ctx, sync_queue=True)
+        if db is not None:
+            return api.call(home, rule['tool'], scope, action, data, rule['profile'], db=db, ctx=ctx)
+    with rebuild_lock or nullcontext():
+        with locked(home):
+            rule, scope = _authorize(home, gid, token, action, data, cwd)
+            ctx = api.check_read_access(home)
+            db = store.database_if_ready(home, ctx=ctx, sync_queue=True)
+            if db is not None:
+                return api.call(home, rule['tool'], scope, action, data, rule['profile'], db=db, ctx=ctx)
+        store.refresh_database_unlocked(home)
+    with locked(home):
+        rule, scope = _authorize(home, gid, token, action, data, cwd)
+        ctx = api.check_read_access(home)
+        db = store.database(home, ctx=ctx)
+        return api.call(home, rule['tool'], scope, action, data, rule['profile'], db=db, ctx=ctx)
 
 
-def _line(conn):
-    with conn.makefile('rb') as stream:
-        line = stream.readline(LIMIT + 1)
-        if len(line) > LIMIT or not line.endswith(b'\n'):
+def _line(conn, timeout=None):
+    if timeout is None:
+        timeout = conn.gettimeout()
+    deadline = None if timeout is None else time.monotonic() + timeout
+    buf = bytearray()
+    while True:
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError('Request timed out')
+            conn.settimeout(remaining)
+        try:
+            chunk = conn.recv(min(4096, LIMIT + 1 - len(buf)))
+        except InterruptedError:
+            continue
+        if not chunk:
             raise ValueError('Invalid request')
-        return json.loads(line)
+        buf.extend(chunk)
+        nl = buf.find(b'\n')
+        if nl != -1:
+            if nl + 1 > LIMIT:
+                raise ValueError('Invalid request')
+            return json.loads(bytes(buf[:nl + 1]))
+        if len(buf) > LIMIT:
+            raise ValueError('Invalid request')
 
 
-def _serve(home, args):
+def _handle_conn(home, conn, sem, rebuild_lock, active=None, active_lock=None):
+    try:
+        with conn:
+            timed_out = False
+            try:
+                req = _line(conn, timeout=_REQUEST_TIMEOUT)
+                result = {'result': _dispatch(home, req, rebuild_lock)}
+            except TimeoutError:
+                timed_out = True
+                result = {'error': 'Request denied, invalid, or unavailable'}
+            except Exception:
+                # Never relay vault paths, rejected content or Git diagnostics.
+                result = {'error': 'Request denied, invalid, or unavailable'}
+            try:
+                conn.settimeout(min(0.5, _REQUEST_TIMEOUT) if timed_out else _REQUEST_TIMEOUT)
+                conn.sendall((dump(result) + '\n').encode())
+            except OSError:
+                pass
+    finally:
+        if active is not None and active_lock is not None:
+            with active_lock:
+                active.discard(threading.current_thread())
+        sem.release()
+
+
+def _drain_workers(active, active_lock, timeout):
+    deadline = time.monotonic() + max(0.0, timeout)
+    while True:
+        with active_lock:
+            pending = [t for t in active if t.is_alive()]
+        if not pending:
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        pending[0].join(timeout=remaining)
+
+
+def _unlink_owned_socket(endpoint, bound_id):
+    try:
+        info = endpoint.lstat()
+    except OSError:
+        return
+    if stat.S_ISSOCK(info.st_mode) and (info.st_dev, info.st_ino) == bound_id:
+        try:
+            endpoint.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def _serve_loop(home, listener, stop_event=None, drain_timeout=None):
+    stop = stop_event or threading.Event()
+    sem = threading.BoundedSemaphore(_MAX_WORKERS)
+    rebuild_lock = threading.Lock()
+    active_lock = threading.Lock()
+    active: set[threading.Thread] = set()
+    listener.settimeout(_ACCEPT_TIMEOUT)
+    try:
+        while not stop.is_set():
+            if not sem.acquire(timeout=_ACCEPT_TIMEOUT):
+                continue
+            if stop.is_set():
+                sem.release()
+                break
+            try:
+                conn, _ = listener.accept()
+            except (TimeoutError, InterruptedError):
+                sem.release()
+                continue
+            except OSError as exc:
+                sem.release()
+                if stop.is_set():
+                    break
+                if exc.errno in _TRANSIENT_ACCEPT_ERRNOS:
+                    if exc.errno in _BACKOFF_ACCEPT_ERRNOS:
+                        stop.wait(_ACCEPT_BACKOFF)
+                    continue
+                raise
+            except KeyboardInterrupt:
+                sem.release()
+                stop.set()
+                break
+            except BaseException:
+                sem.release()
+                raise
+            worker = threading.Thread(
+                target=_handle_conn,
+                args=(home, conn, sem, rebuild_lock, active, active_lock),
+                daemon=True,
+            )
+            with active_lock:
+                active.add(worker)
+            try:
+                worker.start()
+            except BaseException:
+                with active_lock:
+                    active.discard(worker)
+                sem.release()
+                conn.close()
+                raise
+    finally:
+        if stop.is_set():
+            try:
+                listener.close()
+            except OSError:
+                pass
+            timeout = _DRAIN_TIMEOUT if drain_timeout is None else drain_timeout
+            _drain_workers(active, active_lock, timeout)
+
+
+def _serve(home, args, stop_event=None, drain_timeout=None):
     _grants(home)
     endpoint = _endpoint(home, args)
     if endpoint.is_symlink():
@@ -223,29 +410,31 @@ def _serve(home, args):
             try:
                 probe.connect(str(endpoint))
             except ConnectionRefusedError:
-                endpoint.unlink()
+                endpoint.unlink(missing_ok=True)
             else:
                 raise ValueError('Broker already running')
-    with socket.socket(socket.AF_UNIX) as listener:
-        listener.bind(str(endpoint))
-        endpoint.chmod(0o600)
-        listener.listen()
-        try:
-            while True:
-                conn, _ = listener.accept()
-                with conn:
-                    conn.settimeout(5)
-                    try:
-                        result = {'result': _dispatch(home, _line(conn))}
-                    except Exception:
-                        # Never relay vault paths, rejected content or Git diagnostics.
-                        result = {'error': 'Request denied, invalid, or unavailable'}
-                    try:
-                        conn.sendall((dump(result) + '\n').encode())
-                    except OSError:
-                        pass
-        finally:
-            endpoint.unlink(missing_ok=True)
+    stop = stop_event or threading.Event()
+    prev_handlers: dict[int, object] = {}
+    if threading.current_thread() is threading.main_thread():
+        def _on_signal(signum, frame):
+            stop.set()
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            prev_handlers[sig] = signal.getsignal(sig)
+            signal.signal(sig, _on_signal)
+    bound_id = None
+    try:
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind(str(endpoint))
+            info = endpoint.lstat()
+            bound_id = (info.st_dev, info.st_ino)
+            endpoint.chmod(0o600)
+            listener.listen(_LISTEN_BACKLOG)
+            _serve_loop(home, listener, stop_event=stop, drain_timeout=drain_timeout)
+    finally:
+        if bound_id is not None:
+            _unlink_owned_socket(endpoint, bound_id)
+        for sig, prev in prev_handlers.items():
+            signal.signal(sig, prev)
 
 
 def _credentials(args):
@@ -266,10 +455,10 @@ def _request(args, action, data, cwd=None):
     if len(payload.encode()) > LIMIT:
         raise ValueError('Request too large')
     with socket.socket(socket.AF_UNIX) as conn:
-        conn.settimeout(60)
+        conn.settimeout(_CLIENT_TIMEOUT)
         conn.connect(obj['socket'])
         conn.sendall(payload.encode())
-        response = _line(conn)
+        response = _line(conn, timeout=_CLIENT_TIMEOUT)
     if 'error' in response:
         raise ValueError(response['error'])
     return response['result']
@@ -332,13 +521,33 @@ def _claude_brief(args):
     return {'hookSpecificOutput': {'hookEventName': 'UserPromptSubmit', 'additionalContext': context}}
 
 
+def _read_mcp_frame(stream, limit=LIMIT):
+    line = stream.readline(limit + 1)
+    if not line:
+        return None, False
+    if len(line) <= limit:
+        return line, False
+    if not line.endswith(b'\n'):
+        while True:
+            chunk = stream.readline(4096)
+            if not chunk or chunk.endswith(b'\n'):
+                break
+    return None, True
+
+
 def _mcp(home, args):
     names = READ + (WRITE if _credentials(args)['write'] else ())
     phase = 'new'
     last_session = None
     result: dict[str, object]
-    while line := sys.stdin.buffer.readline(LIMIT + 1):
-        if len(line) > LIMIT:
+    while True:
+        line, oversized = _read_mcp_frame(sys.stdin.buffer, LIMIT)
+        if oversized:
+            print(dump({'jsonrpc': '2.0', 'id': None,
+                        'error': {'code': -32600, 'message': 'Frame exceeds maximum size'}}),
+                  flush=True)
+            continue
+        if line is None:
             return
         rid, code = None, -32700
         try:
@@ -346,14 +555,22 @@ def _mcp(home, args):
             code = -32600
             if not isinstance(req, dict) or req.get('jsonrpc') != '2.0':
                 raise ValueError()
-            method = req['method']
+            method = req.get('method')
+            if not isinstance(method, str):
+                raise ValueError()
             if 'id' not in req:
                 if method == 'notifications/initialized' and phase == 'starting':
                     phase = 'ready'
                 continue
-            rid = req['id']
-            params = req.get('params', {})
+            cand_id = req['id']
+            if cand_id is not None and type(cand_id) not in (str, int, float):
+                raise ValueError()
+            rid = cand_id
+            raw_params = req.get('params')
             code = -32602
+            params = {} if raw_params is None else raw_params
+            if not isinstance(params, dict):
+                raise ValueError()
             if method == 'initialize' and phase == 'new':
                 version = params['protocolVersion']
                 result = dict(protocolVersion=version if version in VERSIONS else VERSIONS[0],
@@ -370,10 +587,11 @@ def _mcp(home, args):
                 result = {'tools': [_mcp_schema(name) for name in names]}
             elif method == 'tools/call':
                 name = params['name']
-                if name not in names:
+                if not isinstance(name, str) or name not in names:
                     raise ValueError()
                 try:
-                    data = params.get('arguments', {})
+                    raw_args = params.get('arguments')
+                    data = {} if raw_args is None else raw_args
                     if name == 'open' and isinstance(data, dict) and 'claude_session' in data:
                         if len(data) != 1:
                             raise ValueError('Hook expects only a session identifier')

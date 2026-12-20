@@ -14,7 +14,7 @@ from zoneinfo import ZoneInfo
 
 from . import store, vcs, weave
 from .layout import CATS
-from .common import atomic, dump, read, slug
+from .common import atomic, dump, fsync_dir, read, slug
 
 SHANGHAI = ZoneInfo('Asia/Shanghai')
 
@@ -128,11 +128,27 @@ def _catalog(home, day, cards, paths):
 
 
 def _daily(home, day):
-    cards, paths, _, events, pending, held = store.snapshot(home)
+    state = vcs._state(home)
+    vcs.verify(home, state=state)
+    heads = vcs._heads(home)
+    if heads.get('main') != state['main']:
+        raise ValueError('Unexpected main revision. Restore the last trusted snapshot.')
+    trust = vcs._trust(home, state=state)
+    ctx = {
+        'home': Path(home).resolve(),
+        'state': state,
+        'verified': True,
+        'head': state['main'],
+        'heads': heads,
+        'vcs_stamp': vcs.stamp(home, heads=heads),
+        'trust': trust,
+    }
+    snap = store.snapshot(home, ctx=ctx)
+    cards, paths, _, events, pending, held = snap
     _catalog(home, day, cards, paths)
-    db = store.database(home)
+    db = store.database(home, ctx=ctx, snapshot=snap)
     uses = _usage(db, day)
-    single = len(vcs._trust(home)['devices']) == 1 and Path(str(db) + '.usage').exists()
+    single = len(trust['devices']) == 1 and Path(str(db) + '.usage').exists()
     state = home / 'Workspace/daily.json'
     last = read(state, {})
     yesterday = (day - timedelta(days=1)).isoformat()
@@ -168,7 +184,7 @@ def _daily(home, day):
     lines.extend(['', '## 仅统计', f'- 本轮新增 {new} 条小结' if new else '- 未收到新小结',
                   f'- 待审 {len(pending)}，隔离 {len(held)}',
                   '- 使用覆盖仅本机' if single else '- 使用覆盖未知，不按低频降级',
-                  f'- 主线 `{vcs.head(home)}`', ''])
+                  f'- 主线 `{ctx["head"]}`', ''])
     text = '\n'.join(lines)
     if report.is_symlink():
         raise ValueError('Unsafe report location')
@@ -212,6 +228,13 @@ def _asset(home, args):
     return {'id': key, 'status': 'ok' if digest == old['sha256'] else 'mismatch'}
 
 
+def _brief_stderr(raw):
+    if not raw:
+        return ''
+    text = raw.decode('utf-8', 'replace') if isinstance(raw, (bytes, bytearray)) else str(raw)
+    return ' '.join(line.strip() for line in text.splitlines() if line.strip())[:240]
+
+
 def _backup(home, recipient):
     """Stream a verified bundle into CMS. No plaintext backup on disk."""
     vcs.verify(home)
@@ -236,21 +259,159 @@ def _backup(home, recipient):
         output = Path(tmp) / name
         with subprocess.Popen(['git', '-C', str(home / 'Brain'), '-c', 'core.hooksPath=/dev/null',
                                'bundle', 'create', '-q', '-', *refs],
-                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env) as proc:
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env) as proc:
             try:
                 assert proc.stdout is not None
                 with proc.stdout:
-                    result = subprocess.run(['openssl', 'cms', '-encrypt', '-binary', '-outform',
-                                             'DER', '-aes-256-gcm', '-out', str(output), str(cert)],
-                                            stdin=proc.stdout, stderr=subprocess.DEVNULL, timeout=300)
-                if proc.wait(timeout=30) or result.returncode or not output.stat().st_size:
-                    raise ValueError('Encrypted bundle failed; check OpenSSL CMS and recipient')
+                    result = subprocess.run(
+                        ['openssl', 'cms', '-encrypt', '-binary', '-outform',
+                         'DER', '-aes-256-gcm', '-out', str(output), str(cert)],
+                        stdin=proc.stdout, stderr=subprocess.PIPE, timeout=300,
+                    )
+                git_rc = proc.wait(timeout=30)
+                git_err = _brief_stderr(proc.stderr.read(4096)) if proc.stderr is not None else ''
             finally:
                 if proc.poll() is None:
                     proc.kill()
+                    proc.wait(timeout=5)
+                if proc.stderr is not None:
+                    proc.stderr.close()
+        openssl_err = _brief_stderr(getattr(result, 'stderr', b''))
+        if result.returncode:
+            detail = f': {openssl_err}' if openssl_err else ''
+            if git_rc and git_rc not in (-13, 141) and git_err:
+                detail = f'{detail}; git bundle (rc={git_rc}): {git_err}'
+            raise ValueError(f'Encrypted bundle failed: openssl cms exited {result.returncode}{detail}')
+        if git_rc:
+            detail = f': {git_err}' if git_err else ''
+            raise ValueError(f'Encrypted bundle failed: git bundle exited {git_rc}{detail}')
+        if not output.is_file() or not output.stat().st_size:
+            raise ValueError('Encrypted bundle failed: empty or missing output')
         output.chmod(0o600)
         os.replace(output, folder / name)
+        fsync_dir(folder)
     return {'backup': name, 'head': vcs.head(home)}
+
+
+def verify_backup(bundle_path, key_path, *, cert_path=None, home=None):
+    """Decrypt a CMS backup inside an isolated temporary directory and verify the Git bundle."""
+    raw_bundle = Path(bundle_path).expanduser()
+    if raw_bundle.is_symlink():
+        raise ValueError('Backup bundle cannot be a symbolic link')
+    try:
+        bundle = raw_bundle.resolve(strict=True)
+    except FileNotFoundError as exc:
+        raise ValueError('Expected an existing encrypted backup file') from exc
+    if not bundle.is_file():
+        raise ValueError('Expected an existing encrypted backup file')
+
+    raw_key = Path(key_path).expanduser()
+    if raw_key.is_symlink():
+        raise ValueError('Private key cannot be a symbolic link')
+    try:
+        key = raw_key.resolve(strict=True)
+    except FileNotFoundError as exc:
+        raise ValueError('Expected an existing external private key') from exc
+    if not key.is_file():
+        raise ValueError('Expected an existing external private key')
+
+    home_resolved = Path(home).expanduser().resolve() if home is not None else None
+    if home_resolved is not None and key.is_relative_to(home_resolved):
+        raise ValueError('Private key must reside outside the vault')
+
+    cert = None
+    if cert_path is not None:
+        raw_cert = Path(cert_path).expanduser()
+        if raw_cert.is_symlink():
+            raise ValueError('Recipient certificate cannot be a symbolic link')
+        try:
+            cert = raw_cert.resolve(strict=True)
+        except FileNotFoundError as exc:
+            raise ValueError('Expected an existing external recipient certificate') from exc
+        if not cert.is_file() or (home_resolved is not None and cert.is_relative_to(home_resolved)):
+            raise ValueError('Expected an existing external recipient certificate')
+
+    env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+    env.update(
+        GIT_NO_REPLACE_OBJECTS='1',
+        GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_CONFIG_NOSYSTEM='1',
+        GIT_TERMINAL_PROMPT='0',
+        LC_ALL='C',
+    )
+
+    with tempfile.TemporaryDirectory(prefix='whyweft-verify-') as tmp_dir:
+        tmp = Path(tmp_dir)
+        os.chmod(tmp, 0o700)
+        decrypted = tmp / 'verified.bundle'
+        bare = tmp / 'probe.git'
+        try:
+            openssl_cmd = [
+                'openssl', 'cms', '-decrypt', '-binary', '-inform', 'DER',
+                '-in', str(bundle), '-inkey', str(key),
+            ]
+            if cert is not None:
+                openssl_cmd.extend(['-recip', str(cert)])
+            openssl_cmd.extend(['-out', str(decrypted)])
+            dec = subprocess.run(openssl_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=300)
+            if dec.returncode:
+                detail = _brief_stderr(dec.stderr)
+                suffix = f': {detail}' if detail else ''
+                raise ValueError(f'Backup verification failed: openssl cms exited {dec.returncode}{suffix}')
+            if not decrypted.is_file() or not decrypted.stat().st_size:
+                raise ValueError('Backup verification failed: decrypted bundle is empty or missing')
+            decrypted.chmod(0o600)
+            bundle_bytes = decrypted.stat().st_size
+
+            init_res = subprocess.run(
+                ['git', 'init', '--bare', '-q', '--object-format=sha1', str(bare)],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=60,
+            )
+            if init_res.returncode:
+                detail = _brief_stderr(init_res.stderr)
+                suffix = f': {detail}' if detail else ''
+                raise ValueError(f'Backup verification failed: git init exited {init_res.returncode}{suffix}')
+
+            ver_res = subprocess.run(
+                ['git', '-C', str(bare), '-c', 'core.hooksPath=/dev/null',
+                 '-c', 'transfer.fsckObjects=true', 'bundle', 'verify', str(decrypted)],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=300,
+            )
+            if ver_res.returncode:
+                detail = _brief_stderr(ver_res.stderr or ver_res.stdout)
+                suffix = f': {detail}' if detail else ''
+                raise ValueError(f'Backup verification failed: git bundle verify exited {ver_res.returncode}{suffix}')
+
+            heads_res = subprocess.run(
+                ['git', '-C', str(bare), '-c', 'core.hooksPath=/dev/null',
+                 'bundle', 'list-heads', str(decrypted)],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=60,
+            )
+            if heads_res.returncode:
+                detail = _brief_stderr(heads_res.stderr)
+                suffix = f': {detail}' if detail else ''
+                raise ValueError(f'Backup verification failed: git bundle list-heads exited {heads_res.returncode}{suffix}')
+            refs: dict[str, str] = {}
+            for line in heads_res.stdout.decode('utf-8', 'replace').splitlines():
+                parts = line.split(None, 1)
+                if len(parts) == 2:
+                    refs[parts[1]] = parts[0]
+            if not refs:
+                raise ValueError('Backup verification failed: bundle contains no refs')
+            has_main = 'refs/heads/main' in refs
+            return {
+                'verified': True,
+                'recoverable': has_main,
+                'backup': bundle.name,
+                'encrypted_bytes': bundle.stat().st_size,
+                'bundle_bytes': bundle_bytes,
+                'main': refs.get('refs/heads/main'),
+                'ref_count': len(refs),
+                'refs': refs,
+            }
+        finally:
+            decrypted.unlink(missing_ok=True)
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 def _window(clock):
@@ -312,6 +473,11 @@ def commands(subparsers):
     p = subparsers.add_parser('backup', help='Encrypt selected Git refs to a CMS recipient')
     p.add_argument('recipient', type=Path)
     p.set_defaults(handler=lambda h, a: _backup(h, a.recipient))
+    p = subparsers.add_parser('verify-backup', help='Decrypt a CMS backup in isolation and run git bundle verify')
+    p.add_argument('bundle', type=Path)
+    p.add_argument('--key', required=True, type=Path, help='External private key (PEM) for CMS decryption')
+    p.add_argument('--cert', type=Path, help='Optional external recipient certificate (PEM)')
+    p.set_defaults(handler=lambda h, a: verify_backup(a.bundle, a.key, cert_path=a.cert, home=h), unlocked=True)
     for command in ('link-asset', 'check-asset'):
         p = subparsers.add_parser(command)
         p.add_argument('id')

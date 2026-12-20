@@ -1,7 +1,10 @@
 import argparse
+import io
+import json
 import os
 import plistlib
 import subprocess
+import sys
 import tempfile
 import unittest
 from datetime import date, datetime, timedelta
@@ -178,3 +181,207 @@ class TestMaintenance(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.call('backup', key)
         self.assertEqual(len(list((self.h / 'Backups').iterdir())), 1)
+
+    def test_backup_failure_preserves_subprocess_error_and_cleans_temp_artifacts(self):
+        cert = self.root / 'dummy.crt'
+        cert.write_text('dummy-cert')
+
+        def make_proc(rc, stderr_bytes):
+            class FakeProc:
+                def __init__(self):
+                    self.stdout = io.BytesIO(b'bundle-bytes')
+                    self.stderr = io.BytesIO(stderr_bytes)
+                    self._rc = None
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *exc):
+                    return False
+
+                def wait(self, timeout=None):
+                    self._rc = rc
+                    return rc
+
+                def poll(self):
+                    return self._rc
+
+                def kill(self):
+                    self._rc = -9
+
+            return FakeProc()
+
+        real_run = subprocess.run
+        real_popen = subprocess.Popen
+
+        def only_openssl(handler):
+            def wrapped(cmd, *a, **kw):
+                if cmd and cmd[0] == 'openssl':
+                    return handler(cmd, *a, **kw)
+                return real_run(cmd, *a, **kw)
+            return wrapped
+
+        def only_bundle_popen(rc, stderr_bytes):
+            def wrapped(cmd, *a, **kw):
+                if cmd and 'bundle' in cmd:
+                    return make_proc(rc, stderr_bytes)
+                return real_popen(cmd, *a, **kw)
+            return wrapped
+
+        # 1. OpenSSL fails without creating output file: must surface openssl stderr, never FileNotFoundError.
+        with patch.object(subprocess, 'Popen', side_effect=only_bundle_popen(-13, b'')), \
+                patch.object(subprocess, 'run', side_effect=only_openssl(
+                    lambda cmd, *a, **kw: subprocess.CompletedProcess(
+                        cmd, 2, b'', b'cms: invalid recipient certificate\n'))):
+            with self.assertRaisesRegex(ValueError, 'openssl cms exited 2.*invalid recipient certificate'):
+                m._backup(self.h, cert)
+        self.assertEqual(list((self.h / 'Backups').iterdir()), [])
+
+        # 2. git bundle fails while openssl creates partial output: must surface git error and clean temp file.
+        def write_partial(cmd, *a, **kw):
+            out_idx = cmd.index('-out') + 1
+            Path(cmd[out_idx]).write_bytes(b'partial-garbage')
+            return subprocess.CompletedProcess(cmd, 0, b'', b'')
+
+        with patch.object(subprocess, 'Popen', side_effect=only_bundle_popen(128, b'fatal: bad object main\n')), \
+                patch.object(subprocess, 'run', side_effect=only_openssl(write_partial)):
+            with self.assertRaisesRegex(ValueError, 'git bundle exited 128.*bad object main'):
+                m._backup(self.h, cert)
+        self.assertEqual(list((self.h / 'Backups').iterdir()), [])
+
+        # 3. Both exit 0 yet output file missing: clear ValueError, never FileNotFoundError.
+        with patch.object(subprocess, 'Popen', side_effect=only_bundle_popen(0, b'')), \
+                patch.object(subprocess, 'run', side_effect=only_openssl(
+                    lambda cmd, *a, **kw: subprocess.CompletedProcess(cmd, 0, b'', b''))):
+            with self.assertRaisesRegex(ValueError, 'empty or missing output'):
+                m._backup(self.h, cert)
+        self.assertEqual(list((self.h / 'Backups').iterdir()), [])
+
+    def test_daily_reuses_single_snapshot_even_on_cold_index(self):
+        today = date.fromisoformat(store.now())
+        store.owner_change(self.h, 'create', 'snap_card',
+                           dict(scope='demo', title='单快照卡片', body='验证日结单次快照一致性', category='03'))
+        store.submit(self.h, 'codex', 'demo',
+                     dict(task='daily_snap', stage='test', title='待审提案', body='提案正文'))
+        for name in ('search.sqlite', 'search.json', 'search.hashes', 'search.base.json'):
+            (self.h / 'Workspace' / name).unlink(missing_ok=True)
+
+        counts = {'snapshot': 0, 'records': 0, 'envelopes': 0, 'verify': 0}
+        real_snapshot = store.snapshot
+        real_records = store.records
+        real_envelopes = vcs.envelopes
+        real_verify = vcs.verify
+
+        def count_snapshot(*a, **kw):
+            counts['snapshot'] += 1
+            return real_snapshot(*a, **kw)
+
+        def count_records(*a, **kw):
+            counts['records'] += 1
+            return real_records(*a, **kw)
+
+        def count_envelopes(*a, **kw):
+            counts['envelopes'] += 1
+            return real_envelopes(*a, **kw)
+
+        def count_verify(*a, **kw):
+            counts['verify'] += 1
+            return real_verify(*a, **kw)
+
+        with patch.object(store, 'snapshot', side_effect=count_snapshot), \
+                patch.object(store, 'records', side_effect=count_records), \
+                patch.object(vcs, 'envelopes', side_effect=count_envelopes), \
+                patch.object(vcs, 'verify', side_effect=count_verify):
+            res = m._daily(self.h, today)
+
+        self.assertEqual(counts, {'snapshot': 1, 'records': 1, 'envelopes': 1, 'verify': 1})
+        self.assertEqual(res['new'], 1)
+        self.assertTrue((self.h / 'Workspace/search.sqlite').is_file())
+        self.assertTrue((self.h / 'Workspace/search.base.json').is_file())
+        self.assertIn('单快照卡片', (self.h / '记忆目录.md').read_text())
+        report_text = (self.h / '00_收件箱' / res['report']).read_text()
+        self.assertIn(f'主线 `{vcs.head(self.h)}`', report_text)
+        # Subsequent database() call hits the freshly written index with zero Brain scan.
+        with patch.object(store, 'records', side_effect=AssertionError('Index should already be warm')):
+            self.assertEqual(store.database(self.h), self.h / 'Workspace/search.sqlite')
+
+    def test_verify_backup_valid_tampered_wrong_key_and_no_plaintext_leftover(self):
+        if not subprocess.check_output(['openssl', 'version']).startswith(b'OpenSSL '):
+            self.skipTest('OpenSSL with AES-GCM CMS required')
+        cert1, key1 = self.root / 'r1.crt', self.root / 'r1.key'
+        cert2, key2 = self.root / 'r2.crt', self.root / 'r2.key'
+        for cert, key, cn in ((cert1, key1, '/CN=r1'), (cert2, key2, '/CN=r2')):
+            subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+                            '-subj', cn, '-keyout', key, '-out', cert],
+                           check=True, stderr=subprocess.DEVNULL)
+        vcs.append(self.h, dict(id='verify_evt', tool='codex', body='signed_payload'))
+        backup_res = self.call('backup', cert1)
+        encrypted = self.h / 'Backups' / backup_res['backup']
+
+        verify_tmp = self.root / 'verify_tmp'
+        verify_tmp.mkdir(mode=0o700)
+        with patch.dict(os.environ, TMPDIR=str(verify_tmp)):
+            # 1. Valid backup passes verification (with --key alone and with optional --cert).
+            res = self.call('verify-backup', encrypted, '--key', key1)
+            self.assertTrue(res['verified'])
+            self.assertTrue(res['recoverable'])
+            self.assertEqual(res['main'], vcs.head(self.h))
+            self.assertIn('refs/heads/main', res['refs'])
+            self.assertIn('refs/heads/agent/codex', res['refs'])
+            self.assertEqual(res['ref_count'], len(res['refs']))
+            self.assertGreater(res['bundle_bytes'], 0)
+            self.assertGreater(res['encrypted_bytes'], 0)
+            self.assertEqual(list(verify_tmp.iterdir()), [])
+
+            res_with_cert = self.call('verify-backup', encrypted, '--key', key1, '--cert', cert1)
+            self.assertTrue(res_with_cert['verified'])
+            self.assertEqual(list(verify_tmp.iterdir()), [])
+
+            # 1b. CLI offline verification works even when --home does not exist and never creates it.
+            offline_home = self.root / 'offline_nonexistent_home'
+            cli_proc = subprocess.run(
+                [sys.executable, '-m', 'whyweft', '--home', str(offline_home),
+                 'verify-backup', str(encrypted), '--key', str(key1)],
+                capture_output=True, text=True, timeout=60,
+            )
+            self.assertEqual(cli_proc.returncode, 0, cli_proc.stderr)
+            cli_res = json.loads(cli_proc.stdout)
+            self.assertTrue(cli_res['verified'])
+            self.assertTrue(cli_res['recoverable'])
+            self.assertFalse(offline_home.exists())
+            self.assertEqual(list(verify_tmp.iterdir()), [])
+
+            # 2. Wrong private key fails cleanly and leaves no temp plaintext.
+            with self.assertRaisesRegex(ValueError, 'openssl cms exited'):
+                self.call('verify-backup', encrypted, '--key', key2)
+            self.assertEqual(list(verify_tmp.iterdir()), [])
+
+            # 3. Tampered ciphertext fails CMS decryption and leaves no temp plaintext.
+            tampered = self.root / 'tampered.bundle.cms'
+            raw = bytearray(encrypted.read_bytes())
+            raw[len(raw) // 2] ^= 0xFF
+            tampered.write_bytes(bytes(raw))
+            with self.assertRaisesRegex(ValueError, 'openssl cms exited'):
+                self.call('verify-backup', tampered, '--key', key1)
+            self.assertEqual(list(verify_tmp.iterdir()), [])
+
+            # 4. Valid CMS wrapping non-bundle bytes fails git bundle verify and cleans temp plaintext.
+            bad_plain = self.root / 'bad.plain'
+            bad_plain.write_bytes(b'not a valid git bundle payload')
+            bad_cms = self.root / 'bad_bundle.cms'
+            subprocess.run(['openssl', 'cms', '-encrypt', '-binary', '-outform', 'DER',
+                            '-aes-256-gcm', '-in', bad_plain, '-out', bad_cms, cert1], check=True)
+            with self.assertRaisesRegex(ValueError, 'git bundle verify exited'):
+                self.call('verify-backup', bad_cms, '--key', key1)
+            self.assertEqual(list(verify_tmp.iterdir()), [])
+
+            # 5. Symlinked key or key inside vault is rejected.
+            key_link = self.root / 'key_link.pem'
+            key_link.symlink_to(key1)
+            with self.assertRaisesRegex(ValueError, 'symbolic link'):
+                self.call('verify-backup', encrypted, '--key', key_link)
+            vault_key = self.h / 'Workspace/leaked.key'
+            vault_key.write_text(key1.read_text())
+            with self.assertRaisesRegex(ValueError, 'outside the vault'):
+                self.call('verify-backup', encrypted, '--key', vault_key)
+            self.assertEqual(list(verify_tmp.iterdir()), [])

@@ -1,4 +1,5 @@
 """Shared boundary checks. Inputs to Git are UTF-8 text only."""
+import errno
 import json
 import fcntl
 from contextlib import contextmanager
@@ -7,9 +8,11 @@ import re
 import tempfile
 from pathlib import Path
 
+_SLUG = re.compile(r'[A-Za-z0-9_-]{1,80}')
+
 
 def slug(value: str) -> str:
-    if not isinstance(value, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,80}', value):
+    if not isinstance(value, str) or not _SLUG.fullmatch(value):
         raise ValueError("Expected a stable ASCII identifier (1–80 letters, digits, _ or -)")
     return value
 
@@ -23,12 +26,58 @@ _SECRET = re.compile(
     r"|(?<![a-z0-9])(?:1[3-9]\d{9}|\d{15,19}|\d{17}X)(?![a-z0-9])", re.I)
 
 
+_SECRET_MAIN = re.compile(
+    r"-----begin [^\n]*private key"
+    r"|\b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-)[a-z0-9_-]{8,}"
+    r"|\bakia[a-z0-9]{16}"
+    r"|\bbearer\s+[\w.\-]{6,}"
+    r"|(?:password|passwd|api[_ -]?key|access[_ -]?token|token|secret)"
+    r"""["']?\s*[:=：]\s*\S+"""
+    r"|(?:https?://)[^/\s]+:[^/\s]+@"
+    r"|(?:/users/|/home/|/private/|/var/folders/|/tmp/|~/|file://)")
+_SECRET_ZH = re.compile(r"""(?:密码|验证码|密钥)["']?\s*[:=：]\s*\S+""")
+_SECRET_DRIVE = re.compile(r"(?<!\w)[a-z]:[\\/]")
+_DIGITS11 = re.compile(r"\d{11}")
+_SECRET_NUM = re.compile(r"(?<![a-z0-9])(?:1[3-9]\d{9}|\d{15,19}|\d{17}x)(?![a-z0-9])")
+
+
+def _has_secret(text: str) -> bool:
+    low = text.lower() if text.isascii() else text.casefold()
+    if _SECRET_MAIN.search(low):
+        return True
+    if not text.isascii() and ("密码" in text or "验证码" in text or "密钥" in text) and _SECRET_ZH.search(text):
+        return True
+    if (":/" in low or ":\\" in low) and _SECRET_DRIVE.search(low):
+        return True
+    if _DIGITS11.search(low) and _SECRET_NUM.search(low):
+        return True
+    return False
+
+
+_CTRL = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f]')
+
+
 def safe(text: str) -> str:
-    if not isinstance(text, str) or any(ord(c) < 32 and c not in '\n\t\r' for c in text):
+    if not isinstance(text, str) or _CTRL.search(text):
         raise ValueError("Invalid text")
-    if _SECRET.search(text):
+    if _has_secret(text):
         raise ValueError("Possible secret, personal number or local path. Redact before submitting")
     return text
+
+
+def fsync_dir(path: Path):
+    """Best-effort directory fsync so atomic renames survive power loss."""
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError as exc:
+        if exc.errno not in (errno.EINVAL, errno.EBADF, errno.EROFS, getattr(errno, 'ENOTSUP', -1)):
+            raise
+    finally:
+        os.close(fd)
 
 
 def atomic(path: Path, text: str):
@@ -36,13 +85,14 @@ def atomic(path: Path, text: str):
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     if path.is_symlink():
         raise ValueError("Symlink destination")
-    fd, tmp = tempfile.mkstemp(dir=path.parent)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix='.whyweft-tmp-')
     try:
         with os.fdopen(fd, 'w', encoding='utf-8') as f:
             f.write(text)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, path)
+        fsync_dir(path.parent)
     finally:
         Path(tmp).unlink(missing_ok=True)
 
@@ -55,6 +105,18 @@ def read(path, default=None):
     if path.is_symlink():
         raise ValueError("Unexpected symlink")
     return json.loads(path.read_text(encoding='utf-8')) if path.exists() else default
+
+
+def read_cache(path, default=None):
+    """Read a disposable JSON cache file; return default when missing or corrupted."""
+    if path.is_symlink():
+        raise ValueError("Unexpected symlink")
+    if not path.exists():
+        return default
+    try:
+        return json.loads(path.read_text(encoding='utf-8'))
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return default
 
 
 @contextmanager

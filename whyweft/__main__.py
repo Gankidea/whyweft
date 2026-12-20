@@ -7,7 +7,7 @@ import sqlite3
 import subprocess
 import sys
 
-from . import __version__, api, bridge, hosts, layout, maintenance, receipts, store, vcs, weave
+from . import __version__, api, bridge, doctor, hosts, layout, maintenance, receipts, store, vcs, weave
 from .common import dump, locked, slug
 
 
@@ -25,10 +25,13 @@ def cli():
     sub.add_parser('review-queue', help='Owner-only compact list of pending proposals')
     uh = sub.add_parser('upgrade-hosts', help='Refresh host instructions and supported MCP registrations')
     uh.add_argument('--tools', nargs='+')
-    uh.set_defaults(handler=lambda h, a: hosts.upgrade_hosts(h, a.tools))
+    uh.add_argument('--dry-run', action='store_true', help='Inspect planned changes and MCP path drift without writing files')
+    uh.add_argument('--refresh-mcp', action='store_true', help='Refresh drifted JSON whyweft MCP entries after creating a backup')
+    uh.set_defaults(handler=lambda h, a: hosts.upgrade_hosts(h, a.tools, dry_run=a.dry_run, refresh_mcp=a.refresh_mcp))
     review = sub.add_parser('review', help='Owner-only queue and evidence')
     review.add_argument('--scope')
     review.add_argument('--show', action='store_true')
+    review.add_argument('--explain', action='store_true', help='Explain hold, conflict, and dependency blocking details')
     undo = sub.add_parser('undo', help='Preview or withdraw a whole batch of new cards')
     undo.add_argument('commit')
     undo.add_argument('--apply', action='store_true')
@@ -53,6 +56,8 @@ def cli():
     weave.commands(sub)
     bridge.commands(sub)
     maintenance.commands(sub)
+    receipts.commands(sub)
+    doctor.commands(sub)
     return p
 
 
@@ -63,7 +68,7 @@ def run(h, a):
         if not key:
             raise ValueError('Specify WHYWEFT_OWNER_KEY (OpenSSH Ed25519)')
         return layout.initialize(h, Path(key).expanduser().resolve(), a.device)
-    if cmd not in ('discover', 'device-key', 'join', 'client', 'mcp'):
+    if cmd not in ('discover', 'device-key', 'join', 'client', 'mcp', 'doctor', 'verify-backup'):
         if not (h / 'Workspace/vcs/state.json').is_file():
             raise ValueError('Initialize a vault first')
     if hasattr(a, 'handler'):
@@ -89,9 +94,8 @@ def run(h, a):
                         events=len(events), pending=len(pending), held=len(held),
                         unflushed=len(list(store.queue(h).glob('*.json'))),
                         missing=[i for i,c in cards.items() if c['status']=='missing'])
-        return [c if a.show else {k: c[k] for k in
-                ('id','tool','title','scope','created_at','hold','target','base','conflict') if k in c}
-                for c in [*pending.values(), *held.values()] if not a.scope or a.scope == c['scope']]
+        return store.review_items(cards, decisions, events, pending, held,
+                                  scope=a.scope, show=a.show, explain=a.explain)
     if cmd == 'publish-import':
         return store.publish(h, a.batch, a.ids)
     data = None
@@ -112,7 +116,7 @@ def run(h, a):
 def main():
     os.umask(0o077)
     a = cli().parse_args()
-    home = a.home.expanduser().resolve()
+    home = a.home.expanduser().absolute() if a.command == 'doctor' else a.home.expanduser().resolve()
     try:
         if getattr(a, 'unlocked', False) or a.command == 'discover':
             result = run(home, a)

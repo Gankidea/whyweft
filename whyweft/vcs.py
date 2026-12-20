@@ -1,21 +1,27 @@
 """Whyweft's signed Git transport. The owner working tree never switches branches."""
+from collections import OrderedDict
 import hashlib
 import json
 import os
 import re
 import subprocess
 import tempfile
+import threading
 import unicodedata
 from pathlib import Path
 
-from .common import atomic, dump, read, safe, slug
-from .layout import TOPICS, local
+from .common import atomic, dump, read, read_cache, safe, slug
+from .layout import TOPICS, ensure_private_dir, local
 
 TRUST = '99_系统/设备授权/devices.json'
 ROOTS = set('AGENTS.md CLAUDE.md GEMINI.md README.md agent.md'.split())
 ZERO = '0' * 40
 MAX = 1048576
 BRANCH = re.compile(r'agent(?:-v[1-9][0-9]*)?/([a-zA-Z0-9_-]{1,80})')
+_OID40 = re.compile(r'[0-9a-f]{40}')
+_TRUST_CACHE_MAX = 128
+_TRUST_CACHE: OrderedDict[tuple[str, str], str] = OrderedDict()
+_TRUST_CACHE_LOCK = threading.Lock()
 
 
 def _dir(h):
@@ -45,15 +51,44 @@ def _run(args, data='', check=True, env=None):
     return proc.stdout.decode('utf8')
 
 
-def _git(h, *args, **kwargs):
+def _run_bytes(args, data=b'', check=True, env=None):
+    try:
+        clean = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+        clean.update(GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull,
+                     GIT_NO_REPLACE_OBJECTS='1', GIT_TERMINAL_PROMPT='0', LC_ALL='C')
+        proc = subprocess.run(args, input=data, capture_output=True,
+                              env=clean | (env or {}), timeout=90)
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        raise ValueError('Git/SSH unavailable or timeout') from exc
+    if proc.returncode:
+        if not check and proc.returncode in (1, 128):
+            return None
+        raise ValueError('Git/SSH rejected operation: ' + str(args[0]) + ' check')
+    return proc.stdout
+
+
+def _brain(h):
     b = h / 'Brain'
     if b.is_symlink() or (b / '.git').is_symlink():
         raise ValueError('Unsafe repository path')
-    return _run(['git', '-C', str(b), '-c', 'core.hooksPath=/dev/null',
-                 '-c', 'core.precomposeunicode=true', '-c', 'gpg.format=ssh',
-                 '-c', 'user.name=Whyweft', '-c', 'user.email=owner@whyweft.local',
-                 '-c', 'fetch.fsckObjects=true', '-c', 'http.followRedirects=false',
-                 '-c', 'credential.https://github.com.helper=!gh auth git-credential', *args], **kwargs)
+    return b
+
+
+def _git_cmd(h, *args):
+    b = _brain(h)
+    return ['git', '-C', str(b), '-c', 'core.hooksPath=/dev/null',
+            '-c', 'core.precomposeunicode=true', '-c', 'gpg.format=ssh',
+            '-c', 'user.name=Whyweft', '-c', 'user.email=owner@whyweft.local',
+            '-c', 'fetch.fsckObjects=true', '-c', 'http.followRedirects=false',
+            '-c', 'credential.https://github.com.helper=!gh auth git-credential', *args]
+
+
+def _git(h, *args, **kwargs):
+    return _run(_git_cmd(h, *args), **kwargs)
+
+
+def _git_bytes(h, *args, **kwargs):
+    return _run_bytes(_git_cmd(h, *args), **kwargs)
 
 
 def _state(h):
@@ -82,9 +117,15 @@ def _owner(h, key=None):
 
 
 def _device_key(h, name):
-    h.mkdir(mode=0o700, parents=True, exist_ok=True)
+    h = Path(h)
+    if h.is_symlink():
+        raise ValueError('Unsafe credentials directory')
+    if not h.exists():
+        h.mkdir(mode=0o700, parents=True, exist_ok=True)
+    ensure_private_dir(h)
     d = _dir(h)
-    d.mkdir(mode=0o700, parents=True, exist_ok=True)
+    ensure_private_dir(d.parent)
+    ensure_private_dir(d)
     key = d / 'device'
     slug(name)
     if key.is_symlink() or (d / 'device.pub').is_symlink():
@@ -101,7 +142,9 @@ def _repo(h):
     b = h / 'Brain'
     if (b / '.git').exists() or _dir(h).joinpath('state.json').exists():
         raise ValueError('Vault already initialized')
-    b.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if b.is_symlink():
+        raise ValueError('Unsafe repository path')
+    ensure_private_dir(b)
     _git(h, 'init', '-q', '-b', 'main', '--object-format=sha1')
 
 
@@ -139,19 +182,52 @@ def head(h):
 
 
 def _base_check(h, s):
-    if (head(h) != s['main'] or
-            _git(h, 'symbolic-ref', 'HEAD').strip() != 'refs/heads/main'):
+    lines = _git(h, 'rev-parse', 'refs/heads/main', '--symbolic-full-name', 'HEAD').splitlines()
+    if len(lines) != 2 or lines[0] != s['main'] or lines[1] != 'refs/heads/main':
         raise ValueError('Unexpected main revision. Restore the last trusted snapshot.')
 
 
-def verify(h):
-    _base_check(h, _state(h))
-    if _status(h):
+def verify(h, *, state=None):
+    s = _state(h) if state is None else state
+    raw = _git(h, 'status', '--porcelain=v2', '--branch', '--ignored', '--no-renames',
+               '-z', '--untracked-files=all')
+    oid = branch = None
+    dirty = False
+    for entry in raw.split('\0'):
+        if not entry:
+            continue
+        if entry.startswith('# branch.oid '):
+            oid = entry[13:]
+        elif entry.startswith('# branch.head '):
+            branch = entry[14:]
+        elif not entry.startswith('# '):
+            dirty = True
+    if branch != 'main' or oid != s['main']:
+        raise ValueError('Unexpected main revision. Restore the last trusted snapshot.')
+    if dirty:
         raise ValueError('Uncommitted Brain changes. Review the owner draft first.')
 
 
-def _trust(h):
-    return json.loads(_git(h, 'show', _state(h)['main'] + ':' + TRUST))
+def _trust(h, *, state=None):
+    s = _state(h) if state is None else state
+    main_oid = s['main']
+    brain = _brain(h)
+    cache_key = (str(brain.resolve()), main_oid) if isinstance(main_oid, str) and _OID40.fullmatch(main_oid) else None
+    if cache_key is not None:
+        with _TRUST_CACHE_LOCK:
+            cached = _TRUST_CACHE.get(cache_key)
+            if cached is not None:
+                _TRUST_CACHE.move_to_end(cache_key)
+                return json.loads(cached)
+    raw = _git(h, 'show', main_oid + ':' + TRUST)
+    parsed = json.loads(raw)
+    if cache_key is not None:
+        with _TRUST_CACHE_LOCK:
+            _TRUST_CACHE[cache_key] = raw
+            _TRUST_CACHE.move_to_end(cache_key)
+            while len(_TRUST_CACHE) > _TRUST_CACHE_MAX:
+                _TRUST_CACHE.popitem(last=False)
+    return parsed
 
 
 def _write(h, message, s, key, paths=None):
@@ -182,8 +258,11 @@ def _write(h, message, s, key, paths=None):
         oid = _sign_commit(h, tree, s['main'], key, 'owner', message)
         _verify_sig(h, oid, s['owner'])
         _git(h, 'update-ref', 'refs/heads/main', oid, s['main'])
-    except Exception:
-        _git(h, 'read-tree', s['main'])
+    except Exception as exc:
+        try:
+            _git(h, 'read-tree', s['main'])
+        except Exception as rb_exc:
+            exc.add_note('rollback failed: ' + type(rb_exc).__name__)
         raise
     s['main'] = oid
     _save(h, s)
@@ -224,8 +303,97 @@ def _heads(h, prefix='refs/heads/'):
             (line.split() for line in lines.splitlines()) if name.startswith(prefix)}
 
 
-def stamp(home: Path):
-    return hashlib.sha256(dump(_heads(home)).encode()).hexdigest()
+def stamp(home: Path, *, heads=None):
+    all_heads = _heads(home) if heads is None else heads
+    return hashlib.sha256(dump(all_heads).encode()).hexdigest()
+
+
+def changed_paths(home: Path, old_oid: str, new_oid: str, *, max_changes: int = 64):
+    """Return [(status, nfc_path), ...] between two ancestor-ordered 40-hex commits, or None to fallback."""
+    if (not isinstance(old_oid, str) or not isinstance(new_oid, str)
+            or not _OID40.fullmatch(old_oid) or not _OID40.fullmatch(new_oid)
+            or max_changes < 0):
+        return None
+    if old_oid == new_oid:
+        return []
+    try:
+        if not _ancestor(home, old_oid, new_oid):
+            return None
+        raw = _git(home, 'diff-tree', '--no-commit-id', '--name-status', '-r',
+                   '--no-renames', '-z', old_oid, new_oid, check=False)
+    except (ValueError, OSError):
+        return None
+    if raw is None:
+        return None
+    if not raw:
+        return []
+    tokens = raw.split('\0')
+    if tokens[-1] != '' or len(tokens) % 2 != 1:
+        return None
+    changes = []
+    for i in range(0, len(tokens) - 1, 2):
+        status = tokens[i]
+        rel = unicodedata.normalize('NFC', tokens[i + 1])
+        if status not in ('A', 'M', 'D') or not rel:
+            return None
+        parts = rel.split('/')
+        if any(not part or part in ('.', '..') or '\\' in part or '\n' in part or '\r' in part
+               for part in parts):
+            return None
+        changes.append((status, rel))
+        if len(changes) > max_changes:
+            return None
+    return changes
+
+
+def read_blobs_at(home: Path, oid: str, rel_paths):
+    """Batch-read bounded blob bytes at an exact 40-hex commit OID, or None on any mismatch."""
+    if not isinstance(oid, str) or not _OID40.fullmatch(oid):
+        return None
+    unique = []
+    seen = set()
+    for rel in rel_paths:
+        if (not isinstance(rel, str) or not rel
+                or any(ch in rel for ch in ('\n', '\r', '\0'))):
+            return None
+        if rel not in seen:
+            seen.add(rel)
+            unique.append(rel)
+    if not unique:
+        return {}
+    req = ''.join(f'{oid}:{rel}\n' for rel in unique).encode('utf-8')
+    try:
+        out = _git_bytes(home, 'cat-file', '--batch', data=req, check=False)
+    except (ValueError, OSError):
+        return None
+    if out is None:
+        return None
+    blobs = {}
+    pos = 0
+    total = len(out)
+    for rel in unique:
+        nl = out.find(b'\n', pos)
+        if nl == -1:
+            return None
+        try:
+            header = out[pos:nl].decode('utf-8')
+        except UnicodeDecodeError:
+            return None
+        parts = header.split()
+        if len(parts) != 3 or parts[1] != 'blob' or not parts[2].isdecimal():
+            return None
+        size = int(parts[2])
+        if size > MAX:
+            return None
+        start = nl + 1
+        end = start + size
+        if end >= total or out[end:end + 1] != b'\n':
+            return None
+        blobs[rel] = out[start:end]
+        pos = end + 1
+    if pos != total:
+        return None
+    return blobs
 
 
 def _active(trust, device, tool):
@@ -293,11 +461,15 @@ def _history(h, start, tip):
 def _check_branch(h, s, trust, tool, tip):
     # Cache validation of immutable Git objects for this exact signed trust policy.
     cache_path = _dir(h) / 'checked.json'
-    checked = read(cache_path, {})
+    raw_checked = read_cache(cache_path, {})
+    checked = raw_checked if isinstance(raw_checked, dict) else {}
     key = str(trust['epoch']) + '/' + tool
-    if checked.get(key) == tip:
+    cached_tip = checked.get(key)
+    if not isinstance(cached_tip, str) or not _OID40.fullmatch(cached_tip):
+        cached_tip = None
+    if cached_tip == tip:
         return
-    start = checked.get(key, s['base'])
+    start = cached_tip or s['base']
     if not _ancestor(h, start, tip):
         start = s['base']
     for oid, author in _history(h, start, tip):
@@ -368,9 +540,11 @@ def _all(h, tip):
         yield path, meta.split()[2], result[i * 2 + 1]
 
 
-def envelopes(home: Path):
-    s, trust = _state(home), _trust(home)
-    for branch, tip in _heads(home).items():
+def envelopes(home: Path, *, state=None, trust=None, heads=None):
+    s = _state(home) if state is None else state
+    trust = _trust(home, state=s) if trust is None else trust
+    all_heads = _heads(home) if heads is None else heads
+    for branch, tip in all_heads.items():
         m = BRANCH.fullmatch(branch)
         if m and branch == _branch(trust, m[1]):
             _check_branch(home, s, trust, m[1], tip)
@@ -383,9 +557,10 @@ def events(home: Path):
         yield event
 
 
-def check_writer(home, tool):
-    state = _state(home)
-    if 'cut' in _active(_trust(home), state['device'], tool):
+def check_writer(home, tool, *, state=None, trust=None):
+    s = _state(home) if state is None else state
+    t = _trust(home, state=s) if trust is None else trust
+    if 'cut' in _active(t, s['device'], tool):
         raise ValueError('Device revoked')
 
 
@@ -651,9 +826,12 @@ def _change(h, args):
     atomic(path, dump(trust) + '\n')
     try:
         oid = _write(h, 'Owner: ' + op, s, key, [path])
-    except Exception:
-        atomic(path, previous)
-        _git(h, 'restore', '--staged', '--', TRUST)
+    except Exception as exc:
+        try:
+            atomic(path, previous)
+            _git(h, 'restore', '--staged', '--', TRUST)
+        except Exception as rb_exc:
+            exc.add_note('rollback failed: ' + type(rb_exc).__name__)
         raise
     return {'main': oid, 'epoch': trust['epoch']}
 

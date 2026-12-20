@@ -4,7 +4,7 @@
 
 ## 对账与调度
 
-- `ww daily` 立即重算本机日结。打开 `00_收件箱/YYYY-MM-DD_日结.md`，用 `ww review --show` 查看对应提案，确认后单独审核。开放的首次导入批次会列出本机候选数量。报告只列当前状态、工具、阶段、来源数、ID 等，不复制原始对话或改动主线。
+- `ww daily` 立即重算本机日结。打开 `00_收件箱/YYYY-MM-DD_日结.md`，用 `ww review --show` 查看对应提案，确认后单独审核；遇到隔离或冲突提案时可用 `ww review --explain`（可配合 `--show`）查看阻塞目标版本、失效依赖与下一步处理建议。开放的首次导入批次会列出本机候选数量。报告只列当前状态、工具、阶段、来源数、ID 等，不复制原始对话或改动主线。
 - `ww tick` 执行一次同步。指定**一台**设备运行 `ww tick --leader`。每到北京时间 23:30 后的第一次检查会执行日结。首次启动或睡眠数天后，合并未处理小结并按实际运行日期出一份报告，不补造历史日记。当天重复运行 `daily` 会更新同一份报告，覆盖迟到事件。写完报告才推进检查点，写入中断可重试。
 - 近期有用任务达到三次、跨两天且给出来源时，日报提示先核实独立证据再升级。只有设备唯一且本机存在使用历史、每天连续观察到某版本近 30 天使用次数为零时，才在中期 14 天、长期 60 天后建议降一级；观察中断重新计时。多设备覆盖未知时保留强制复核，禁用低频降级。过期、依赖失效、隔离、冲突和积压七天的提案优先列出。未审批不会自动改写记忆。
 - `ww schedule --leader` 在 Workspace 生成 [macOS launchd](https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/BPSystemStartup/Chapters/CreatingLaunchdJobs.html) plist。其他设备省略 `--leader`。运行时需保持当前 Python 和源码路径有效。plist 在加载时启动并每 300 秒检查一次，系统睡眠或未登录时不保证准点。它不含本人签名密钥。生成命令不会注册或启动系统服务。
@@ -43,7 +43,18 @@ git -C "$RESTORE/archive.git" fsck --full &&
 git -C "$RESTORE/archive.git" rev-parse refs/heads/main
 ```
 
-解密失败时不要使用可能残留的部分明文。恢复目录应保持离线，核对独立保存的本人公钥、最新主线提交、设备授权和撤回记录，再通过正常设备接入流程使用。旧备份不应覆盖当前仓库，不能替代最新的撤回清单。
+解密失败时不要使用可能残留的部分明文。日常定期验真可直接运行 `ww verify-backup "$BACKUP" --key "$KEY"`（可选 `--cert "$CERT"`），该命令在隔离临时目录内完成 OpenSSL CMS 解密与 `git bundle verify`，输出可恢复状态与 refs 摘要并在退出时彻底清理明文临时目录。恢复目录应保持离线，核对独立保存的本人公钥、最新主线提交、设备授权和撤回记录，再通过正常设备接入流程使用。旧备份不应覆盖当前仓库，不能替代最新的撤回清单。
+
+## 只读全链路体检
+
+运行 `ww doctor`（支持 `--socket "$RUN/w.sock"` 与 `--json`）执行严格只读体检，不修改记忆库、不重建索引、不写入宿主配置、不读取 `Private/` 或打印密钥与正文：
+
+- 汇总 Python 3.11+、SQLite FTS5 trigram、Git、OpenSSH 与 OpenSSL 3+ 工具链状态；
+- 检查库目录、`Brain`、`Workspace` 权限与符号链接边界；
+- 检查 `Brain` 仓库完整性、残留 `.git/*.lock` 锁文件、当前 `main` 状态与 24 小时同步窗口余量；
+- 只读核验 SQLite 索引 schema 版本与 `PRAGMA quick_check(1)` 完整性；
+- 仅统计活跃/过期本地授权与已登记项目目录存在/缺失数量，并可选对 broker socket 做轻量探活；
+- 复用 `upgrade-hosts --dry-run` 只读汇总宿主配置漂移并输出修复建议。
 
 ## 本机记忆目录
 

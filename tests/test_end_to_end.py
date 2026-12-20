@@ -266,6 +266,119 @@ class Workflow(WorkflowCase):
         with self.assertRaises(ValueError):
             store.submit(self.home, 'codex','orders', self.work | {'stage':'finish'})
 
+    def test_review_explain_competing_revisions_invalid_deps_and_normal(self):
+        self.create('d17')
+        self.create('dep_ok', subject='dep/ok', title='有效依赖')
+        self.create('dep_revoked', subject='dep/revoked', title='撤回依赖')
+        self.create('dep_superseded', subject='dep/superseded', title='新版依赖')
+        self.create('dep_expired', subject='dep/expired', title='过期依赖',
+                    valid_until=(date.today() - timedelta(days=1)).isoformat())
+
+        # Competing revisions against d17@1.
+        p1 = self.call('submit', **(self.work | dict(task='t1', target='d17', base=1, body='修订方案一')))['id']
+        p2 = self.call('submit', **(self.work | dict(task='t2', target='d17', base=1, body='修订方案二')))['id']
+
+        # Backward compatibility: without --explain, no explanation key is emitted.
+        plain_review = self.cli('review')
+        self.assertTrue(all('explanation' not in row for row in plain_review))
+        show_review = self.cli('review', '--show')
+        self.assertTrue(all('explanation' not in row for row in show_review))
+
+        # Before approval: both pending and report each other as competing_pending.
+        before = {row['id']: row for row in self.cli('review', '--explain')}
+        self.assertEqual(before[p1]['explanation']['state'], 'pending')
+        self.assertTrue(before[p1]['explanation']['can_approve'])
+        self.assertEqual(before[p1]['explanation']['target']['competing_pending'], [p2])
+        self.assertEqual(before[p2]['explanation']['target']['competing_pending'], [p1])
+
+        # Approve p1 -> d17 advances to v2; p2 becomes held (stale target).
+        self.cli('approve', p1)
+
+        # Invalidate dependencies: withdraw dep_revoked, bump dep_superseded to v2.
+        store.owner_change(self.home, 'withdraw', 'dep_revoked')
+        store.owner_change(self.home, 'edit', 'dep_superseded', {'body': 'v2 新内容'})
+
+        p_deps = self.call('submit', **(self.work | dict(
+            task='t_deps', subject='dep/consumer', title='依赖测试提案',
+            depends_on=['dep_ok@1', 'dep_revoked@1', 'dep_superseded@1', 'dep_expired@1', 'dep_missing@1'],
+        )))['id']
+
+        # Rejected source + derived held + disputed topic held + clean normal pending.
+        p_rej = self.call('submit', **(self.work | dict(task='t_rej', subject='disputed/topic', title='驳回源')))['id']
+        self.cli('reject', p_rej)
+        p_derived = self.call('submit', **(self.work | dict(
+            task='t_der', subject='derived/child', title='派生隔离提案', derived_from=[p_rej],
+        )))['id']
+        p_topic = self.call('submit', **(self.work | dict(
+            task='t_top', subject='disputed/topic', title='同主题再提',
+        )))['id']
+        p_normal = self.call('submit', **(self.work | dict(
+            task='t_ok', subject='fresh/topic', title='正常待审提案', depends_on=['dep_ok@1'],
+        )))['id']
+        p_self_dep = self.call('submit', **(self.work | dict(
+            task='t_self', target='d17', base=2, body='自依赖修订提案', depends_on=['d17@2'],
+        )))['id']
+
+        explained = {row['id']: row for row in self.cli('review', '--show', '--explain')}
+
+        # 1. Stale competing revision p2.
+        exp_p2 = explained[p2]['explanation']
+        self.assertEqual(explained[p2]['body'], '修订方案二')
+        self.assertEqual(exp_p2['state'], 'held')
+        self.assertEqual(exp_p2['hold'], 'stale target')
+        self.assertFalse(exp_p2['can_approve'])
+        self.assertEqual(exp_p2['target']['id'], 'd17')
+        self.assertEqual(exp_p2['target']['base'], 1)
+        self.assertEqual(exp_p2['target']['current_revision'], 2)
+        self.assertEqual(exp_p2['target']['revision_gap'], 1)
+        self.assertEqual(exp_p2['target']['source_event'], p1)
+        self.assertIn('target_revision_stale', {r['code'] for r in exp_p2['blocking_reasons']})
+        self.assertIn(p1, {d['id'] for d in exp_p2['blocking_decisions']})
+        self.assertTrue(any('d17@2' in step for step in exp_p2['next_steps']))
+
+        # 2. Invalid dependencies p_deps.
+        exp_deps = explained[p_deps]['explanation']
+        self.assertEqual(exp_deps['state'], 'pending')
+        self.assertFalse(exp_deps['can_approve'])
+        dep_reasons = {d['ref']: d['reason'] for d in exp_deps['invalid_dependencies']}
+        self.assertEqual(dep_reasons, {
+            'dep_revoked@1': 'revoked',
+            'dep_superseded@1': 'superseded',
+            'dep_expired@1': 'expired',
+            'dep_missing@1': 'missing',
+        })
+        self.assertNotIn('dep_ok@1', dep_reasons)
+
+        # 3. Derived from rejected source & disputed topic.
+        exp_der = explained[p_derived]['explanation']
+        self.assertEqual(exp_der['state'], 'held')
+        self.assertIn('derived_source_rejected', {r['code'] for r in exp_der['blocking_reasons']})
+        self.assertIn(p_rej, {d['id'] for d in exp_der['blocking_decisions']})
+
+        exp_top = explained[p_topic]['explanation']
+        self.assertEqual(exp_top['state'], 'held')
+        self.assertIn('disputed_topic', {r['code'] for r in exp_top['blocking_reasons']})
+        self.assertIn(p_rej, {d['id'] for d in exp_top['blocking_decisions']})
+
+        # 4. Normal pending item.
+        exp_ok = explained[p_normal]['explanation']
+        self.assertEqual(exp_ok['state'], 'pending')
+        self.assertFalse(exp_ok['conflict'])
+        self.assertTrue(exp_ok['can_approve'])
+        self.assertEqual(exp_ok['blocking_reasons'], [])
+        self.assertEqual(exp_ok['invalid_dependencies'], [])
+        self.assertTrue(exp_ok['next_steps'])
+
+        # 5. Self-dependency revision must report self_dependency and can_approve=False (matching approve).
+        exp_self = explained[p_self_dep]['explanation']
+        self.assertEqual(exp_self['state'], 'pending')
+        self.assertFalse(exp_self['can_approve'])
+        self.assertEqual(
+            {d['ref']: d['reason'] for d in exp_self['invalid_dependencies']},
+            {'d17@2': 'self_dependency'},
+        )
+        self.cli('approve', p_self_dep, fail=True)
+
 
 class Policy(unittest.TestCase):
     def test_digest_is_not_a_telephone(self):
