@@ -59,7 +59,7 @@ def ensure_private_dir(path: Path):
         raise ValueError('Unsafe local directory') from exc
     try:
         info = os.fstat(fd)
-        if not stat.S_ISDIR(info.st_mode):
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
             raise ValueError('Unsafe local directory')
         if stat.S_IMODE(info.st_mode) != 0o700:
             os.fchmod(fd, 0o700)

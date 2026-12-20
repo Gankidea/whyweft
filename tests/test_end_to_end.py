@@ -315,6 +315,9 @@ class Workflow(WorkflowCase):
         p_normal = self.call('submit', **(self.work | dict(
             task='t_ok', subject='fresh/topic', title='正常待审提案', depends_on=['dep_ok@1'],
         )))['id']
+        p_self_dep = self.call('submit', **(self.work | dict(
+            task='t_self', target='d17', base=2, body='自依赖修订提案', depends_on=['d17@2'],
+        )))['id']
 
         explained = {row['id']: row for row in self.cli('review', '--show', '--explain')}
 
@@ -365,6 +368,16 @@ class Workflow(WorkflowCase):
         self.assertEqual(exp_ok['blocking_reasons'], [])
         self.assertEqual(exp_ok['invalid_dependencies'], [])
         self.assertTrue(exp_ok['next_steps'])
+
+        # 5. Self-dependency revision must report self_dependency and can_approve=False (matching approve).
+        exp_self = explained[p_self_dep]['explanation']
+        self.assertEqual(exp_self['state'], 'pending')
+        self.assertFalse(exp_self['can_approve'])
+        self.assertEqual(
+            {d['ref']: d['reason'] for d in exp_self['invalid_dependencies']},
+            {'d17@2': 'self_dependency'},
+        )
+        self.cli('approve', p_self_dep, fail=True)
 
 
 class Policy(unittest.TestCase):

@@ -425,6 +425,13 @@ def explain_proposal(proposal, cards, decisions, events, *, pending=None, today=
                 'current_revision': dep['revision'], 'status': dep['status'],
                 'reason': 'identity_card', 'detail': f'依赖目标 {dep_id} 为个人画像（01），不可引用',
             })
+        elif tid and dep_id == tid:
+            invalid_dependencies.append({
+                'ref': ref, 'id': dep_id, 'expected_revision': dep_rev,
+                'current_revision': dep['revision'], 'status': dep['status'],
+                'reason': 'self_dependency',
+                'detail': f'修订提案不可将目标卡片自身 {dep_id}@{dep_rev} 列为依赖',
+            })
         elif dep['scope'] not in (proposal['scope'], 'global'):
             invalid_dependencies.append({
                 'ref': ref, 'id': dep_id, 'expected_revision': dep_rev,

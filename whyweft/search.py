@@ -11,6 +11,7 @@ import re
 import sqlite3
 import tempfile
 import unicodedata
+from urllib.parse import quote
 
 from .common import fsync_dir
 
@@ -128,8 +129,12 @@ def _insert(conn, doc):
                  (cursor.lastrowid, term_text))
 
 
-def _connect(path):
-    conn = sqlite3.connect(path, timeout=_BUSY_TIMEOUT_MS / 1000)
+def _connect(path, *, read_only=False):
+    if read_only:
+        uri = "file:" + quote(str(Path(path).absolute()), safe="/:") + "?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=_BUSY_TIMEOUT_MS / 1000)
+    else:
+        conn = sqlite3.connect(path, timeout=_BUSY_TIMEOUT_MS / 1000)
     try:
         conn.execute(f"PRAGMA busy_timeout = {_BUSY_TIMEOUT_MS}")
     except Exception:
@@ -203,19 +208,19 @@ def compatible(db):
     if not db.is_file():
         return False
     try:
-        with closing(_connect(db)) as conn:
+        with closing(_connect(db, read_only=True)) as conn:
             return _schema_ok(conn)
     except sqlite3.DatabaseError:
         return False
 
 
 def integrity_ok(db):
-    """Return True if db matches schema and passes SQLite quick_check."""
+    """Return True if db matches schema and passes SQLite quick_check in read-only mode."""
     db = Path(db)
     if not db.is_file():
         return False
     try:
-        with closing(_connect(db)) as conn:
+        with closing(_connect(db, read_only=True)) as conn:
             if not _schema_ok(conn):
                 return False
             row = conn.execute("PRAGMA quick_check(1)").fetchone()

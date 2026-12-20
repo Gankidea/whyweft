@@ -212,18 +212,23 @@
   - **性能跃升**：冷库建索引降 14%–27%（E1）；代理热读 Git 子进程减 67%–75%、延迟降 61%–66%（E2）；10k 卡队列变更首次查询由 `1.77s → 67ms`（26x，E2），10k 卡主线推进（`edit`/`approve`）首次查询由 `1.33s → 142–175ms`（7.6x–9.3x，E5），全链路读写全面告别 O(N) 磁盘扫描；
   - **稳定性与安全加固**：原子写目录 `fsync` + SQLite 页损/元数据损坏全自动自愈（E1）；不可变 OID 信任缓存 + 写回滚异常保护（E2）；代理 Slowloris 整包超时防护、优雅停机归属套接字清理、MCP 畸形/超长帧恢复、审核桥坏入箱隔离与前缀回执落盘、备份失败诊断（E3）；无符号链接追踪的 `0700` 目录权限硬加固（E5）；
   - **运维诊断与回归质量**：补齐严格只读全链路体检 `ww doctor`、离线备份验真 `ww verify-backup` 与冲突排障 `ww review --explain`（E4）；单元测试由 `v1.5.0` 的 **83 项** 扩展至 **135 项（+52 项）**，保持零外部 Python 依赖、全量 0 跳过通过。
+- **合并前独立全面代码复核（2026-12-20，基于 `main..handoff`）— 已在 `handoff` 完成闭环**：
+  - 覆盖安全与隔离边界、仓库白名单审计、并发/两级增量索引等价性、审核桥回执健壮性、零第三方依赖与 Python 3.11+ 兼容性及文档一致性；
+  - 发现 **0 个 P0、0 个 P1、4 个 P2** 并已全部在 `handoff` 最小修复且补齐回归断言：`search.compatible`/`search.integrity_ok` 改为 SQLite `?mode=ro` 只读 URI 以确保 `ww doctor` 严格只读（含 `0400`/`0500` 只读权限验证）、`store.explain_proposal` 补齐修订目标自依赖（`self_dependency`）诊断并与 `approve` 阻断判定对齐、`layout.ensure_private_dir` 补齐 `st_uid == os.getuid()` 异主拒绝校验、同步更新本交接文档接续指引；
+  - `whyweft/__init__.py` 保持 `1.5.0`，`CHANGELOG.md` / `VERIFICATION.md` 保持 `v1.5.0` 已发布状态，未触碰 `main`、未打标签、未部署运行目录。
 
 ---
 
 ## 八、新对话接续 Prompt
 
-> 请接续推进 Whyweft 项目开发（工作在固定接续分支 `handoff`，未获明确授权不要合并到 `main`、不要部署或发版）。
+> 请接续推进 Whyweft 项目（工作在固定接续分支 `handoff`，未获明确授权不要合并到 `main`、不要部署或发版）。
 >
 > **第一件要做的事**：
 > 1. 调用 Whyweft `open({})` 获取当前项目记忆；
-> 2. 运行 `git status -sb`、`git fetch origin --prune --tags`、`git log --oneline --decorate -n 10` 核对本地 `handoff`、`main` 与 GitHub 远端尖端是否一致；
-> 3. 阅读 `HANDOFF.md`、`CHANGELOG.md` 和 `VERIFICATION.md`，并运行 `PYTHONPATH="$PWD" PYTHONNOUSERSITE=1 python3 -B -m whyweft --version`、`python3 -B demo.py` 和 `PYTHONPATH="$PWD" PYTHONNOUSERSITE=1 python3 -B -m unittest -v` 确认 83 项基线全通过（保留所有未跟踪的个人文档、本机配置与受保护文件）。
+> 2. 运行 `git status -sb`、`git fetch origin --prune --tags`、`git log --oneline --decorate -n 12` 核对本地 `handoff`、`main` 与 GitHub 远端尖端是否一致；
+> 3. 阅读 `HANDOFF.md`、`CHANGELOG.md` 和 `VERIFICATION.md`，并运行 `PYTHONPATH="$PWD" PYTHONNOUSERSITE=1 python3 -B -m whyweft --version`、`PYTHONPATH="$PWD" PYTHONNOUSERSITE=1 python3 -B demo.py` 和 `PYTHONPATH="$PWD" PYTHONNOUSERSITE=1 python3 -B -m unittest -v` 确认当前 135 项测试全通过、0 跳过（保留所有未跟踪的个人文档、本机配置与受保护文件）。
 >
 > **验证通过后按以下优先级推进**：
-> - 若我本轮提供真机手机端与通信条件：优先按 `HANDOFF.md` 第四章 **R1** 联调真实手机审批闭环与 `status` 查证；
-> - 若手机暂不可用：直接按 `HANDOFF.md` 第七章推进无需手机的独立小批——先做 **小批 A（`whyweft/receipts.py` 细化 `stale_sync` 回执提示及 `reject`/桥接 CLI 评估与单测）** 或 **小批 B（`whyweft/search.py` 增加 `category` 索引列与 `benchmark.py` 密集依赖失效压测）**，每批保持单目标、小步提交、全量回归通过后仅推送至 `handoff` 分支。
+> - `handoff` 已完成小批 A–C、O4、Batch E1–E5 及合并前全面代码复核，具备合入 `main` 与发布 `v1.6.0` 条件；若本人本轮授权发版，按合并检查清单依次合入 `main`、提升版本号、更新 `CHANGELOG.md`/`VERIFICATION.md`、打标签并升级本机运行目录与代理；
+> - 若本人本轮提供真机手机端与通信条件：按 `HANDOFF.md` 第四章 **R1** 联调真实手机审批闭环与 `status` 查证；
+> - 若本人本轮授权开源治理（小批 D）：补充 `LICENSE`（M1）与纯合成离线 CI（O5）。

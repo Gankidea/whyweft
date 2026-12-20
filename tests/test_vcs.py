@@ -351,6 +351,15 @@ class TransportTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'Unsafe local directory'):
                 layout.local(h3)
             self.assertEqual(stat.S_IMODE(outside.lstat().st_mode), 0o755)
+
+            # 4. Foreign-owned directory is rejected before os.fchmod.
+            foreign = self.root / 'foreign_dir'
+            foreign.mkdir(mode=0o755)
+            fake_stat = os.stat_result((stat.S_IFDIR | 0o755, 0, 0, 1, os.getuid() + 1, 0, 0, 0, 0, 0))
+            with patch.object(os, 'fstat', return_value=fake_stat), \
+                    patch.object(os, 'fchmod', side_effect=AssertionError('must not fchmod foreign dir')):
+                with self.assertRaisesRegex(ValueError, 'Unsafe local directory'):
+                    layout.ensure_private_dir(foreign)
         finally:
             os.umask(prev_umask)
 

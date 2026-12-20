@@ -211,6 +211,21 @@ class DoctorTest(unittest.TestCase):
         self.assertFalse(checks['index']['details']['integrity_ok'])
         self.assertTrue(db.read_bytes().startswith(b'NOT A SQLITE DATABASE'))
 
+        # Strictly read-only DB (0o400) inside read-only Workspace (0o500) must still verify cleanly.
+        self.cli('reindex')
+        ws = self.vault / 'Workspace'
+        os.chmod(db, 0o400)
+        os.chmod(ws, 0o500)
+        try:
+            checks_ro = self._by_name(doctor.run(self.vault))
+            self.assertEqual(checks_ro['index']['status'], 'ok')
+            self.assertTrue(checks_ro['index']['details']['integrity_ok'])
+            self.assertTrue(search.compatible(db))
+            self.assertTrue(search.integrity_ok(db))
+        finally:
+            os.chmod(ws, 0o700)
+            os.chmod(db, 0o600)
+
     def test_grants_and_projects_diagnostics(self):
         grants_dir = self.vault / 'Workspace/grants'
         grants_dir.mkdir(mode=0o700, exist_ok=True)
