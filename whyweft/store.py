@@ -121,11 +121,11 @@ def queue(home):
     return home / 'Workspace/queue'
 
 
-def submit(home, tool, scope, data):
+def submit(home, tool, scope, data, *, state=None, trust=None):
     """Accept only an allowlist of data, never metadata granting privileges."""
     if set(data) - EDITABLE - {'task', 'stage', 'event_key', 'derived_from', 'target', 'base'}:
         raise ValueError('Unknown field or attempted control field')
-    vcs.check_writer(home, tool)
+    vcs.check_writer(home, tool, state=state, trust=trust)
     task = slug(data['task'])
     if 'event_key' in data:
         slug(data['event_key'])
@@ -210,12 +210,16 @@ def pending_view(events, cards, decisions):
     return pending, held
 
 
-def _base_snapshot(home, *, _verified=False):
-    if not _verified:
-        vcs.verify(home)
+def _base_snapshot(home, *, _verified=False, ctx=None):
+    valid_ctx = ctx is not None and ctx.get('home') == Path(home).resolve()
+    state = ctx['state'] if valid_ctx and ctx.get('state') is not None else None
+    trust = ctx['trust'] if valid_ctx and ctx.get('trust') is not None else None
+    heads = ctx['heads'] if valid_ctx and ctx.get('heads') is not None else None
+    if not _verified and not (valid_ctx and ctx.get('verified')):
+        vcs.verify(home, state=state)
     cards, paths, decisions = records(home)
     events, proofs = {}, {}
-    for event, proof in vcs.envelopes(home):
+    for event, proof in vcs.envelopes(home, state=state, trust=trust, heads=heads):
         i = event['id']
         if i in events:
             raise ValueError('Duplicate event ID across tools')
@@ -244,26 +248,253 @@ def _merge_queue(home, cards, decisions, base_events):
     return events, pending, held
 
 
-def snapshot(home, *, _verified=False):
-    cards, paths, decisions, base_events = _base_snapshot(home, _verified=_verified)
+def snapshot(home, *, _verified=False, ctx=None):
+    cards, paths, decisions, base_events = _base_snapshot(home, _verified=_verified, ctx=ctx)
     events, pending, held = _merge_queue(home, cards, decisions, base_events)
     return cards, paths, decisions, events, pending, held
 
 
-def _read_dict_cache(path):
-    data = read_cache(path, {})
-    return data if isinstance(data, dict) else {}
+def _read_dict_cache(path, default=None):
+    data = read_cache(path, default)
+    return data if isinstance(data, dict) else default
 
 
-def _db_state(home):
-    vcs.verify(home)
-    vcs_stamp = vcs.stamp(home)
+def _queue_entries(home):
+    qdir = queue(home)
+    if qdir.is_symlink():
+        raise ValueError('Unexpected symlink')
+    if not qdir.exists():
+        return [], []
+    with os.scandir(qdir) as it:
+        entries = sorted((e for e in it if e.name.endswith('.json')), key=lambda e: e.name)
+    sig = []
+    raw_files = []
+    for entry in entries:
+        if entry.is_symlink():
+            raise ValueError('Unexpected symlink')
+        raw = Path(entry.path).read_bytes()
+        sig.append([entry.name, hashlib.sha256(raw).hexdigest()])
+        raw_files.append((entry.name, raw))
+    return sig, raw_files
+
+
+def _db_state(home, *, ctx=None):
+    valid_ctx = ctx is not None and ctx.get('home') == Path(home).resolve()
+    state = ctx['state'] if valid_ctx and ctx.get('state') is not None else vcs._state(home)
+    if not (valid_ctx and ctx.get('verified')):
+        vcs.verify(home, state=state)
+    if valid_ctx and ctx.get('heads') is not None and ctx.get('vcs_stamp') is not None:
+        heads = ctx['heads']
+        vcs_stamp = ctx['vcs_stamp']
+    else:
+        heads = vcs._heads(home)
+        if heads.get('main') != state['main']:
+            raise ValueError('Unexpected main revision. Restore the last trusted snapshot.')
+        vcs_stamp = vcs.stamp(home, heads=heads)
+    if valid_ctx:
+        ctx['state'] = state
+        ctx['verified'] = True
+        ctx['head'] = state['main']
+        ctx['heads'] = heads
+        ctx['vcs_stamp'] = vcs_stamp
     aliases = read(home / 'Workspace/search-aliases.json', {})
     if not isinstance(aliases, dict):
         raise ValueError('Invalid search aliases')
-    stamp = digest([search.SCHEMA_VERSION, vcs_stamp,
-                    sorted(p.name for p in queue(home).glob('*.json')), aliases])
-    return vcs_stamp, aliases, stamp
+    queue_sig, queue_raw = _queue_entries(home)
+    base_stamp = digest([search.SCHEMA_VERSION, vcs_stamp, aliases])
+    stamp = digest([search.SCHEMA_VERSION, vcs_stamp, queue_sig, aliases])
+    return vcs_stamp, aliases, base_stamp, stamp, queue_raw
+
+
+def _build_base_meta(base_stamp, cards, decisions, base_events):
+    rejected = {i for i, x in decisions.items() if x['action'] == 'reject'}
+    current_sources = {c.get('source_event'): c for c in cards.values() if c.get('source_event')}
+    retired = {i for i, d in decisions.items() if d['action'] == 'approve'
+               and current_sources.get(i, {}).get('status') != 'active'}
+    undecided_base_events = {}
+    decided_base_meta = {}
+    for eid, ev in base_events.items():
+        if eid in decisions:
+            row = [digest(ev), ev.get('scope'), ev.get('kind')]
+            if ev.get('derived_from'):
+                row.append(list(ev['derived_from']))
+            decided_base_meta[eid] = row
+        else:
+            undecided_base_events[eid] = ev
+    return {
+        'version': 1,
+        'base_stamp': base_stamp,
+        'profile_ids': sorted(i for i, c in cards.items() if c['category'] == '01'),
+        'profile_subject_hashes': sorted(
+            digest([c['scope'], c['subject'].casefold()])
+            for c in cards.values() if c['category'] == '01'
+        ),
+        'non_nfkc_subjects': sorted(
+            [c['scope'], c['subject'].casefold()]
+            for c in cards.values()
+            if c['category'] != '01' and c['subject'].casefold() != search._norm(c['subject'])
+        ),
+        'decision_ids': sorted(decisions),
+        'denied': sorted(
+            [x['scope'], x['subject'].casefold()]
+            for x in decisions.values() if x['action'] == 'reject'
+        ),
+        'derived_seeds': sorted(rejected | retired),
+        'source_cards': {
+            src: [c['id'], c['revision']]
+            for src, c in current_sources.items()
+        },
+        'undecided_base_events': undecided_base_events,
+        'decided_base_meta': decided_base_meta,
+    }
+
+
+def _valid_base_meta(meta, base_stamp):
+    if not isinstance(meta, dict) or meta.get('version') != 1 or meta.get('base_stamp') != base_stamp:
+        return False
+    list_keys = ('profile_ids', 'profile_subject_hashes', 'non_nfkc_subjects',
+                 'decision_ids', 'denied', 'derived_seeds')
+    dict_keys = ('source_cards', 'undecided_base_events', 'decided_base_meta')
+    return (all(isinstance(meta.get(k), list) for k in list_keys)
+            and all(isinstance(meta.get(k), dict) for k in dict_keys))
+
+
+def _try_queue_sync(db, marker, hashes_file, base_file, base_stamp, stamp, old, queue_raw):
+    """Incrementally update only pending queue rows when Brain/VCS and aliases are unchanged.
+
+    Returns (db, False) on success, (None, False) when base_stamp/db changed normally,
+    or (None, True) when cache inconsistency or SQLite corruption requires a full rebuild.
+    """
+    if not db.exists() or old.get('base_stamp') != base_stamp:
+        return None, False
+    old_pending = old.get('pending_ids')
+    old_approved_count = old.get('approved_count')
+    if not isinstance(old_pending, list) or type(old_approved_count) is not int:
+        return None, True
+    if not search.compatible(db):
+        return None, True
+    before = _read_dict_cache(hashes_file, None)
+    if before is None:
+        return None, True
+    base_meta = _read_dict_cache(base_file, None)
+    if not _valid_base_meta(base_meta, base_stamp):
+        return None, True
+
+    undecided_base = base_meta['undecided_base_events']
+    decided_base = base_meta['decided_base_meta']
+    decision_ids = set(base_meta['decision_ids'])
+    profile_ids = set(base_meta['profile_ids'])
+    profile_subject_hashes = set(base_meta['profile_subject_hashes'])
+    non_nfkc_subjects = {(s, subj) for s, subj in base_meta['non_nfkc_subjects']}
+    denied = {(s, subj) for s, subj in base_meta['denied']}
+    source_cards = base_meta['source_cards']
+
+    try:
+        with search.open_reader(db) as conn:
+            approved_count, existing_pending = search.index_summary(conn)
+            if (approved_count != old_approved_count
+                    or existing_pending != set(old_pending)
+                    or len(before) != approved_count + len(existing_pending)
+                    or not existing_pending <= before.keys()):
+                return None, True
+
+            local_events = {}
+            for _, raw in queue_raw:
+                e = json.loads(raw.decode('utf-8'))
+                eid = e['id']
+                if eid in undecided_base:
+                    if undecided_base[eid] != e:
+                        raise ValueError('Conflicting local proposal')
+                elif eid in decided_base:
+                    if digest(e) != decided_base[eid][0]:
+                        raise ValueError('Conflicting local proposal')
+                elif local_events.setdefault(eid, e) != e:
+                    raise ValueError('Conflicting local proposal')
+
+            all_undecided = dict(undecided_base)
+            all_undecided.update(local_events)
+
+            derived = set(base_meta['derived_seeds'])
+            decided_edges = [(eid, row[3]) for eid, row in decided_base.items() if len(row) > 3]
+            while True:
+                extra = {x['id'] for x in all_undecided.values()
+                         if derived.intersection(x.get('derived_from', ()))}
+                extra.update(eid for eid, refs in decided_edges if derived.intersection(refs))
+                if not extra - derived:
+                    break
+                derived.update(extra)
+
+            def event_info(ref):
+                if ref in all_undecided:
+                    ev = all_undecided[ref]
+                    return ev.get('scope'), ev.get('kind')
+                if ref in decided_base:
+                    row = decided_base[ref]
+                    return row[1], row[2]
+                return None
+
+            pending = {}
+            for i, e in all_undecided.items():
+                if e.get('kind') != 'milestone' or i in decision_ids:
+                    continue
+                check(e)
+                key = (e['scope'], e['subject'].casefold())
+                tid = e.get('target')
+                target = None
+                if tid:
+                    target = {'category': '01'} if tid in profile_ids else search.approved_card(conn, tid)
+                reason = None
+                if i in derived or key in denied:
+                    reason = 'retired source or disputed topic'
+                elif any((info := event_info(ref)) is None or info[0] != e['scope'] or info[1] != 'milestone'
+                         for ref in e.get('derived_from', ())):
+                    reason = 'missing source'
+                elif tid and (not target or target['category'] == '01' or target['scope'] != e['scope']
+                              or target['revision'] != e['base'] or target['status'] != 'active'):
+                    reason = 'stale target'
+                if not reason:
+                    refs = list(e.get('depends_on', []))
+                    for ref in e.get('derived_from', ()):
+                        parent = source_cards.get(ref)
+                        if parent:
+                            refs.append(parent[0] + '@' + str(parent[1]))
+                    has_subject = (
+                        digest([key[0], key[1]]) in profile_subject_hashes
+                        or key in non_nfkc_subjects
+                        or search.approved_subject_exists(conn, e['scope'], e['subject'])
+                    )
+                    pending[i] = dict(e, depends_on=refs, pending=True, revision=1, status='active',
+                                      conflict=bool(tid or has_subject))
+
+            for pid in pending:
+                if pid in profile_ids or search.approved_card(conn, pid) is not None:
+                    raise ValueError('Proposal collision with official card')
+    except sqlite3.DatabaseError:
+        return None, True
+
+    approved_hash_keys = before.keys() - existing_pending
+    if set(pending).intersection(approved_hash_keys):
+        raise ValueError('Proposal collision with official card')
+
+    new_pending_hashes = {i: digest(c) for i, c in pending.items()}
+    to_upsert = [c for i, c in pending.items() if new_pending_hashes[i] != before.get(i)]
+    to_remove = existing_pending - set(pending)
+    marker.unlink(missing_ok=True)
+    try:
+        if to_upsert or to_remove:
+            search.update(db, to_upsert, to_remove)
+    except sqlite3.DatabaseError:
+        return None, True
+
+    hashes = dict(before)
+    for rid in to_remove:
+        hashes.pop(rid, None)
+    hashes.update(new_pending_hashes)
+    conflicts = [[c['scope'], c['id'], c['created_at']] for c in pending.values() if c['conflict']]
+    atomic(hashes_file, dump(hashes))
+    atomic(marker, dump(dict(stamp=stamp, base_stamp=base_stamp, conflicts=conflicts,
+                             pending_ids=sorted(pending), approved_count=approved_count)))
+    return db, False
 
 
 def _project_docs(cards, aliases, pending):
@@ -280,32 +511,48 @@ def _project_docs(cards, aliases, pending):
     return docs
 
 
-def database_if_ready(home):
+def database_if_ready(home, *, ctx=None, sync_queue=False):
     """Return the index path when up to date and schema-compatible, else None."""
     db = home / 'Workspace/search.sqlite'
     marker = home / 'Workspace/search.json'
-    _, _, stamp = _db_state(home)
-    old = _read_dict_cache(marker)
+    _, _, base_stamp, stamp, queue_raw = _db_state(home, ctx=ctx)
+    old = _read_dict_cache(marker, {})
     if db.exists() and old.get('stamp') == stamp and search.compatible(db):
         return db
+    if sync_queue:
+        hashes_file = home / 'Workspace/search.hashes'
+        base_file = home / 'Workspace/search.base.json'
+        synced, _ = _try_queue_sync(db, marker, hashes_file, base_file, base_stamp, stamp, old, queue_raw)
+        if synced is not None:
+            return synced
     return None
 
 
-def database(home, force=False):
+def database(home, force=False, *, ctx=None):
     """Cache keyed by verified branch heads. Never index profile or staging."""
     db = home / 'Workspace/search.sqlite'
     marker = home / 'Workspace/search.json'
-    _, aliases, stamp = _db_state(home)
-    old = _read_dict_cache(marker)
+    hashes_file = home / 'Workspace/search.hashes'
+    base_file = home / 'Workspace/search.base.json'
+    _, aliases, base_stamp, stamp, queue_raw = _db_state(home, ctx=ctx)
+    old = _read_dict_cache(marker, {})
     if not force and db.exists() and old.get('stamp') == stamp and search.compatible(db):
         return db
-    cards, _, decisions, events, pending, _ = snapshot(home, _verified=True)
+    must_rebuild = force
+    if not force:
+        synced, corrupt_fallback = _try_queue_sync(
+            db, marker, hashes_file, base_file, base_stamp, stamp, old, queue_raw)
+        if synced is not None:
+            return synced
+        if corrupt_fallback:
+            must_rebuild = True
+    cards, _, decisions, base_events = _base_snapshot(home, _verified=True, ctx=ctx)
+    _, pending, _ = _merge_queue(home, cards, decisions, base_events)
     docs = _project_docs(cards, aliases, pending)
     hashes = {i: digest(c) for i, c in docs.items()}
-    hashes_file = home / 'Workspace/search.hashes'
-    before = _read_dict_cache(hashes_file)
+    before = _read_dict_cache(hashes_file, {})
     marker.unlink(missing_ok=True)
-    if force or not db.exists() or not before or not search.compatible(db):
+    if must_rebuild or not db.exists() or not before or not search.compatible(db):
         search.rebuild(db, docs.values())
     else:
         try:
@@ -314,8 +561,11 @@ def database(home, force=False):
         except sqlite3.DatabaseError:
             search.rebuild(db, docs.values())
     conflicts = [[c['scope'], c['id'], c['created_at']] for c in pending.values() if c['conflict']]
+    approved_count = len(docs) - len(pending)
+    atomic(base_file, dump(_build_base_meta(base_stamp, cards, decisions, base_events)))
     atomic(hashes_file, dump(hashes))
-    atomic(marker, dump(dict(stamp=stamp, conflicts=conflicts)))
+    atomic(marker, dump(dict(stamp=stamp, base_stamp=base_stamp, conflicts=conflicts,
+                             pending_ids=sorted(pending), approved_count=approved_count)))
     return db
 
 
@@ -324,13 +574,18 @@ def refresh_database_unlocked(home):
     db = home / 'Workspace/search.sqlite'
     marker = home / 'Workspace/search.json'
     hashes_file = home / 'Workspace/search.hashes'
+    base_file = home / 'Workspace/search.base.json'
     with locked(home):
-        vcs_stamp, aliases, stamp = _db_state(home)
-        old = _read_dict_cache(marker)
+        vcs_stamp, aliases, base_stamp, stamp, queue_raw = _db_state(home)
+        old = _read_dict_cache(marker, {})
         if db.exists() and old.get('stamp') == stamp and search.compatible(db):
             return db
-        before = _read_dict_cache(hashes_file)
-        need_rebuild = not db.exists() or not before or not search.compatible(db)
+        synced, corrupt_fallback = _try_queue_sync(
+            db, marker, hashes_file, base_file, base_stamp, stamp, old, queue_raw)
+        if synced is not None:
+            return synced
+        before = _read_dict_cache(hashes_file, {})
+        need_rebuild = corrupt_fallback or not db.exists() or not before or not search.compatible(db)
 
     with tempfile.TemporaryDirectory(dir=home / 'Workspace') as tmp:
         staged = Path(tmp) / 'index'
@@ -346,8 +601,8 @@ def refresh_database_unlocked(home):
                 return database(home)
 
         with locked(home):
-            vcs_stamp_now, aliases_now, stamp_now = _db_state(home)
-            old = _read_dict_cache(marker)
+            vcs_stamp_now, aliases_now, base_stamp_now, stamp_now, _ = _db_state(home)
+            old = _read_dict_cache(marker, {})
             if db.exists() and old.get('stamp') == stamp_now and search.compatible(db):
                 return db
             if vcs_stamp_now != vcs_stamp or aliases_now != aliases:
@@ -369,7 +624,7 @@ def refresh_database_unlocked(home):
                 os.replace(staged, db)
                 fsync_dir(db.parent)
             else:
-                before_now = _read_dict_cache(hashes_file)
+                before_now = _read_dict_cache(hashes_file, {})
                 if not db.exists() or not before_now or not search.compatible(db):
                     return database(home)
                 marker.unlink(missing_ok=True)
@@ -378,8 +633,11 @@ def refresh_database_unlocked(home):
                                   set(before_now) - set(docs))
                 except sqlite3.DatabaseError:
                     search.rebuild(db, docs.values())
+            approved_count = len(docs) - len(pending)
+            atomic(base_file, dump(_build_base_meta(base_stamp_now, cards, decisions, base_events)))
             atomic(hashes_file, dump(hashes))
-            atomic(marker, dump(dict(stamp=stamp_now, conflicts=conflicts)))
+            atomic(marker, dump(dict(stamp=stamp_now, base_stamp=base_stamp_now, conflicts=conflicts,
+                                     pending_ids=sorted(pending), approved_count=approved_count)))
             return db
 
 
@@ -414,13 +672,16 @@ def _write(home, changes, rows, action, paths, batch=None):
         if head != vcs.head(home):
             raise ValueError('Main advanced, review again')
         oid = vcs.commit(home, action, paths=list(updates))
-    except Exception:
-        if head == vcs.head(home):
-            for p, text in previous.items():
-                if text is None:
-                    p.unlink(missing_ok=True)
-                else:
-                    atomic(p, text)
+    except Exception as exc:
+        try:
+            if head == vcs.head(home):
+                for p, text in previous.items():
+                    if text is None:
+                        p.unlink(missing_ok=True)
+                    else:
+                        atomic(p, text)
+        except Exception as rb_exc:
+            exc.add_note('rollback failed: ' + type(rb_exc).__name__)
         raise
     return {'commit': oid, 'ids': [c['id'] for c in changes], 'action': action}
 

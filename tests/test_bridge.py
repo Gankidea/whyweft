@@ -14,7 +14,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from whyweft import __version__, bridge, layout, search, store
+from whyweft import __version__, api, bridge, layout, search, store, vcs
 from whyweft.common import atomic, dump, locked, read
 
 
@@ -375,3 +375,78 @@ class BridgeConcurrencyTest(unittest.TestCase):
         # Other valid grants remain unaffected and can use the freshly built index.
         opened = self._req(self.reader, 'open', {})
         self.assertEqual([r['id'] for r in opened['approved']], ['seed_card'])
+
+    def test_hot_read_deduplicates_git_calls_and_enforces_revocation_and_stale_sync(self):
+        cred = read(self.reader)
+
+        def make_req(action, data):
+            return {'id': cred['id'], 'token': cred['token'], 'action': action,
+                    'data': data, 'cwd': str(self.root)}
+
+        # Warm index and immutable trust cache.
+        warm = bridge._dispatch(self.home, make_req('open', {}))
+        self.assertEqual(warm['head'], vcs.head(self.home))
+        self.assertEqual(warm['watermark'], vcs.stamp(self.home))
+
+        real_run = vcs._run
+        for action, data in (
+            ('open', {}),
+            ('search', {'text': '回滚'}),
+            ('read', {'id': 'seed_card', 'revision': 1}),
+        ):
+            git_ops = []
+
+            def counting_run(args, *a, **kw):
+                if args and args[0] == 'git':
+                    op = next((x for x in args[1:] if not x.startswith('-')
+                               and x != str(self.home / 'Brain') and '=' not in x), 'git')
+                    git_ops.append(op)
+                return real_run(args, *a, **kw)
+
+            with patch.object(vcs, '_run', side_effect=counting_run):
+                res = bridge._dispatch(self.home, make_req(action, data))
+            self.assertLessEqual(len(git_ops), 2, (action, git_ops))
+            self.assertNotIn('show', git_ops)
+            if action in ('open', 'search'):
+                self.assertEqual(res['head'], warm['head'])
+                self.assertEqual(res['watermark'], warm['watermark'])
+
+        # 24h stale-sync enforcement still triggers immediately with zero stale caching.
+        state_path = self.home / 'Workspace/vcs/state.json'
+        orig_state = read(state_path)
+        atomic(state_path, dump({**orig_state, 'url': str(self.root / 'remote.git')}))
+        atomic(self.home / 'Workspace/last-sync.json', dump({'at': '2020-01-01T00:00:00+00:00'}))
+        with self.assertRaisesRegex(ValueError, api.STALE_SYNC_ERROR):
+            bridge._dispatch(self.home, make_req('open', {}))
+        atomic(state_path, dump(orig_state))
+        (self.home / 'Workspace/last-sync.json').unlink(missing_ok=True)
+        self.assertEqual(bridge._dispatch(self.home, make_req('read', {'id': 'seed_card', 'revision': 1}))['id'], 'seed_card')
+
+        # Device revocation immediately blocks reads (trust cache invalidates on new main OID).
+        with patch.dict(os.environ, WHYWEFT_OWNER_KEY=str(self.key)):
+            vcs._change(self.home, argparse.Namespace(vcs_op='revoke', name='test'))
+        for action, data in (('open', {}), ('search', {'text': '回滚'}),
+                             ('read', {'id': 'seed_card', 'revision': 1})):
+            with self.assertRaisesRegex(ValueError, 'Revoked device'):
+                bridge._dispatch(self.home, make_req(action, data))
+
+    def test_post_submit_uses_queue_incremental_sync_without_brain_scan(self):
+        wcred = read(self.writer)
+        rcred = read(self.reader)
+
+        def req(cred, action, data):
+            return {'id': cred['id'], 'token': cred['token'], 'action': action,
+                    'data': data, 'cwd': str(self.root)}
+
+        bridge._dispatch(self.home, req(rcred, 'open', {}))
+
+        with patch.object(store, 'records', side_effect=AssertionError('Brain scan must be skipped')):
+            sub = bridge._dispatch(self.home, req(wcred, 'submit', {
+                'task': 'inc_t1', 'stage': 'test', 'event_key': 'ek1',
+                'title': '热队列增量', 'body': '验证 submit 后跳过全库扫描 unique_queue_term',
+            }))
+            self.assertTrue(sub['queued'])
+            searched = bridge._dispatch(self.home, req(rcred, 'search', {'text': 'unique_queue_term'}))
+            opened = bridge._dispatch(self.home, req(rcred, 'open', {}))
+        self.assertEqual([r['id'] for r in searched['pending']], [sub['id']])
+        self.assertIn(sub['id'], [r['id'] for r in opened['pending']])

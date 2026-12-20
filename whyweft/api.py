@@ -1,5 +1,6 @@
 """Scoped projections for assistants. Never expose source paths or whole records."""
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 import sqlite3
 from . import search, store, vcs
 from .common import dump, slug, read, read_cache, safe, atomic
@@ -13,43 +14,58 @@ def clip(value, size):
     return value.encode()[:size].decode('utf-8', errors='ignore')
 
 
-def check_read_access(home):
+def _check_access(home, *, require_fresh=True):
     state = vcs._state(home)
-    if 'cut' in vcs._trust(home)['devices'].get(state['device'], {'cut': {}}):
+    trust = vcs._trust(home, state=state)
+    if 'cut' in trust['devices'].get(state['device'], {'cut': {}}):
         raise ValueError('Revoked device')
     last = read(home / 'Workspace/last-sync.json', {})
     at = last.get('at')
     stale = bool(state.get('url')) and (not at or
         datetime.now(timezone.utc) - datetime.fromisoformat(at) >= timedelta(hours=24))
-    if stale:
+    if require_fresh and stale:
         raise ValueError(STALE_SYNC_ERROR)
-    return last
+    return {
+        'home': Path(home).resolve(),
+        'state': state,
+        'trust': trust,
+        'last': last,
+        'stale': stale,
+        'verified': False,
+        'head': None,
+        'heads': None,
+        'vcs_stamp': None,
+    }
 
 
-def call(home, tool, scope, action, data, profile=(), *, db=None):
+def check_read_access(home):
+    return _check_access(home, require_fresh=True)
+
+
+def call(home, tool, scope, action, data, profile=(), *, db=None, ctx=None):
     slug(scope)
     slug(tool)
-    state = vcs._state(home)
-    if 'cut' in vcs._trust(home)['devices'].get(state['device'], {'cut': {}}):
-        raise ValueError('Revoked device')
-    last = read(home / 'Workspace/last-sync.json', {})
-    at = last.get('at')
-    stale = bool(state.get('url')) and (not at or
-        datetime.now(timezone.utc) - datetime.fromisoformat(at) >= timedelta(hours=24))
+    home_resolved = Path(home).resolve()
+    if ctx is not None and ctx.get('home') == home_resolved:
+        active_ctx = ctx
+    else:
+        active_ctx = _check_access(home, require_fresh=False)
+    last = active_ctx['last']
     if action == 'submit':
-        return store.submit(home, tool, scope, data)
+        return store.submit(home, tool, scope, data,
+                            state=active_ctx['state'], trust=active_ctx['trust'])
     if action == 'suggest':
         text = safe(data['text'])
         if len(text.encode()) > 2048:
             raise ValueError('Suggestion too large')
         atomic(home / 'Workspace/身份建议' / (store.digest([tool, text]) + '.md'), text)
         return {'status': '仅本人可见'}
-    if stale:
+    if active_ctx['stale']:
         raise ValueError(STALE_SYNC_ERROR)
     vault_db = home / 'Workspace/search.sqlite'
-    db = db or store.database(home)
+    db = db or store.database(home, ctx=active_ctx)
 
-    def _execute(active_db):
+    def _execute(active_db, req_ctx):
         if action == 'mark':
             return {'counted': search.mark(active_db, scope, slug(data['id']), int(data['revision']),
                                            slug(data['task']))}
@@ -68,8 +84,10 @@ def call(home, tool, scope, action, data, profile=(), *, db=None):
         if action not in ('open', 'search'):
             raise ValueError('Unsupported action')
         text = data.get('text', '')
-        result = {'head': vcs.head(home), 'approved': [], 'pending': [],
-                  'last_sync': last.get('at'), 'watermark': vcs.stamp(home)}
+        head_oid = req_ctx['head'] if req_ctx.get('head') else vcs.head(home)
+        watermark = req_ctx['vcs_stamp'] if req_ctx.get('vcs_stamp') else vcs.stamp(home)
+        result = {'head': head_oid, 'approved': [], 'pending': [],
+                  'last_sync': req_ctx['last'].get('at'), 'watermark': watermark}
         if action == 'open':
             route = (home / 'Brain/agent.md').read_text()
             if len(route.encode()) > 1024:
@@ -137,8 +155,9 @@ def call(home, tool, scope, action, data, profile=(), *, db=None):
         return result
 
     try:
-        return _execute(db)
+        return _execute(db, active_ctx)
     except sqlite3.DatabaseError:
         if db != vault_db:
             raise
-        return _execute(store.database(home, force=True))
+        recovery_ctx = _check_access(home, require_fresh=True)
+        return _execute(store.database(home, force=True, ctx=recovery_ctx), recovery_ctx)

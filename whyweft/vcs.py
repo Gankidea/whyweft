@@ -1,14 +1,16 @@
 """Whyweft's signed Git transport. The owner working tree never switches branches."""
+from collections import OrderedDict
 import hashlib
 import json
 import os
 import re
 import subprocess
 import tempfile
+import threading
 import unicodedata
 from pathlib import Path
 
-from .common import atomic, dump, read, safe, slug
+from .common import atomic, dump, read, read_cache, safe, slug
 from .layout import TOPICS, local
 
 TRUST = '99_系统/设备授权/devices.json'
@@ -16,6 +18,10 @@ ROOTS = set('AGENTS.md CLAUDE.md GEMINI.md README.md agent.md'.split())
 ZERO = '0' * 40
 MAX = 1048576
 BRANCH = re.compile(r'agent(?:-v[1-9][0-9]*)?/([a-zA-Z0-9_-]{1,80})')
+_OID40 = re.compile(r'[0-9a-f]{40}')
+_TRUST_CACHE_MAX = 128
+_TRUST_CACHE: OrderedDict[tuple[str, str], str] = OrderedDict()
+_TRUST_CACHE_LOCK = threading.Lock()
 
 
 def _dir(h):
@@ -45,10 +51,15 @@ def _run(args, data='', check=True, env=None):
     return proc.stdout.decode('utf8')
 
 
-def _git(h, *args, **kwargs):
+def _brain(h):
     b = h / 'Brain'
     if b.is_symlink() or (b / '.git').is_symlink():
         raise ValueError('Unsafe repository path')
+    return b
+
+
+def _git(h, *args, **kwargs):
+    b = _brain(h)
     return _run(['git', '-C', str(b), '-c', 'core.hooksPath=/dev/null',
                  '-c', 'core.precomposeunicode=true', '-c', 'gpg.format=ssh',
                  '-c', 'user.name=Whyweft', '-c', 'user.email=owner@whyweft.local',
@@ -139,19 +150,52 @@ def head(h):
 
 
 def _base_check(h, s):
-    if (head(h) != s['main'] or
-            _git(h, 'symbolic-ref', 'HEAD').strip() != 'refs/heads/main'):
+    lines = _git(h, 'rev-parse', 'refs/heads/main', '--symbolic-full-name', 'HEAD').splitlines()
+    if len(lines) != 2 or lines[0] != s['main'] or lines[1] != 'refs/heads/main':
         raise ValueError('Unexpected main revision. Restore the last trusted snapshot.')
 
 
-def verify(h):
-    _base_check(h, _state(h))
-    if _status(h):
+def verify(h, *, state=None):
+    s = _state(h) if state is None else state
+    raw = _git(h, 'status', '--porcelain=v2', '--branch', '--ignored', '--no-renames',
+               '-z', '--untracked-files=all')
+    oid = branch = None
+    dirty = False
+    for entry in raw.split('\0'):
+        if not entry:
+            continue
+        if entry.startswith('# branch.oid '):
+            oid = entry[13:]
+        elif entry.startswith('# branch.head '):
+            branch = entry[14:]
+        elif not entry.startswith('# '):
+            dirty = True
+    if branch != 'main' or oid != s['main']:
+        raise ValueError('Unexpected main revision. Restore the last trusted snapshot.')
+    if dirty:
         raise ValueError('Uncommitted Brain changes. Review the owner draft first.')
 
 
-def _trust(h):
-    return json.loads(_git(h, 'show', _state(h)['main'] + ':' + TRUST))
+def _trust(h, *, state=None):
+    s = _state(h) if state is None else state
+    main_oid = s['main']
+    brain = _brain(h)
+    cache_key = (str(brain.resolve()), main_oid) if isinstance(main_oid, str) and _OID40.fullmatch(main_oid) else None
+    if cache_key is not None:
+        with _TRUST_CACHE_LOCK:
+            cached = _TRUST_CACHE.get(cache_key)
+            if cached is not None:
+                _TRUST_CACHE.move_to_end(cache_key)
+                return json.loads(cached)
+    raw = _git(h, 'show', main_oid + ':' + TRUST)
+    parsed = json.loads(raw)
+    if cache_key is not None:
+        with _TRUST_CACHE_LOCK:
+            _TRUST_CACHE[cache_key] = raw
+            _TRUST_CACHE.move_to_end(cache_key)
+            while len(_TRUST_CACHE) > _TRUST_CACHE_MAX:
+                _TRUST_CACHE.popitem(last=False)
+    return parsed
 
 
 def _write(h, message, s, key, paths=None):
@@ -182,8 +226,11 @@ def _write(h, message, s, key, paths=None):
         oid = _sign_commit(h, tree, s['main'], key, 'owner', message)
         _verify_sig(h, oid, s['owner'])
         _git(h, 'update-ref', 'refs/heads/main', oid, s['main'])
-    except Exception:
-        _git(h, 'read-tree', s['main'])
+    except Exception as exc:
+        try:
+            _git(h, 'read-tree', s['main'])
+        except Exception as rb_exc:
+            exc.add_note('rollback failed: ' + type(rb_exc).__name__)
         raise
     s['main'] = oid
     _save(h, s)
@@ -224,8 +271,9 @@ def _heads(h, prefix='refs/heads/'):
             (line.split() for line in lines.splitlines()) if name.startswith(prefix)}
 
 
-def stamp(home: Path):
-    return hashlib.sha256(dump(_heads(home)).encode()).hexdigest()
+def stamp(home: Path, *, heads=None):
+    all_heads = _heads(home) if heads is None else heads
+    return hashlib.sha256(dump(all_heads).encode()).hexdigest()
 
 
 def _active(trust, device, tool):
@@ -293,11 +341,15 @@ def _history(h, start, tip):
 def _check_branch(h, s, trust, tool, tip):
     # Cache validation of immutable Git objects for this exact signed trust policy.
     cache_path = _dir(h) / 'checked.json'
-    checked = read(cache_path, {})
+    raw_checked = read_cache(cache_path, {})
+    checked = raw_checked if isinstance(raw_checked, dict) else {}
     key = str(trust['epoch']) + '/' + tool
-    if checked.get(key) == tip:
+    cached_tip = checked.get(key)
+    if not isinstance(cached_tip, str) or not _OID40.fullmatch(cached_tip):
+        cached_tip = None
+    if cached_tip == tip:
         return
-    start = checked.get(key, s['base'])
+    start = cached_tip or s['base']
     if not _ancestor(h, start, tip):
         start = s['base']
     for oid, author in _history(h, start, tip):
@@ -368,9 +420,11 @@ def _all(h, tip):
         yield path, meta.split()[2], result[i * 2 + 1]
 
 
-def envelopes(home: Path):
-    s, trust = _state(home), _trust(home)
-    for branch, tip in _heads(home).items():
+def envelopes(home: Path, *, state=None, trust=None, heads=None):
+    s = _state(home) if state is None else state
+    trust = _trust(home, state=s) if trust is None else trust
+    all_heads = _heads(home) if heads is None else heads
+    for branch, tip in all_heads.items():
         m = BRANCH.fullmatch(branch)
         if m and branch == _branch(trust, m[1]):
             _check_branch(home, s, trust, m[1], tip)
@@ -383,9 +437,10 @@ def events(home: Path):
         yield event
 
 
-def check_writer(home, tool):
-    state = _state(home)
-    if 'cut' in _active(_trust(home), state['device'], tool):
+def check_writer(home, tool, *, state=None, trust=None):
+    s = _state(home) if state is None else state
+    t = _trust(home, state=s) if trust is None else trust
+    if 'cut' in _active(t, s['device'], tool):
         raise ValueError('Device revoked')
 
 
@@ -651,9 +706,12 @@ def _change(h, args):
     atomic(path, dump(trust) + '\n')
     try:
         oid = _write(h, 'Owner: ' + op, s, key, [path])
-    except Exception:
-        atomic(path, previous)
-        _git(h, 'restore', '--staged', '--', TRUST)
+    except Exception as exc:
+        try:
+            atomic(path, previous)
+            _git(h, 'restore', '--staged', '--', TRUST)
+        except Exception as rb_exc:
+            exc.add_note('rollback failed: ' + type(rb_exc).__name__)
         raise
     return {'main': oid, 'epoch': trust['epoch']}
 

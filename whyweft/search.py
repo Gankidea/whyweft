@@ -285,6 +285,35 @@ def open_reader(db, *, begin=True):
         conn.close()
 
 
+def approved_card(conn, card_id):
+    """Return the stored approved (pending=0) card JSON for card_id, or None."""
+    row = conn.execute(
+        "SELECT data FROM cards WHERE id=? AND pending=0", (card_id,)
+    ).fetchone()
+    return json.loads(row[0]) if row else None
+
+
+def approved_subject_exists(conn, scope, subject):
+    """Return True if any approved card in scope has matching casefolded subject."""
+    folded = subject.casefold()
+    rows = conn.execute(
+        "SELECT data FROM cards WHERE scope=? AND pending=0 AND subject=?",
+        (scope, _norm(subject)),
+    )
+    return any(json.loads(row[0])["subject"].casefold() == folded for row in rows)
+
+
+def index_summary(conn):
+    """Return (approved_count, pending_ids) from the current index."""
+    approved_count = conn.execute(
+        "SELECT COUNT(*) FROM cards WHERE pending=0"
+    ).fetchone()[0]
+    pending_ids = {
+        row[0] for row in conn.execute("SELECT id FROM cards WHERE pending=1")
+    }
+    return approved_count, pending_ids
+
+
 def rebuild(db, docs):
     """Replace a fully-built index in one rename. The caller serializes writers."""
     db = Path(db)

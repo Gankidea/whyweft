@@ -211,21 +211,23 @@ def _dispatch(home, req, rebuild_lock=None):
         rule, scope = _authorize(home, gid, token, action, data, cwd)
         if action in ('submit', 'suggest'):
             return api.call(home, rule['tool'], scope, action, data, rule['profile'])
-        api.check_read_access(home)
-        db = store.database_if_ready(home)
+        ctx = api.check_read_access(home)
+        db = store.database_if_ready(home, ctx=ctx, sync_queue=True)
         if db is not None:
-            return api.call(home, rule['tool'], scope, action, data, rule['profile'], db=db)
+            return api.call(home, rule['tool'], scope, action, data, rule['profile'], db=db, ctx=ctx)
     with rebuild_lock or nullcontext():
         with locked(home):
             rule, scope = _authorize(home, gid, token, action, data, cwd)
-            api.check_read_access(home)
-            db = store.database_if_ready(home)
+            ctx = api.check_read_access(home)
+            db = store.database_if_ready(home, ctx=ctx, sync_queue=True)
             if db is not None:
-                return api.call(home, rule['tool'], scope, action, data, rule['profile'], db=db)
+                return api.call(home, rule['tool'], scope, action, data, rule['profile'], db=db, ctx=ctx)
         store.refresh_database_unlocked(home)
     with locked(home):
         rule, scope = _authorize(home, gid, token, action, data, cwd)
-        return api.call(home, rule['tool'], scope, action, data, rule['profile'])
+        ctx = api.check_read_access(home)
+        db = store.database(home, ctx=ctx)
+        return api.call(home, rule['tool'], scope, action, data, rule['profile'], db=db, ctx=ctx)
 
 
 def _line(conn):

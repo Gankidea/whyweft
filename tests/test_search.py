@@ -474,6 +474,136 @@ class SearchTests(unittest.TestCase):
                 common.safe(bad)
         self.assertEqual(common.safe("正常技术说明 handle_event_123"), "正常技术说明 handle_event_123")
 
+    def test_queue_only_incremental_sync_matches_full_rebuild_and_fallbacks(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            key = root / "owner"
+            home = root / "vault"
+            subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True)
+            with patch.dict(os.environ, WHYWEFT_OWNER_KEY=str(key)):
+                layout.initialize(home, key, "mac")
+                store.owner_change(home, "profile", "intro", "简短风格")
+                store.owner_change(home, "create", "base_card", dict(
+                    scope="orders", subject="ord/policy", title="订单基础策略",
+                    body="正式卡内容 base_token", category="03"))
+                store.owner_change(home, "create", "global_rule", dict(
+                    scope="global", subject="pub/rule", title="全局规范",
+                    body="通用规则说明", category="05"))
+                # Create one approved event and one rejected event on agent branch for derived_from / denied tests.
+                ok_sub = store.submit(home, "codex", "orders", dict(
+                    task="t0", stage="decision", event_key="ok0",
+                    title="前置决定", subject="ord/parent", body="前置依据内容"))
+                bad_sub = store.submit(home, "codex", "orders", dict(
+                    task="t0", stage="decision", event_key="bad0",
+                    title="被拒主题", subject="ord/denied", body="被拒内容"))
+                store.decide(home, ok_sub["id"], "approve")
+                store.decide(home, bad_sub["id"], "reject")
+
+                db = store.database(home)
+
+                def snapshot_index_state():
+                    with closing(sqlite3.connect(db)) as conn:
+                        rows = conn.execute(
+                            "SELECT id,scope,pending,rev,category,subject,conflict,expires,data "
+                            "FROM cards ORDER BY id"
+                        ).fetchall()
+                    hashes = json.loads((home / "Workspace/search.hashes").read_text(encoding="utf-8"))
+                    marker = json.loads((home / "Workspace/search.json").read_text(encoding="utf-8"))
+                    return rows, hashes, sorted(marker["conflicts"])
+
+                # 1. Queue-only ADD (normal, conflict, target update, derived_from approved, held denied/missing)
+                with patch.object(store, "records", side_effect=AssertionError("must not scan Brain")):
+                    p_norm = store.submit(home, "codex", "orders", dict(
+                        task="t1", stage="test", event_key="k1",
+                        title="普通队列提案", body="增量新增测试 inc_alpha_1"))["id"]
+                    p_conf = store.submit(home, "codex", "orders", dict(
+                        task="t2", stage="test", event_key="k2",
+                        title="冲突主题提案", subject="ord/policy", body="冲突内容 inc_conf_2"))["id"]
+                    p_targ = store.submit(home, "codex", "orders", dict(
+                        task="t3", stage="decision", event_key="k3",
+                        title="目标修订提案", subject="ord/target_update", body="修订内容 inc_targ_3",
+                        target="base_card", base=1))["id"]
+                    p_derv = store.submit(home, "codex", "orders", dict(
+                        task="t4", stage="delivery", event_key="k4",
+                        title="派生提案", body="派生内容 inc_derv_4", derived_from=[ok_sub["id"]]))["id"]
+                    p_held = store.submit(home, "codex", "orders", dict(
+                        task="t5", stage="test", event_key="k5",
+                        title="隔离提案", subject="ord/denied", body="不应进入索引 inc_held_5"))["id"]
+
+                    res = api.call(home, "codex", "orders", "search", {"text": "inc_alpha_1"})
+                    self.assertEqual([r["id"] for r in res["pending"]], [p_norm])
+                    self.assertEqual(res["conflicts"], 2)
+                    self.assertFalse(api.call(home, "codex", "orders", "search", {"text": "inc_held_5"})["pending"])
+                    derv_doc = search.get(db, "orders", p_derv, 1)
+                    self.assertTrue(any(ref.endswith("@1") for ref in derv_doc["depends_on"]))
+
+                    # 2. Queue-only UPDATE IN PLACE (same filename, modified content)
+                    q_path = home / "Workspace/queue" / f"{p_norm}.json"
+                    q_doc = json.loads(q_path.read_text(encoding="utf-8"))
+                    q_doc["body"] = "修改后的正文 inc_updated_body"
+                    common.atomic(q_path, common.dump(q_doc))
+                    self.assertFalse(api.call(home, "codex", "orders", "search", {"text": "inc_alpha_1"})["pending"])
+                    upd = api.call(home, "codex", "orders", "search", {"text": "inc_updated_body"})
+                    self.assertEqual([r["id"] for r in upd["pending"]], [p_norm])
+
+                    # 3. Queue-only DELETE / retract
+                    (home / "Workspace/queue" / f"{p_conf}.json").unlink()
+                    after_del = api.call(home, "codex", "orders", "search", {"text": "inc_conf_2"})
+                    self.assertFalse(after_del["pending"])
+                    self.assertEqual(after_del["conflicts"], 1)
+
+                # Verify 100% equivalence with a forced full rebuild.
+                inc_state = snapshot_index_state()
+                store.database(home, force=True)
+                full_state = snapshot_index_state()
+                self.assertEqual(inc_state, full_state)
+
+                # 4. Alias change triggers normal update (not queue-only fast path).
+                alias_path = home / "Workspace/search-aliases.json"
+                common.atomic(alias_path, common.dump({"pub/rule": ["专属别名词"]}))
+                with patch.object(store, "records", wraps=store.records) as rec_spy:
+                    aliased = api.call(home, "codex", "orders", "search", {"text": "专属别名词"})
+                self.assertEqual(rec_spy.call_count, 1)
+                self.assertEqual([r["id"] for r in aliased["approved"]], ["global_rule"])
+
+                # 5. vcs_stamp change triggers normal update.
+                store.owner_change(home, "create", "new_card", dict(
+                    scope="orders", subject="ord/new", title="主线新增",
+                    body="主线变动触发常规刷新 vcs_new_token", category="21"))
+                with patch.object(store, "records", wraps=store.records) as rec_spy:
+                    got_new = api.call(home, "codex", "orders", "search", {"text": "vcs_new_token"})
+                self.assertEqual(rec_spy.call_count, 1)
+                self.assertEqual([r["id"] for r in got_new["approved"]], ["new_card"])
+
+                # 6. Corrupted search.base.json or SQLite DatabaseError falls back cleanly to full rebuild.
+                (home / "Workspace/search.base.json").write_text("{corrupt", encoding="utf-8")
+                p_fb1 = store.submit(home, "codex", "orders", dict(
+                    task="t6", stage="test", event_key="k6",
+                    title="基座损坏回退", body="基座损坏自愈 fallback_base_1"))["id"]
+                fb1 = api.call(home, "codex", "orders", "search", {"text": "fallback_base_1"})
+                self.assertEqual([r["id"] for r in fb1["pending"]], [p_fb1])
+                self.assertTrue(search.integrity_ok(db))
+
+                p_fb2 = store.submit(home, "codex", "orders", dict(
+                    task="t7", stage="test", event_key="k7",
+                    title="SQLite错误回退", body="增量写错自愈 fallback_sql_2"))["id"]
+                with patch.object(search, "update", side_effect=sqlite3.DatabaseError("malformed")):
+                    store.database(home)
+                self.assertTrue(search.integrity_ok(db))
+                fb2 = api.call(home, "codex", "orders", "search", {"text": "fallback_sql_2"})
+                self.assertEqual([r["id"] for r in fb2["pending"]], [p_fb2])
+
+                # 7. SQLite / search.hashes mismatch triggers automatic full rebuild.
+                with closing(sqlite3.connect(db)) as conn, conn:
+                    conn.execute("DELETE FROM cards WHERE id=?", (p_fb2,))
+                p_fb3 = store.submit(home, "codex", "orders", dict(
+                    task="t8", stage="test", event_key="k8",
+                    title="不一致回退", body="索引漂移自愈 fallback_drift_3"))["id"]
+                fb3 = api.call(home, "codex", "orders", "search", {"text": "fallback_drift_3"})
+                self.assertEqual([r["id"] for r in fb3["pending"]], [p_fb3])
+                self.assertIsNotNone(search.get(db, "orders", p_fb2, 1))
+                self.assertTrue(search.integrity_ok(db))
+
 
 if __name__ == "__main__":
     unittest.main()
