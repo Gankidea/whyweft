@@ -1,5 +1,43 @@
 # Whyweft 版本说明
 
+## v1.6.0 · 2026-12-20
+
+本次版本聚焦**全链路检索与代理性能跃升、生产级稳定性与安全加固、以及零修改只读运维诊断体系**，继续保持零外部 Python 第三方依赖与 Python 3.11+ 兼容。
+
+### 性能跃升（纯合成隔离库基准，种子 `20261213`）
+
+> 以下对比数据均来自隔离临时目录与纯合成卡片基准，用于衡量代码改造前后同机同环境收益，不代表含真实网络/远端同步延迟的端到端表现。
+
+- **两级增量索引同步**：
+  - 队列增量（仅 `Workspace/queue/*.json` 变更）：10,000 卡单次 `submit` 后首次查询 P50 由 `1767.96 ms → 67.24 ms`（**26.3x**，`open` `1747.77 → 70.61 ms`）；2,000 卡由 `731.73 → 42.37 ms`（**17.3x**）。
+  - 主线推进增量（`main` 推进单卡 `create`/`edit`/`approve`/`reject`/`withdraw`/`restore`，基于 `git diff-tree` 与 `cat-file --batch`）：10,000 卡 `edit` 后首次 `search` P50 由 `1324.63 → 142.10 ms`（**9.3x**），`approve` 后首次 `search` 由 `1323.26 → 173.83 ms`（**7.6x**）；2,000 卡提升 **2.5x–3.2x**。遇非卡片元数据、身份卡、别名变更、超阈值或异常时自动无条件回退全量重建，确保与全量索引逐字段等价。
+- **代理热路径去重与并发解耦**：
+  - 不可变 `main` OID 信任缓存 + 请求级锁内校验上下文透传：2,000 卡热读 Git 子进程由 `8 → 2`（**-75%**），`open`/`search` P50 由 `113 ms → 38 ms`（**~3x**）。
+  - 16 线程有界并发代理 + 锁外单飞冷重建 + 短锁原子切换：冷重建期不再阻塞 `submit` 与外部 CLI，5,000 卡 8 路 5s 读超时由 `50% → 0%`，慢客户端阻塞由 `5.06s → 0.12s`。
+- **SQLite 索引构建与分类检索加速（Schema v2）**：
+  - 新增独立 `category TEXT` 列与复合索引（`recent_category`、`subjects`）、查询内依赖缓存、分块批量建库与单读连接复用 `open_reader`；冷重建耗时降 **14%–27%**，旧 v1 索引首次访问自动原子升级并保留使用计数。
+
+### 稳定性与安全边界加固
+
+- **代理抗压与优雅停机**：`_line` 增加整包总截止时间防 Slowloris 滴灌；主线程响应 `SIGTERM`/`SIGINT` 先停监听、排空在途请求并按 `(st_dev, st_ino)` 归属清理套接字；显式 `listen(64)` 与瞬时 `accept()` 容错；MCP stdio 规范处理 `null` 参数并支持超长帧排空后保持存活。
+- **持久化与自愈**：`atomic()` 补齐父目录 `fsync`；`search.sqlite` 页损、schema 过旧或缓存元数据截断时自动原子重建自愈；`checked.json` 损坏自愈且拒绝符号链接；Git 写事务回滚异常不再掩盖原始错误。
+- **目录与审核桥加固**：基于 `O_NOFOLLOW | O_DIRECTORY` + `fstat` 属主校验 + `fchmod` 的 `0700` 目录硬加固（宽 `umask 0o022` 下亦生效，绝不修改符号链接目标）；审核桥坏入箱文件逐条隔离、回调异常路径下仍落盘已签前缀精确回执。
+
+### 运维诊断与多宿主管理升级
+
+- **`ww doctor`**：严格只读全链路体检，一次核查工具链（Python 3.11+/SQLite FTS5/Git/OpenSSH/OpenSSL 3+）、目录权限与符号链接边界（绝不读取 `Private/`）、Git `fsck` 与残留锁、24 小时同步窗口余量、只读 `?mode=ro` SQLite 完整性、零泄露授权/项目统计、代理套接字探活与宿主漂移只读摘要。
+- **`ww verify-backup <bundle.cms> --key <privkey>`**：在独立 `0700` 临时目录内离线解密 CMS 备份并执行 `git bundle verify`/`list-heads`，退出时彻底清理明文。
+- **`ww review --explain`**：解释隔离/冲突提案的目标版本偏差、并列待审、历史驳回、派生链根因、失效依赖（含自依赖）与可批准性建议。
+- **审核桥离线增强**：精准区分远端 24 小时同步过期回执（`stale_sync`），新增默认禁用的显式 `reject` 回调与默认纯只读、`--apply` 显式启用的 `ww review-bridge` CLI。
+- **多宿主升级体检（`ww upgrade-hosts`）**：新增 `--dry-run` 只读预检、路径漂移诊断（默认保留不静默覆盖）与 `--refresh-mcp` 备份后显式刷新；补齐 `gemini` CLI 独立配置支持及 `codex`（`config.toml`）只读 TOML 漂移诊断。
+
+### 升级已有环境
+
+1. 在新版源码目录执行 `python3 -m whyweft --version`，应显示 `whyweft 1.6.0`。MCP 的 `serverInfo.version` 同步报告软件版本，记忆协议版本仍为 `1.4.1`。
+2. 首次查询或运行 `ww reindex` 会将本地 SQLite 索引平滑原子升级至 Schema v2（`search.base.json` v2），原有 `.usage` 引用计数完整保留，无需修改 `Brain/` Markdown 原件。
+3. 升级本机运行目录后需重启本地代理（`ww serve`）并重连各宿主 MCP 客户端；变更宿主配置前建议先执行 `ww upgrade-hosts --dry-run` 预检漂移，确认后再按需执行正式更新或 `--refresh-mcp`。
+4. 测试规模由 v1.5.0 的 83 项扩展至 **135 项**（全隔离合成测试，0 跳过）。[验收记录](VERIFICATION.md) · [维护指南](MAINTENANCE.md) · [宿主升级](AGENT-GUIDE.md#升级助手接入)
+
 ## v1.5.0 · 2026-12-14
 
 ### 审核后可以逐条查证

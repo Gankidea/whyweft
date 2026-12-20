@@ -1,5 +1,53 @@
 # Whyweft 验收记录
 
+## v1.6.0 · 2026-12-20
+
+在 macOS 27.3 arm64、Python 3.14.3、SQLite 3.53.0、Git 2.54.0、OpenSSH 10.6p1 和 OpenSSL 4.1.1 上验证（零外部 Python 第三方依赖）。所有测试均使用合成内容、临时 Git 仓库、隔离 `HOME` 与一次性密钥。在源码根目录运行以下命令：
+
+```sh
+PYTHONPATH="$PWD" PYTHONNOUSERSITE=1 python3 -B -m whyweft --version
+PYTHONPATH="$PWD" PYTHONNOUSERSITE=1 python3 -B demo.py
+PYTHONPATH="$PWD" PYTHONNOUSERSITE=1 python3 -B -m unittest -v
+```
+
+版本输出 `whyweft 1.6.0`。`demo.py` 六步演示全部通过并自动清理临时库。全量单元测试 **135 项全部通过（`Ran 135 tests in 147.947s`, `OK`），0 跳过**（较 `v1.5.0` 的 83 项新增 52 项）。
+
+### 自动化测试（135 项，0 跳过）
+
+- [本机代理与并发](tests/test_bridge.py)（15 项）：验证 16 线程有界并发、锁外单飞冷重建不阻塞 `submit`、重建期撤销重验、Slowloris 整包超时与线程池恢复、`SIGTERM`/非主线程优雅排空与归属套接字清理、`accept()` 瞬时容错、MCP `null` 参数与超长帧排空恢复，以及热读去重与队列增量快路径。
+- [只读体检](tests/test_doctor.py)（8 项）：在隔离目录与只读权限（`0400`/`0500`）下验证 `ww doctor` 严格只读（SQLite `?mode=ro`）、零路径/零密钥/零内容泄露、从不读取 `Private/`、残留 Git 锁/目录权限/符号链接/24 小时同步窗口/索引损坏/套接字探活与宿主漂移只读摘要。
+- [检索与两级增量同步](tests/test_search.py)（23 项）：验证 Schema v2 分类列与复合索引、旧 v1 索引自动原子升级并保留 `.usage`、SQLite 页内损坏与元数据截断自愈、队列增量同步与主线推进 `git diff-tree` 增量同步（覆盖 `create`/`edit`/`approve`/`reject`/`withdraw`/`restore`、依赖链与派生提案传播）的逐字段等价性及保守回退。
+- [端到端工作流](tests/test_end_to_end.py)（17 项）：新增 `ww review --explain` 冲突/隔离/历史驳回/派生链与依赖失效（含自依赖）诊断验收。
+- [宿主升级与漂移](tests/test_hosts.py)（18 项）：验证 `ww upgrade-hosts --dry-run` 只读预检、路径漂移诊断、`--refresh-mcp` 备份后刷新、`gemini` CLI 独立隔离配置及 `codex`（`config.toml`）只读 TOML 诊断。
+- [维护与离线备份验真](tests/test_maintenance.py)（11 项）：新增 `ww verify-backup` 离线 CMS 解密与 `git bundle verify` 验真（合法/篡改/错密钥/坏 bundle 均无明文残留）、备份失败 stderr 诊断与冷索引日结单快照计数。
+- [审核桥与回执](tests/test_receipts.py)（12 项）：新增 `stale_sync` 24 小时同步过期回执、默认安全禁用的显式 `reject` 回调与 `ww review-bridge` CLI、5 类坏入箱文件逐条隔离及回调异常下的已签前缀精确回执落盘。
+- [Git 传输与权限边界](tests/test_vcs.py)（14 项）：新增不可变 `main` OID 信任缓存、单次合并校验、`checked.json` 损坏自愈与符号链接拒绝、写回滚异常保护、`changed_paths`/`read_blobs_at` 边界，以及宽 `umask 0o022` 下无符号链接追踪的 `0700` 目录硬加固与属主校验。
+- [跨项目授权](tests/test_v13.py)（5 项）、[检索预算](tests/test_retrieval_budget.py)（4 项）、[首次导入](tests/test_weave.py)（8 项）：全量回归无退化。
+
+### 合成隔离库性能对比（E1–E5，种子 `20261213`）
+
+> 以下对比数据均来自纯合成卡片与隔离临时目录，仅用于衡量同机同环境下代码改造前后收益，不代表含真实网络/远端同步延迟的端到端表现。
+
+| 维度 | 合成场景 | 改造前 | 改造后 | 变化 |
+|---|---|---:|---:|---:|
+| 索引构建（E1） | `store.records`（2,000 卡） | 0.428 s | 0.276 s | -35.5% |
+| 索引构建（E1） | `store.database` 冷建（2,000 卡） | 0.820 s | 0.600 s | -26.8% |
+| 索引构建（E1） | `search.rebuild`（10,000 / 20,000 卡） | 2.844 / 5.999 s | 2.450 / 4.994 s | -13.9% / -16.8% |
+| 并发解耦（O4） | 5,000 卡 8 路 5s 读超时率 / 慢客户端阻塞 | 50% / 5.06 s | 0% / 0.12 s | 超时清零 / -97.6% |
+| 热读去重（E2） | 2,000 卡热读 `open` / `search` P50（Git 子进程） | 113.11 / 113.57 ms（8 次） | 38.33 / 38.84 ms（2 次） | ~3.0x（-75% 子进程） |
+| 队列增量（E2） | 2,000 卡 `submit` 后首次 `search` P50 | 731.73 ms | 42.37 ms | 17.3x（-94.2%） |
+| 队列增量（E2） | 10,000 卡 `submit` 后首次 `search` P50 | 1767.96 ms | 67.24 ms | 26.3x（-96.2%） |
+| 主线增量（E5） | 2,000 卡 `edit` / `approve` 后首次 `search` P50 | 328.20 / 339.81 ms | 103.90 / 134.30 ms | 3.2x / 2.5x |
+| 主线增量（E5） | 10,000 卡 `edit` / `approve` 后首次 `search` P50 | 1324.63 / 1323.26 ms | 142.10 / 173.83 ms | 9.3x / 7.6x |
+
+### v1.6.0 覆盖边界
+
+- 尚未验证真实手机端与私有传输/通知/解锁签名服务的端到端联调（`receipts.py` 与 `review-bridge` 已完成离线全隔离单测）。
+- 尚未验证全部 6 款宿主实机新会话自动开场、真实多设备并发竞争与长期休眠跨多日日结，以及十万级真实签名卡片全链路端到端延迟。
+- `Private` 目录按设计不自动加密且不进入 Git/共享索引；仓库尚未指定开源许可证。
+
+---
+
 ## v1.5.0 · 2026-12-14
 
 在 macOS arm64、Python 3.14.3、SQLite 3.53.0 和 Git 2.54.0 上验证。使用合成内容、临时 Git 仓库和一次性密钥。在源码根目录运行以下命令。

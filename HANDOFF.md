@@ -1,6 +1,6 @@
-# Whyweft 项目交接文档（v1.5.0）
+# Whyweft 项目交接文档（v1.6.0）
 
-本文档为面向后续接续对话的公开仓库交接基线，维护于固定接续分支 `handoff`。仓库采用白名单 `.gitignore`；本机配置、个人文档、私钥、授权凭证与真实记忆库均不在仓库跟踪范围内，合并至 `main`、部署或发布版本需另行授权。
+本文档为面向后续接续对话的公开仓库交接基线，维护于固定接续分支 `handoff`（已与 `main` / `v1.6.0` 对齐）。仓库采用白名单 `.gitignore`；本机配置、个人文档、私钥、授权凭证与真实记忆库均不在仓库跟踪范围内，合并至 `main`、部署或发布版本需另行授权。
 
 ---
 
@@ -9,13 +9,13 @@
 ### 1.1 基线与版本信息
 
 - **公开仓库**：`https://github.com/Gankidea/whyweft`
-- **发布基线（`main` / `v1.5.0`）**：`248cd39ef38496f87757aa8c32424243adad7a1f`
-- **固定接续分支**：`handoff`（自 `v1.5.0` 切出，后续接续工作沿用此分支）
-- **软件版本**：`whyweft 1.5.0`（`whyweft/__init__.py` 与 MCP `serverInfo.version` 同步报告）
+- **当前发布基线**：`main` / 标签 `v1.6.0`（基于 `v1.5.0` `248cd39ef38496f87757aa8c32424243adad7a1f` 合入 `handoff` `67e813015ec02646bf1eed8d7b36b90820b44c0f` 正式发布）
+- **固定接续分支**：`handoff`（已快进对齐 `main` / `v1.6.0`，后续接续工作沿用此分支）
+- **软件版本**：`whyweft 1.6.0`（`whyweft/__init__.py` 与 MCP `serverInfo.version` 同步报告）
 - **记忆协议版本**：`1.4.1`（`whyweft/layout.py` 中 `PROTOCOL_VERSION`）
 - **运行依赖**：零外部 Python 第三方依赖；要求 Python 3.11+、带 FTS5 trigram 的 SQLite、支持 SSH 签名和 SHA-1 仓库的 Git、支持 `ssh-keygen -Y` 的 OpenSSH；加密备份需支持 CMS AES-256-GCM 的 OpenSSL 3；GitHub 私有仓库校验需 `gh`。
 
-### 1.2 核心架构演进（截至 v1.5.0）
+### 1.2 核心架构演进（截至 v1.6.0）
 
 - **V1.2（基础记忆库与隔离边界）**：Markdown 原件由所有者掌管并签署合入 `main`，每款工具追加提案至各自 `agent/<tool>` 分支；本机通过私有 Unix 套接字代理对外提供 `open`/`search`/`read`/`submit`/`mark`/`suggest` 六个动作；SQLite 仅作可重建检索索引；提供首次合并（`first-weave`）、每日对账（`daily`/`tick`）、`launchd` 调度与 OpenSSL CMS 加密备份。
 - **V1.3（跨项目全局接入，`d0b0615`）**：引入 `--global`、`--scopes`、`grant-policy` 与 `project add/remove/list`。代理依据调用方进程工作目录（`cwd`）自动解析 `project_scope`——命中已登记且已授权目录返回项目范围，其余目录在开启 `global_access` 后自动回退 `global` 只读；`open` 返回限长 `global_index` 与 `global_index_truncated`；`search`/`open` 支持 `global_only: true`；客户端支持 `check` 只读自检。
@@ -24,12 +24,16 @@
   - 检索先完成依赖有效性校验再限制候选条数（`whyweft/search.py`），避免大量失效依赖记录挤出有效记忆；
   - 新增 `ww review-queue` 统一输出含正文、分类、目标和基准版本的待审清单；
   - 新增所有者侧审核桥模块 `whyweft/receipts.py`，支持 `inbox`/`outbox`/`queue.json`/`proposals` 异步批处理、`approve` 防重签与 `status` 逐项可读性核验（区分 `approved`、`sync_pending`、`superseded`、`revoked`、`inactive`、`held`、`rejected`、`pending`、`unknown`）。
+- **V1.6.0（性能跃升、生产级稳定性加固与只读运维诊断，2026-12-20）**：
+  - 落地 SQLite Schema v2 分类列与复合索引、两级增量索引同步（队列增量 + `main` 推进 `git diff-tree` 增量）、不可变 `main` OID 信任缓存、请求级校验上下文与 16 线程有界并发代理（锁外单飞冷重建 + 短锁原子切换）；
+  - 完成代理抗压与优雅停机（Slowloris 整包超时、`SIGTERM`/`SIGINT` 排空与归属套接字清理、`listen(64)` 瞬时容错、MCP 畸形/超长帧恢复）、目录 `fsync` 与 SQLite/`checked.json` 自愈、审核桥坏入箱隔离与异常前缀回执、无符号链接追踪的 `0700` 属主目录硬加固；
+  - 新增严格只读 `ww doctor`（SQLite `?mode=ro`）、离线 `ww verify-backup`、冲突诊断 `ww review --explain`、`ww review-bridge` CLI（及 `reject`/`stale_sync`）与 `ww upgrade-hosts --dry-run/--refresh-mcp`（含 `gemini` CLI 与 `codex` TOML 只读体检）；测试规模由 83 项扩充至 135 项。
 
 ### 1.3 代码与测试导航
 
 | 模块 | 职责说明 |
 |---|---|
-| `whyweft/__init__.py` | 定义软件版本号 `__version__ = '1.5.0'` |
+| `whyweft/__init__.py` | 定义软件版本号 `__version__ = '1.6.0'` |
 | `whyweft/__main__.py` | 所有者 CLI 入口与全局文件锁串行控制 |
 | `whyweft/layout.py` | 目录结构、分类定义 `CATS`、协议文本 `ROUTE`/`PROTOCOL`、初始化与无符号链接追踪的 `0700` 目录权限硬加固 `ensure_private_dir` |
 | `whyweft/common.py` | 原子写入（含目录 `fsync`）、文件锁、容错缓存读取、JSON 序列化、预编译 `slug` 与敏感/控制字符过滤 |
@@ -43,7 +47,7 @@
 | `whyweft/doctor.py` | 严格只读所有者全链路体检 `ww doctor`（工具链、目录权限/符号链接、Git 完整性与残留锁、24h 同步窗口余量、SQLite schema/`quick_check`、零泄露授权/项目统计、代理套接字探活与宿主漂移只读摘要） |
 | `whyweft/hosts.py` | 单源宿主指令块同步、六宿主（含 `gemini` CLI）JSON MCP 注册升级、`--dry-run` 只读预检、路径漂移诊断（`--refresh-mcp` 显式刷新）及 Codex TOML 只读体检 |
 | `whyweft/receipts.py` | 手机/外部审核桥批处理核心 `process(home, root, approve=None, reject=None)`（坏入箱文件隔离、回调异常路径下已签前缀回执与队列落盘保护）、逐项状态核验（批量复用索引句柄）与受保护 `review-bridge` CLI |
-| `tests/` | 11 个单元测试模块（`test_bridge`、`test_doctor`、`test_end_to_end`、`test_hosts`、`test_maintenance`、`test_receipts`、`test_retrieval_budget`、`test_search`、`test_v13`、`test_vcs`、`test_weave`），`handoff` 当前共 135 项测试（`v1.5.0` 基线 83 项） |
+| `tests/` | 11 个单元测试模块（`test_bridge`、`test_doctor`、`test_end_to_end`、`test_hosts`、`test_maintenance`、`test_receipts`、`test_retrieval_budget`、`test_search`、`test_v13`、`test_vcs`、`test_weave`），`v1.6.0` 共 135 项测试（较 `v1.5.0` 基线 83 项新增 52 项） |
 
 ---
 
@@ -58,20 +62,21 @@
 
 ## 三、已完成且有证据的验收
 
-### 3.1 本轮收口实测（2026-12-16，基于 `main` / `248cd39ef38496f87757aa8c32424243adad7a1f`）
+### 3.1 `v1.6.0` 正式发布前全量实测（2026-12-20，基于 `main` 合并 `handoff` 后）
 
-- **版本核对**：运行 `PYTHONPATH="$PWD" PYTHONNOUSERSITE=1 python3 -B -m whyweft --version` → 输出 `whyweft 1.5.0`。
+- **版本核对**：运行 `PYTHONPATH="$PWD" PYTHONNOUSERSITE=1 python3 -B -m whyweft --version` → 输出 `whyweft 1.6.0`。
 - **合成演示**：运行 `PYTHONPATH="$PWD" PYTHONNOUSERSITE=1 python3 -B demo.py` → 6 步演示全部通过（同源折叠、项目隔离、v2 签署采纳、v3 反向恢复、生成日结并清理临时库）。
-- **全量回归测试**：运行 `PYTHONPATH="$PWD" PYTHONNOUSERSITE=1 python3 -B -m unittest -v` → **83 项全部通过（`Ran 83 tests in 124.943s`, `OK`），无跳过项**。覆盖：
-  - `tests.test_bridge`（5 项）：授权过期/路径、全局可见隔离、版本与协议指引、MCP stdio；
-  - `tests.test_end_to_end`（16 项）：批量签署需同步、上下文预算、依赖传播恢复、多页读取、画像隔离；
-  - `tests.test_hosts`（11 项）：受管协议块幂等替换、旧标记迁移、畸形配置保护、备份与重复执行；
-  - `tests.test_maintenance`（8 项）：日结计数、附件校验、调度、中断重试、CMS 加密解密与恢复；
-  - `tests.test_receipts`（6 项）：丢回执防重签、`status` 只查、混合批拦截、版本竞争、未同步 `sync_pending`、撤回/到期/依赖失效判非生效；
+- **全量回归测试**：运行 `PYTHONPATH="$PWD" PYTHONNOUSERSITE=1 python3 -B -m unittest -v` → **135 项全部通过（`Ran 135 tests in 147.947s`, `OK`），无跳过项**。覆盖：
+  - `tests.test_bridge`（15 项）：并发代理、锁外单飞重建、Slowloris 整包超时、优雅停机与归属套接字清理、`accept()` 容错、MCP 畸形/超长帧恢复、热读去重与队列增量；
+  - `tests.test_doctor`（8 项）：严格只读（含 `0400`/`0500` 只读 SQLite）、零敏感泄露、`Private/` 不触碰、Git 锁/权限/符号链接、24h 窗口、索引损坏、socket 探活与宿主漂移摘要；
+  - `tests.test_end_to_end`（17 项）：批量签署需同步、上下文预算、依赖传播恢复、多页读取、画像隔离、`review --explain` 冲突/自依赖诊断；
+  - `tests.test_hosts`（18 项）：受管协议块幂等替换、`--dry-run` 只读预检、路径漂移与 `--refresh-mcp`、`gemini` CLI 与 `codex` TOML 只读诊断；
+  - `tests.test_maintenance`（11 项）：日结计数与单快照复用、附件校验、调度、CMS 备份失败诊断与离线 `verify-backup` 验真；
+  - `tests.test_receipts`（12 项）：防重签、`status` 只查、`stale_sync`、显式 `reject`、`review-bridge` CLI、坏入箱隔离与异常前缀回执落盘；
   - `tests.test_retrieval_budget`（4 项）：`global_only` 排除项目、Top-1 精确度与符号无误报；
-  - `tests.test_search`（13 项）：100 条依赖失效记录压在有效记录前的三路找回、中文短词、并发重建；
+  - `tests.test_search`（23 项）：Schema v2 分类索引、密集失效找回、旧索引原子升级与页损自愈、队列增量与 `main` 推进 `git diff-tree` 增量等价及回退；
   - `tests.test_v13`（5 项）：目录绑定、`global` 回退、跨项目隔离、策略更新与 `check`；
-  - `tests.test_vcs`（8 项）：GitHub 私有仓库校验、设备撤销、并发竞写、主线回退拒绝；
+  - `tests.test_vcs`（14 项）：GitHub 私有仓库校验、设备撤销、不可变信任缓存、合并校验、`checked.json` 自愈、回滚异常保护、`changed_paths`/`read_blobs_at` 与 `0700` 目录属主加固；
   - `tests.test_weave`（8 项）：仅元数据探测、敏感/身份拦截、去重冲突、防篡改。
 
 ### 3.2 已有发布文档与合成基准证据（见 `VERIFICATION.md` 与 `CHANGELOG.md`）
@@ -100,8 +105,8 @@
 |---|---|---|---|
 | M1 | 开源许可证文件 `LICENSE` | 根目录补充本人选定的 `LICENSE` 并纳入 `.gitignore` 白名单，同时更新 `README.md` 许可证声明 | 需要本人决策并授权采用的开源协议类型 |
 | M2 | 手机审核桥外部传输、通知推送与独立签名包装器 | 提供独立、可配置的传输投递、超时重试与本人解锁签名触发脚本，与 `receipts.process` 对接跑通 | 手机端接入载体、加密传输通道与 macOS 本人钥匙串/签名环境 |
-| M3 | `receipts.py` 的 `reject` 动作支持及桥接 CLI 子命令 | **已在 `handoff` 完成离线实现与单测**（默认安全禁用的显式 `reject` 回调、混合批/重复/远端同步防护，以及默认纯只读、`--apply` 显式启用的 `review-bridge` CLI） | 待与真机链路（R1/M2）一并实机联调与合入主线授权 |
-| M4 | `hosts.py` 对 `gemini` CLI 的支持，以及 `codex`（TOML）/ `deepseek-harness` 的 MCP 体检报告 | **已在 `handoff` 完成离线实现与单测**（`hosts.wiring()` 已补齐 `gemini` CLI 的 `~/.gemini/GEMINI.md` 与 `~/.gemini/settings.json` 隔离配置；`codex` 通过 Python 3.11+ 标准库 `tomllib` 只读诊断 `~/.codex/config.toml` 路径漂移且不改写 TOML，`deepseek-harness` 明确报告需人工核对） | 待随 R4 在真实多宿主环境实机增量复验与合入主线授权 |
+| M3 | `receipts.py` 的 `reject` 动作支持及桥接 CLI 子命令 | **已在 `v1.6.0` 正式发布**（默认安全禁用的显式 `reject` 回调、混合批/重复/远端同步防护，以及默认纯只读、`--apply` 显式启用的 `review-bridge` CLI） | 待与真机链路（R1/M2）一并实机联调 |
+| M4 | `hosts.py` 对 `gemini` CLI 的支持，以及 `codex`（TOML）/ `deepseek-harness` 的 MCP 体检报告 | **已在 `v1.6.0` 正式发布**（`hosts.wiring()` 已补齐 `gemini` CLI 的 `~/.gemini/GEMINI.md` 与 `~/.gemini/settings.json` 隔离配置；`codex` 通过 Python 3.11+ 标准库 `tomllib` 只读诊断 `~/.codex/config.toml` 路径漂移且不改写 TOML，`deepseek-harness` 明确报告需人工核对） | 待随 R4 在真实多宿主环境实机增量复验 |
 | M5 | `Private` 目录自动加密与多宿主自动历史爬虫 | **当前有意设计为缺失以保障安全边界**；如需改变需单独立项评审加密密钥托管与跨账号权限隔离方案 | 本人安全边界决策与专用密钥体系 |
 
 ---
@@ -110,10 +115,10 @@
 
 | 编号 | 优化点 | 依据类型 | 具体线索与建议 |
 |---|---|---|---|
-| O1 | `search.py` 按 `category` 过滤依赖 `json_extract` 且密集失效场景检查开销上升 | **已在 `handoff` 完成优化** | `whyweft/search.py`（`SCHEMA_VERSION = 2`）新增独立 `category TEXT` 列、`recent_category`/`subjects` 复合索引、查询内依赖查找缓存及旧索引自动原子重建，`whyweft/store.py` 纳入 schema 版本校验；`benchmark.py` 新增密集依赖失效与分类过滤场景并输出 P50/P95/P99 与检查开销，`tests/test_search.py` 已补齐回归单测。 |
-| O2 | `receipts.py` 对远端 24 小时同步过期报错提示过于笼统 | **已在 `handoff` 完成优化** | `whyweft/api.py` 抽取 `STALE_SYNC_ERROR` 并兼容缺失 `at` 时间戳；`whyweft/receipts.py` 精准返回 `stale_sync`（`effective: None`）与同步后 `status` 查证指引，已在 `tests/test_receipts.py` 补齐离线回归测试。 |
-| O3 | `hosts.py` 跳过已有同名 MCP 条目时无法发现路径漂移 | **已在 `handoff` 完成优化** | `whyweft/hosts.py` 与 `ww upgrade-hosts` 已新增只读 `--dry-run` 预检、已有 `whyweft` MCP 条目 `command`/`env.PYTHONPATH`/`--credential` 路径漂移诊断（默认保留不静默覆盖）以及显式备份后刷新的 `--refresh-mcp`，并在 `tests/test_hosts.py` 补齐 18 项全隔离单测。 |
-| O4 | 大库重建索引期间 `locked(home)` 串行锁与 5 秒套接字超时潜在竞争 | **已在 `handoff` 复现并完成最小修复** | 离线 1k/5k/10k/20k 合成库高并发复现证实：`bridge.py:237` 的 `conn.settimeout(5)` 仅作用于服务端连接 I/O（原生客户端 `_request` 为 60s，Claude 钩子为 8s），但单线程 `_serve` 循环 + 在 `locked(home)` 内同步执行 `snapshot`/`search.rebuild` 会导致慢客户端队头阻塞 5s、重建期阻塞 `submit`/外部 CLI，且并发 `submit` 反复触发全量 `snapshot`（5k 卡 5s 客户端超时率 50%~81%，10k 卡 100%，20k 卡 16 路混合总耗时 39.2s + 恢复 17.2s，超时后索引与锁均未损坏）。已在 `bridge.py`/`store.py`/`api.py`/`common.py` 落地有界并发线程（16）、锁外单飞重建 + 短锁原子切换（兼顾并发 `submit` 增量补齐与重建后重校验授权）及控制字符正则/去重扫描优化：冷重建耗时降 28%~35%，5k 卡 8 路 5s 超时清零（50%→0%），1k~20k 全部 `submit` 零超时（<1s），10k/20k 16 路 60s 总耗时由 22.8s/39.2s 降至 8.9s/17.3s，慢客户端阻塞由 5.06s 降至 0.12s；`tests/test_bridge.py` 新增 4 项确定性并发回归单测。注：≥10k 卡首次冷重建本身约 5.9s~12.0s，原生 60s 客户端零超时，若外部调用方设 ≤5s 读超时仍会等待冷建库完成。 |
+| O1 | `search.py` 按 `category` 过滤依赖 `json_extract` 且密集失效场景检查开销上升 | **已在 `v1.6.0` 发布** | `whyweft/search.py`（`SCHEMA_VERSION = 2`）新增独立 `category TEXT` 列、`recent_category`/`subjects` 复合索引、查询内依赖查找缓存及旧索引自动原子重建，`whyweft/store.py` 纳入 schema 版本校验；`benchmark.py` 新增密集依赖失效与分类过滤场景并输出 P50/P95/P99 与检查开销，`tests/test_search.py` 已补齐回归单测。 |
+| O2 | `receipts.py` 对远端 24 小时同步过期报错提示过于笼统 | **已在 `v1.6.0` 发布** | `whyweft/api.py` 抽取 `STALE_SYNC_ERROR` 并兼容缺失 `at` 时间戳；`whyweft/receipts.py` 精准返回 `stale_sync`（`effective: None`）与同步后 `status` 查证指引，已在 `tests/test_receipts.py` 补齐离线回归测试。 |
+| O3 | `hosts.py` 跳过已有同名 MCP 条目时无法发现路径漂移 | **已在 `v1.6.0` 发布** | `whyweft/hosts.py` 与 `ww upgrade-hosts` 已新增只读 `--dry-run` 预检、已有 `whyweft` MCP 条目 `command`/`env.PYTHONPATH`/`--credential` 路径漂移诊断（默认保留不静默覆盖）以及显式备份后刷新的 `--refresh-mcp`，并在 `tests/test_hosts.py` 补齐 18 项全隔离单测。 |
+| O4 | 大库重建索引期间 `locked(home)` 串行锁与 5 秒套接字超时潜在竞争 | **已在 `v1.6.0` 发布** | 离线 1k/5k/10k/20k 合成库高并发复现证实：`bridge.py:237` 的 `conn.settimeout(5)` 仅作用于服务端连接 I/O（原生客户端 `_request` 为 60s，Claude 钩子为 8s），但单线程 `_serve` 循环 + 在 `locked(home)` 内同步执行 `snapshot`/`search.rebuild` 会导致慢客户端队头阻塞 5s、重建期阻塞 `submit`/外部 CLI，且并发 `submit` 反复触发全量 `snapshot`（5k 卡 5s 客户端超时率 50%~81%，10k 卡 100%，20k 卡 16 路混合总耗时 39.2s + 恢复 17.2s，超时后索引与锁均未损坏）。已在 `bridge.py`/`store.py`/`api.py`/`common.py` 落地有界并发线程（16）、锁外单飞重建 + 短锁原子切换（兼顾并发 `submit` 增量补齐与重建后重校验授权）及控制字符正则/去重扫描优化：冷重建耗时降 28%~35%，5k 卡 8 路 5s 超时清零（50%→0%），1k~20k 全部 `submit` 零超时（<1s），10k/20k 16 路 60s 总耗时由 22.8s/39.2s 降至 8.9s/17.3s，慢客户端阻塞由 5.06s 降至 0.12s；`tests/test_bridge.py` 新增 4 项确定性并发回归单测。注：≥10k 卡首次冷重建本身约 5.9s~12.0s，原生 60s 客户端零超时，若外部调用方设 ≤5s 读超时仍会等待冷建库完成。 |
 | O5 | 缺少离线只读自动化 CI（GitHub Actions） | **待复现假设** | 当前依赖人工运行 `unittest` 与 `demo.py`（见 `VERIFICATION.md` 每次发布人工统计）；若后续持续演进，增加纯合成数据的 GitHub Actions 回归检查可防止引入退化，但需本人授权放入 `.github/workflows/` 及白名单。 |
 
 ---
@@ -212,23 +217,23 @@
   - **性能跃升**：冷库建索引降 14%–27%（E1）；代理热读 Git 子进程减 67%–75%、延迟降 61%–66%（E2）；10k 卡队列变更首次查询由 `1.77s → 67ms`（26x，E2），10k 卡主线推进（`edit`/`approve`）首次查询由 `1.33s → 142–175ms`（7.6x–9.3x，E5），全链路读写全面告别 O(N) 磁盘扫描；
   - **稳定性与安全加固**：原子写目录 `fsync` + SQLite 页损/元数据损坏全自动自愈（E1）；不可变 OID 信任缓存 + 写回滚异常保护（E2）；代理 Slowloris 整包超时防护、优雅停机归属套接字清理、MCP 畸形/超长帧恢复、审核桥坏入箱隔离与前缀回执落盘、备份失败诊断（E3）；无符号链接追踪的 `0700` 目录权限硬加固（E5）；
   - **运维诊断与回归质量**：补齐严格只读全链路体检 `ww doctor`、离线备份验真 `ww verify-backup` 与冲突排障 `ww review --explain`（E4）；单元测试由 `v1.5.0` 的 **83 项** 扩展至 **135 项（+52 项）**，保持零外部 Python 依赖、全量 0 跳过通过。
-- **合并前独立全面代码复核（2026-12-20，基于 `main..handoff`）— 已在 `handoff` 完成闭环**：
+- **合并前独立全面代码复核与 `v1.6.0` 正式发布（2026-12-20）— 已完成**：
   - 覆盖安全与隔离边界、仓库白名单审计、并发/两级增量索引等价性、审核桥回执健壮性、零第三方依赖与 Python 3.11+ 兼容性及文档一致性；
-  - 发现 **0 个 P0、0 个 P1、4 个 P2** 并已全部在 `handoff` 最小修复且补齐回归断言：`search.compatible`/`search.integrity_ok` 改为 SQLite `?mode=ro` 只读 URI 以确保 `ww doctor` 严格只读（含 `0400`/`0500` 只读权限验证）、`store.explain_proposal` 补齐修订目标自依赖（`self_dependency`）诊断并与 `approve` 阻断判定对齐、`layout.ensure_private_dir` 补齐 `st_uid == os.getuid()` 异主拒绝校验、同步更新本交接文档接续指引；
-  - `whyweft/__init__.py` 保持 `1.5.0`，`CHANGELOG.md` / `VERIFICATION.md` 保持 `v1.5.0` 已发布状态，未触碰 `main`、未打标签、未部署运行目录。
+  - 发现 **0 个 P0、0 个 P1、4 个 P2** 并已全部最小修复且补齐回归断言（`67e8130`）；
+  - 经本人授权已合入 `main`、提升版本至 `1.6.0`、更新 `CHANGELOG.md` / `VERIFICATION.md` / `README.md` / `HANDOFF.md`、通过 135/135 全量零跳过验证并打标发布 `v1.6.0`，`handoff` 已快进对齐 `main`。
 
 ---
 
 ## 八、新对话接续 Prompt
 
-> 请接续推进 Whyweft 项目（工作在固定接续分支 `handoff`，未获明确授权不要合并到 `main`、不要部署或发版）。
+> 请接续推进 Whyweft 项目（工作在固定接续分支 `handoff`，当前已对齐 `main` / `v1.6.0`；未获明确授权不要合并到 `main`、不要部署或发版）。
 >
 > **第一件要做的事**：
 > 1. 调用 Whyweft `open({})` 获取当前项目记忆；
 > 2. 运行 `git status -sb`、`git fetch origin --prune --tags`、`git log --oneline --decorate -n 12` 核对本地 `handoff`、`main` 与 GitHub 远端尖端是否一致；
-> 3. 阅读 `HANDOFF.md`、`CHANGELOG.md` 和 `VERIFICATION.md`，并运行 `PYTHONPATH="$PWD" PYTHONNOUSERSITE=1 python3 -B -m whyweft --version`、`PYTHONPATH="$PWD" PYTHONNOUSERSITE=1 python3 -B demo.py` 和 `PYTHONPATH="$PWD" PYTHONNOUSERSITE=1 python3 -B -m unittest -v` 确认当前 135 项测试全通过、0 跳过（保留所有未跟踪的个人文档、本机配置与受保护文件）。
+> 3. 阅读 `HANDOFF.md`、`CHANGELOG.md` 和 `VERIFICATION.md`，并运行 `PYTHONPATH="$PWD" PYTHONNOUSERSITE=1 python3 -B -m whyweft --version`（确认 `whyweft 1.6.0`）、`PYTHONPATH="$PWD" PYTHONNOUSERSITE=1 python3 -B demo.py` 和 `PYTHONPATH="$PWD" PYTHONNOUSERSITE=1 python3 -B -m unittest -v` 确认当前 135 项测试全通过、0 跳过（保留所有未跟踪的个人文档、本机配置与受保护文件）。
 >
 > **验证通过后按以下优先级推进**：
-> - `handoff` 已完成小批 A–C、O4、Batch E1–E5 及合并前全面代码复核，具备合入 `main` 与发布 `v1.6.0` 条件；若本人本轮授权发版，按合并检查清单依次合入 `main`、提升版本号、更新 `CHANGELOG.md`/`VERIFICATION.md`、打标签并升级本机运行目录与代理；
-> - 若本人本轮提供真机手机端与通信条件：按 `HANDOFF.md` 第四章 **R1** 联调真实手机审批闭环与 `status` 查证；
+> - 若本人本轮提供真机手机端与通信条件：按 `HANDOFF.md` 第四章 **R1** 与第五章 **M2** 联调真实手机审批闭环与 `status` 查证；
+> - 若本人本轮授权实机多宿主抽检：按 **R2** / **R4** 对各宿主新会话自动开场与 `upgrade-hosts` 做实机增量复验；
 > - 若本人本轮授权开源治理（小批 D）：补充 `LICENSE`（M1）与纯合成离线 CI（O5）。
