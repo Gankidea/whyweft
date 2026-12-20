@@ -2,6 +2,7 @@
 import hashlib
 import os
 import re
+import sqlite3
 import tempfile
 import uuid
 from datetime import datetime, timezone, date, timedelta
@@ -9,7 +10,7 @@ from pathlib import Path
 import json
 
 from . import search, vcs, weave
-from .common import atomic, safe, dump, locked, read, slug
+from .common import atomic, safe, dump, locked, read, read_cache, slug, fsync_dir
 from .layout import CATS, TOPICS
 
 PERIOD = {'short': 7, 'medium': 45, 'long': 180}
@@ -17,6 +18,10 @@ STAGES = ('decision', 'test', 'delivery')
 REVIEWS = '99_系统/审核记录'
 EDITABLE = {'title', 'body', 'category', 'tier', 'subject', 'tags', 'depends_on',
             'sources', 'valid_until', 'section'}
+_FIELD_KEY = re.compile(r'[a-z_]+')
+_DEP_REF = re.compile(r'[a-zA-Z0-9_-]{1,80}@[1-9][0-9]*')
+_TITLE_SAFE = re.compile(r'[^\w-]+')
+_OID40 = re.compile(r'[a-f0-9]{40}')
 
 
 def now():
@@ -40,7 +45,7 @@ def parse(text):
     obj = {}
     for line in header.splitlines():
         key, value = line.split(': ', 1)
-        if key in obj or not re.fullmatch('[a-z_]+', key):
+        if key in obj or not _FIELD_KEY.fullmatch(key):
             raise ValueError('Invalid or duplicate field')
         obj[key] = json.loads(value)
     return dict(obj, body=body.strip())
@@ -69,16 +74,16 @@ def check(doc, identity=False):
                 raise ValueError('Invalid reference')
             if key == 'derived_from':
                 slug(value)
-            if key == 'depends_on' and not re.fullmatch(r'[a-zA-Z0-9_-]{1,80}@[1-9][0-9]*', value):
+            if key == 'depends_on' and not _DEP_REF.fullmatch(value):
                 raise ValueError('Dependency requires id@revision')
     for key in ('valid_until', 'created_at', 'review_due', 'verified_at'):
         if doc.get(key):
             date.fromisoformat(doc[key])
-    safe(dump({k: v for k, v in doc.items() if k != 'body'}))
+    safe(dump({k: v for k, v in doc.items() if k not in ('body', 'title', 'subject')}))
 
 
 def path_for(home, c):
-    title = re.sub(r'[^\w-]+', '_', c['title'])[:38]
+    title = _TITLE_SAFE.sub('_', c['title'])[:38]
     folder = home / 'Brain' / CATS[c['category']]
     if c['category'] == '40':
         folder /= slug(c['scope'])
@@ -205,8 +210,9 @@ def pending_view(events, cards, decisions):
     return pending, held
 
 
-def _base_snapshot(home):
-    vcs.verify(home)
+def _base_snapshot(home, *, _verified=False):
+    if not _verified:
+        vcs.verify(home)
     cards, paths, decisions = records(home)
     events, proofs = {}, {}
     for event, proof in vcs.envelopes(home):
@@ -238,10 +244,15 @@ def _merge_queue(home, cards, decisions, base_events):
     return events, pending, held
 
 
-def snapshot(home):
-    cards, paths, decisions, base_events = _base_snapshot(home)
+def snapshot(home, *, _verified=False):
+    cards, paths, decisions, base_events = _base_snapshot(home, _verified=_verified)
     events, pending, held = _merge_queue(home, cards, decisions, base_events)
     return cards, paths, decisions, events, pending, held
+
+
+def _read_dict_cache(path):
+    data = read_cache(path, {})
+    return data if isinstance(data, dict) else {}
 
 
 def _db_state(home):
@@ -274,7 +285,7 @@ def database_if_ready(home):
     db = home / 'Workspace/search.sqlite'
     marker = home / 'Workspace/search.json'
     _, _, stamp = _db_state(home)
-    old = read(marker, {})
+    old = _read_dict_cache(marker)
     if db.exists() and old.get('stamp') == stamp and search.compatible(db):
         return db
     return None
@@ -285,20 +296,23 @@ def database(home, force=False):
     db = home / 'Workspace/search.sqlite'
     marker = home / 'Workspace/search.json'
     _, aliases, stamp = _db_state(home)
-    old = read(marker, {})
+    old = _read_dict_cache(marker)
     if not force and db.exists() and old.get('stamp') == stamp and search.compatible(db):
         return db
-    cards, _, decisions, events, pending, _ = snapshot(home)
+    cards, _, decisions, events, pending, _ = snapshot(home, _verified=True)
     docs = _project_docs(cards, aliases, pending)
     hashes = {i: digest(c) for i, c in docs.items()}
     hashes_file = home / 'Workspace/search.hashes'
-    before = read(hashes_file, {})
+    before = _read_dict_cache(hashes_file)
     marker.unlink(missing_ok=True)
     if force or not db.exists() or not before or not search.compatible(db):
         search.rebuild(db, docs.values())
     else:
-        search.update(db, [c for i, c in docs.items() if hashes[i] != before.get(i)],
-                      set(before) - set(docs))
+        try:
+            search.update(db, [c for i, c in docs.items() if hashes[i] != before.get(i)],
+                          set(before) - set(docs))
+        except sqlite3.DatabaseError:
+            search.rebuild(db, docs.values())
     conflicts = [[c['scope'], c['id'], c['created_at']] for c in pending.values() if c['conflict']]
     atomic(hashes_file, dump(hashes))
     atomic(marker, dump(dict(stamp=stamp, conflicts=conflicts)))
@@ -312,10 +326,10 @@ def refresh_database_unlocked(home):
     hashes_file = home / 'Workspace/search.hashes'
     with locked(home):
         vcs_stamp, aliases, stamp = _db_state(home)
-        old = read(marker, {})
+        old = _read_dict_cache(marker)
         if db.exists() and old.get('stamp') == stamp and search.compatible(db):
             return db
-        before = read(hashes_file, {})
+        before = _read_dict_cache(hashes_file)
         need_rebuild = not db.exists() or not before or not search.compatible(db)
 
     with tempfile.TemporaryDirectory(dir=home / 'Workspace') as tmp:
@@ -333,7 +347,7 @@ def refresh_database_unlocked(home):
 
         with locked(home):
             vcs_stamp_now, aliases_now, stamp_now = _db_state(home)
-            old = read(marker, {})
+            old = _read_dict_cache(marker)
             if db.exists() and old.get('stamp') == stamp_now and search.compatible(db):
                 return db
             if vcs_stamp_now != vcs_stamp or aliases_now != aliases:
@@ -353,13 +367,17 @@ def refresh_database_unlocked(home):
                 marker.unlink(missing_ok=True)
                 staged.chmod(0o600)
                 os.replace(staged, db)
+                fsync_dir(db.parent)
             else:
-                before_now = read(hashes_file, {})
+                before_now = _read_dict_cache(hashes_file)
                 if not db.exists() or not before_now or not search.compatible(db):
                     return database(home)
                 marker.unlink(missing_ok=True)
-                search.update(db, [c for i, c in docs.items() if hashes[i] != before_now.get(i)],
-                              set(before_now) - set(docs))
+                try:
+                    search.update(db, [c for i, c in docs.items() if hashes[i] != before_now.get(i)],
+                                  set(before_now) - set(docs))
+                except sqlite3.DatabaseError:
+                    search.rebuild(db, docs.values())
             atomic(hashes_file, dump(hashes))
             atomic(marker, dump(dict(stamp=stamp_now, conflicts=conflicts)))
             return db

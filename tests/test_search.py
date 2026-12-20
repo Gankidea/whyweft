@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import json
 import os
@@ -9,7 +10,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from whyweft import api, layout, search, store
+from whyweft import api, common, layout, search, store
 
 
 TODAY = "2026-12-13"
@@ -373,10 +374,105 @@ class SearchTests(unittest.TestCase):
                 # Corrupted cache file is also safely rebuilt from authoritative Markdown cards.
                 db.write_bytes(b"not a valid sqlite database")
                 self.assertFalse(search.compatible(db))
+                self.assertFalse(search.integrity_ok(db))
                 recovered = api.call(home, "claude", "orders", "open",
                                      {"category": "05", "global_only": True})
                 self.assertEqual([r["id"] for r in recovered["approved"]], ["g05"])
                 self.assertTrue(search.compatible(db))
+                self.assertTrue(search.integrity_ok(db))
+
+                # Corrupted disposable metadata caches (search.json / search.hashes) self-heal.
+                (home / "Workspace/search.json").write_text("{truncated", encoding="utf-8")
+                self.assertIsNone(store.database_if_ready(home))
+                healed = api.call(home, "claude", "orders", "search", {"text": "回滚", "category": "21"})
+                self.assertEqual({r["id"] for r in healed["approved"]}, {"p21", "g21"})
+                (home / "Workspace/search.hashes").write_bytes(b"\xff\xfe{bad")
+                store.database(home)
+                self.assertTrue(search.integrity_ok(db))
+
+                # Subtle interior-page corruption (page 1 schema header intact!) self-heals on read.
+                raw = bytearray(db.read_bytes())
+                page_size = int.from_bytes(raw[16:18], "big")
+                self.assertGreater(len(raw), page_size)
+                raw[page_size:] = b"\xff" * (len(raw) - page_size)
+                db.write_bytes(bytes(raw))
+                self.assertTrue(search.compatible(db))
+                self.assertFalse(search.integrity_ok(db))
+                healed_read = api.call(home, "claude", "orders", "search",
+                                       {"text": "回滚", "category": "21"})
+                self.assertEqual({r["id"] for r in healed_read["approved"]}, {"p21", "g21"})
+                self.assertTrue(search.integrity_ok(db))
+
+                # Incremental update hitting sqlite3.DatabaseError falls back cleanly to full rebuild.
+                store.owner_change(home, "create", "p21b", dict(
+                    scope="orders", subject="ord/tech2", title="订单技术回滚扩展",
+                    body="增量更新自愈验证", category="21"))
+                with patch.object(search, "update", side_effect=sqlite3.DatabaseError("malformed")):
+                    store.database(home)
+                self.assertTrue(search.integrity_ok(db))
+                after_inc = api.call(home, "claude", "orders", "search", {"text": "自愈验证"})
+                self.assertEqual([r["id"] for r in after_inc["approved"]], ["p21b"])
+
+    def test_open_reader_reuses_connection_with_usage_and_concurrent_marks(self):
+        search.rebuild(self.db, [
+            card("a", title="缓存 迁移", category="21"),
+            card("b", title="缓存 回滚", category="03"),
+            card("g", scope="global", title="全局 规范", category="05"),
+        ])
+        self.assertTrue(search.integrity_ok(self.db))
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            futs = [pool.submit(search.mark, self.db, "alpha", "a", 1, f"task_{i}", TODAY)
+                    for i in range(12)]
+            # Interleave queries concurrently while marks write to .usage.
+            q_futs = [pool.submit(search.query, self.db, "alpha", "缓存", today=TODAY)
+                      for _ in range(8)]
+            results = [f.result() for f in futs]
+            for qf in q_futs:
+                self.assertTrue(qf.result())
+        self.assertTrue(all(results))
+        self.assertEqual(search.counts(self.db, today=TODAY), {"a": 12})
+
+        # Multiple queries + get inside one open_reader session reuse ATTACH history idempotently.
+        standalone = search.query(self.db, "alpha", "缓存", today=TODAY)
+        with search.open_reader(self.db) as conn:
+            r1 = search.query(self.db, "alpha", "缓存", today=TODAY, conn=conn)
+            r2 = search.query(self.db, "global", "", today=TODAY, conn=conn)
+            got = search.get(self.db, "alpha", "a", 1, today=TODAY, conn=conn)
+        self.assertEqual([(r["id"], r["score"]) for r in r1],
+                         [(r["id"], r["score"]) for r in standalone])
+        self.assertEqual([r["id"] for r in r2], ["g"])
+        self.assertEqual(got["id"], "a")
+
+    def test_atomic_temp_cleanup_and_read_cache_resilience(self):
+        target = self.db.parent / "cache.json"
+        common.atomic(target, '{"ok":1}')
+        self.assertEqual(common.read_cache(target), {"ok": 1})
+        self.assertFalse(list(self.db.parent.glob(".whyweft-tmp-*")))
+        target.write_text("{corrupt", encoding="utf-8")
+        self.assertEqual(common.read_cache(target, {"fallback": True}), {"fallback": True})
+        target.write_bytes(b"\xff\xfe")
+        self.assertIsNone(common.read_cache(target))
+        link = self.db.parent / "link.json"
+        link.symlink_to(target)
+        with self.assertRaises(ValueError):
+            common.read_cache(link)
+
+    def test_norm_and_secret_edge_cases(self):
+        docs = [
+            card("u1", title="ＡＢＣ ﬁle", subject="Sub/ß", body="def foo_1(): 中文回滚測試", tags=["热", "Ａ"]),
+            card("u2", title="Pure ASCII", subject="ascii/key", body="def bar_2(): x y1", tags=["ab"]),
+        ]
+        search.rebuild(self.db, docs)
+        self.assertTrue(search.integrity_ok(self.db))
+        self.assertEqual(self.ids("abc"), ["u1"])
+        self.assertEqual(self.ids("file"), ["u1"])
+        self.assertEqual(self.ids("回滚"), ["u1"])
+        self.assertEqual(self.ids(symbol="foo_1"), ["u1"])
+        self.assertEqual(self.ids(symbol="bar_2"), ["u2"])
+        for bad in ("sk-12345678abcd", "password: secret123", "密码：abc123", "C:\\temp\\a", "13812345678"):
+            with self.assertRaises(ValueError):
+                common.safe(bad)
+        self.assertEqual(common.safe("正常技术说明 handle_event_123"), "正常技术说明 handle_event_123")
 
 
 if __name__ == "__main__":

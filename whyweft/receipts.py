@@ -48,7 +48,7 @@ def _validate_root(home, root):
     return bridge_dir
 
 
-def _result(home, pid, snapshot, synced, attempted_action=None):
+def _result(home, pid, snapshot, synced, attempted_action=None, *, db=None):
     cards, _, decisions, events, pending, held = snapshot
     row = {'id': pid}
 
@@ -95,7 +95,7 @@ def _result(home, pid, snapshot, synced, attempted_action=None):
         return result('sync_pending', None, '已批准，当前主线同步尚未确认。只查状态，勿重复批准')
     try:
         # Use the same version, expiry, device and dependency checks as an assistant.
-        doc = api.call(home, event['tool'], event['scope'], 'read', dict(id=cid, revision=revision))
+        doc = api.call(home, event['tool'], event['scope'], 'read', dict(id=cid, revision=revision), db=db)
     except ValueError as exc:
         if str(exc) == 'No available version':
             return result('inactive', False, '已批准，当前版本因期限或依赖失效不可用')
@@ -180,12 +180,19 @@ def process(home, root, approve=None, reject=None):
         if requests:
             last = read(home / 'Workspace/last-sync.json', {})
             synced = not vcs._state(home).get('url') or last.get('main') == vcs.head(home)
+            db = None
+            if synced:
+                try:
+                    db = store.database(home)
+                except ValueError:
+                    db = None
             checked = datetime.now(timezone.utc).isoformat()
             for out, action, ids in requests:
                 rows = [
                     _result(
                         home, i, snapshot, synced,
                         attempted[i][0] if i in attempted and attempted[i][1] == out else None,
+                        db=db,
                     )
                     for i in ids
                 ]

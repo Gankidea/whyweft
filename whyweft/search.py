@@ -1,6 +1,7 @@
 """Disposable, scoped SQLite search index. Only explicit uses affect ranking."""
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import date, datetime, timedelta, timezone
+from functools import lru_cache
 import hashlib
 from itertools import islice
 import json
@@ -11,30 +12,41 @@ import sqlite3
 import tempfile
 import unicodedata
 
+from .common import fsync_dir
+
 
 _HALF_LIFE = {"short": 3, "medium": 21, "long": 120}
 _HAN = r"[\u3400-\u9fff\U00020000-\U0003134f]"
 _TERMS = re.compile(_HAN + r"+|[\w]+(?:[./:-][\w]+)*")
-_SHORT = re.compile(r"(?<!\w)[a-z0-9_]{1,2}(?!\w)")
+_HAN_RUN = re.compile(_HAN + "+")
+_HAN_CHAR = re.compile(_HAN)
+_IDENT = re.compile(r"[a-z0-9_]+")
+_SHORT = re.compile(r"\b[a-z0-9_]{1,2}\b")
+_JSON_ENCODE = json.JSONEncoder(ensure_ascii=False, separators=(",", ":")).encode
+_BULK_BATCH = 500
+_BUSY_TIMEOUT_MS = 5000
 SCHEMA_VERSION = 2
 _CARD_COLUMNS = frozenset({
     "id", "scope", "pending", "rev", "category",
     "subject", "created", "conflict", "expires", "data",
 })
 _CARD_INDEXES = frozenset({"recent", "recent_category", "subjects"})
-_SCHEMA = f"""
+_TABLES_SCHEMA = """
 CREATE TABLE cards (
   id TEXT PRIMARY KEY, scope TEXT, pending INTEGER, rev INTEGER,
   category TEXT, subject TEXT, created TEXT, conflict INTEGER, expires TEXT, data TEXT
 );
-CREATE INDEX recent ON cards(scope,pending,conflict DESC,created DESC,id,expires);
-CREATE INDEX recent_category ON cards(scope,pending,category,conflict DESC,created DESC,id,expires);
-CREATE INDEX subjects ON cards(scope,pending,subject,category,expires);
 CREATE VIRTUAL TABLE terms USING fts5(
   text, tokenize='trigram case_sensitive 1', content=''
 );
+"""
+_INDEXES_SCHEMA = f"""
+CREATE INDEX recent ON cards(scope,pending,conflict DESC,created DESC,id,expires);
+CREATE INDEX recent_category ON cards(scope,pending,category,conflict DESC,created DESC,id,expires);
+CREATE INDEX subjects ON cards(scope,pending,subject,category,expires);
 PRAGMA user_version = {SCHEMA_VERSION};
 """
+_SCHEMA = _TABLES_SCHEMA + _INDEXES_SCHEMA
 
 
 def _day(today):
@@ -46,6 +58,8 @@ def _date(value):
 
 
 def _norm(s):
+    if s.isascii():
+        return s.lower()
     return unicodedata.normalize("NFKC", s).casefold()
 
 
@@ -54,30 +68,36 @@ def _fields(doc):
             _norm(" ".join(doc.get("tags", ()))), _norm(doc["body"]))
 
 
+@lru_cache(maxsize=256)
 def _channel(scope, pending):
     # A single trigram narrows posting lists. SQL still checks the exact scope.
     h = hashlib.sha256(scope.encode()).digest()
     return chr(0xE000 + int(pending)) + chr(0xE100 + h[0]) + chr(0xE100 + h[1])
 
 
-def _index_text(doc):
-    title, tags, body = _fields(doc)
+def _build_index_text(scope, pending, title, tags, body):
     text = "\n".join((title, tags, body))
     # Trigram FTS alone cannot retrieve two-character Chinese queries. Add
     # explicit padded bigrams, short identifiers and title/tag unigrams.
     short = set(_SHORT.findall(text))
-    for run in re.findall(_HAN + "+", text):
-        short.update(run[i:i+2] for i in range(len(run)-1))
-    short.update(re.findall(_HAN, title + tags))
+    for run in set(_HAN_RUN.findall(text)):
+        if len(run) > 1:
+            short.update(map(str.__add__, run, run[1:]))
+    short.update(_HAN_CHAR.findall(title + tags))
     # Delimit identifiers so a common prefix cannot fill the candidate window
     # before an exact match (e.g. handle_3 vs handle_30000).
-    symbols = set(re.findall(r"[a-z0-9_]+", text))
-    return "\n".join((_channel(doc["scope"], doc.get("pending", False)), text,
+    symbols = set(_IDENT.findall(text))
+    return "\n".join((_channel(scope, bool(pending)), text,
                       " ".join("!" + word + "!" for word in sorted(symbols)),
                       " ".join(term.rjust(3, "~") for term in sorted(short))))
 
 
-def _insert(conn, doc):
+def _index_text(doc):
+    title, tags, body = _fields(doc)
+    return _build_index_text(doc["scope"], doc.get("pending", False), title, tags, body)
+
+
+def _prepare_row(doc):
     created = doc.get("created_at") or ""
     pending = bool(doc.get("pending"))
     deadlines = [x[:10] for x in (doc.get("review_due"), doc.get("valid_until")) if x]
@@ -85,15 +105,84 @@ def _insert(conn, doc):
         deadlines.append((_date(created) + timedelta(days=7)).isoformat() if created else "")
     if doc.get("status", "active") != "active":
         deadlines.append("")
+    subject = _norm(doc.get("subject", ""))
+    title = _norm(doc["title"]) + "\n" + subject
+    tags = _norm(" ".join(doc.get("tags", ())))
+    body = _norm(doc["body"])
+    card_row = (
+        doc["id"], doc["scope"], pending, doc["revision"], doc.get("category") or "",
+        subject, doc.get("recorded_at", created),
+        bool(doc.get("conflict")), min(deadlines, default="9999-12-31"),
+        _JSON_ENCODE(doc),
+    )
+    term_text = _build_index_text(doc["scope"], pending, title, tags, body)
+    return card_row, term_text
+
+
+def _insert(conn, doc):
+    card_row, term_text = _prepare_row(doc)
     cursor = conn.execute(
         "INSERT INTO cards (id,scope,pending,rev,category,subject,created,conflict,expires,data) "
-        "VALUES (?,?,?,?,?,?,?,?,?,?)", (
-            doc["id"], doc["scope"], pending, doc["revision"], doc.get("category") or "",
-            _norm(doc.get("subject", "")), doc.get("recorded_at", created),
-            bool(doc.get("conflict")), min(deadlines, default="9999-12-31"),
-            json.dumps(doc, ensure_ascii=False, separators=(",", ":"))))
+        "VALUES (?,?,?,?,?,?,?,?,?,?)", card_row)
     conn.execute("INSERT INTO terms(rowid,text) VALUES (?,?)",
-                 (cursor.lastrowid, _index_text(doc)))
+                 (cursor.lastrowid, term_text))
+
+
+def _connect(path):
+    conn = sqlite3.connect(path, timeout=_BUSY_TIMEOUT_MS / 1000)
+    try:
+        conn.execute(f"PRAGMA busy_timeout = {_BUSY_TIMEOUT_MS}")
+    except Exception:
+        conn.close()
+        raise
+    return conn
+
+
+def _fsync_file(path: Path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _build_bulk(path: Path, docs):
+    """Build a fresh index file with bulk PRAGMAs and deferred secondary indexes."""
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute("PRAGMA journal_mode = OFF")
+        conn.execute("PRAGMA synchronous = OFF")
+        conn.execute("PRAGMA temp_store = MEMORY")
+        conn.execute("PRAGMA cache_size = -65536")
+        conn.execute("PRAGMA locking_mode = EXCLUSIVE")
+        conn.executescript(_TABLES_SCHEMA)
+        card_batch = []
+        term_batch = []
+        rowid = 0
+        with conn:
+            for doc in docs:
+                rowid += 1
+                card_row, term_text = _prepare_row(doc)
+                card_batch.append((rowid, *card_row))
+                term_batch.append((rowid, term_text))
+                if len(card_batch) >= _BULK_BATCH:
+                    conn.executemany(
+                        "INSERT INTO cards (rowid,id,scope,pending,rev,category,subject,"
+                        "created,conflict,expires,data) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                        card_batch,
+                    )
+                    conn.executemany("INSERT INTO terms(rowid,text) VALUES (?,?)", term_batch)
+                    card_batch.clear()
+                    term_batch.clear()
+            if card_batch:
+                conn.executemany(
+                    "INSERT INTO cards (rowid,id,scope,pending,rev,category,subject,"
+                    "created,conflict,expires,data) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    card_batch,
+                )
+                conn.executemany("INSERT INTO terms(rowid,text) VALUES (?,?)", term_batch)
+        conn.executescript(_INDEXES_SCHEMA)
+    path.chmod(0o600)
+    _fsync_file(path)
 
 
 def _schema_ok(conn):
@@ -114,8 +203,23 @@ def compatible(db):
     if not db.is_file():
         return False
     try:
-        with closing(sqlite3.connect(db)) as conn:
+        with closing(_connect(db)) as conn:
             return _schema_ok(conn)
+    except sqlite3.DatabaseError:
+        return False
+
+
+def integrity_ok(db):
+    """Return True if db matches schema and passes SQLite quick_check."""
+    db = Path(db)
+    if not db.is_file():
+        return False
+    try:
+        with closing(_connect(db)) as conn:
+            if not _schema_ok(conn):
+                return False
+            row = conn.execute("PRAGMA quick_check(1)").fetchone()
+            return bool(row and row[0] == "ok")
     except sqlite3.DatabaseError:
         return False
 
@@ -128,28 +232,29 @@ def _rebuild_from_existing(db, docs=(), remove=()):
     db.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=db.parent) as tmp:
         path = Path(tmp) / "index"
-        with closing(sqlite3.connect(db)) as src:
+        with closing(_connect(db)) as src:
             src.execute("BEGIN")
             cols = {row[1] for row in src.execute("PRAGMA table_info(cards)")}
             if "data" not in cols:
                 raise sqlite3.OperationalError("Incompatible search index missing cards.data")
-            with closing(sqlite3.connect(path)) as dst, dst:
-                dst.executescript(_SCHEMA)
+
+            def stream():
                 for (data,) in src.execute("SELECT data FROM cards ORDER BY rowid"):
                     item = json.loads(data)
                     if item["id"] not in replaced:
-                        _insert(dst, item)
-                for doc in docs:
-                    _insert(dst, doc)
-        path.chmod(0o600)
+                        yield item
+                yield from docs
+
+            _build_bulk(path, stream())
         os.replace(path, db)
+        fsync_dir(db.parent)
 
 
 def _open_for_read(db, *, begin=True):
     db = Path(db)
     if not db.is_file():
         raise sqlite3.OperationalError("Search index does not exist")
-    conn = sqlite3.connect(db)
+    conn = _connect(db)
     try:
         if begin:
             conn.execute("BEGIN")
@@ -160,7 +265,7 @@ def _open_for_read(db, *, begin=True):
         raise
     conn.close()
     _rebuild_from_existing(db)
-    conn = sqlite3.connect(db)
+    conn = _connect(db)
     try:
         if begin:
             conn.execute("BEGIN")
@@ -170,18 +275,25 @@ def _open_for_read(db, *, begin=True):
     return conn
 
 
+@contextmanager
+def open_reader(db, *, begin=True):
+    """Open one reusable read connection (with schema check) for batched queries."""
+    conn = _open_for_read(db, begin=begin)
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+
 def rebuild(db, docs):
     """Replace a fully-built index in one rename. The caller serializes writers."""
     db = Path(db)
     db.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=db.parent) as tmp:
         path = Path(tmp) / "index"
-        with closing(sqlite3.connect(path)) as conn, conn:
-            conn.executescript(_SCHEMA)
-            for doc in docs:
-                _insert(conn, doc)
-        path.chmod(0o600)
+        _build_bulk(path, docs)
         os.replace(path, db)
+        fsync_dir(db.parent)
 
 
 def update(db, docs, remove=()):
@@ -190,7 +302,7 @@ def update(db, docs, remove=()):
     db = Path(db)
     if not db.is_file():
         raise sqlite3.OperationalError("Search index does not exist")
-    with closing(sqlite3.connect(db)) as conn, conn:
+    with closing(_connect(db)) as conn, conn:
         conn.execute("BEGIN IMMEDIATE")
         if _schema_ok(conn):
             for key in set(remove).union(d["id"] for d in docs):
@@ -247,19 +359,23 @@ def _usage_path(db):
     return Path(str(db) + ".usage")
 
 
-def get(db, scope, id, revision, *, today=None):
+def get(db, scope, id, revision, *, today=None, conn=None):
     """Read exactly one visible version, never silently returning its replacement."""
     day = _day(today).isoformat()
-    with closing(_open_for_read(db)) as conn:
-        row = conn.execute("""
+    def _lookup(c):
+        row = c.execute("""
             SELECT data FROM cards WHERE id=? AND rev=? AND expires>?
               AND (scope=? OR (pending=0 AND scope='global'))
         """, (id, revision, day, scope)).fetchone()
         if row:
             doc = json.loads(row[0])
-            if _valid(conn, doc, day, {}, {}):
+            if _valid(c, doc, day, {}, {}):
                 return doc
-    return None
+        return None
+    if conn is not None:
+        return _lookup(conn)
+    with closing(_open_for_read(db)) as c:
+        return _lookup(c)
 
 
 def mark(db, scope, id, revision, task, today=None):
@@ -270,7 +386,7 @@ def mark(db, scope, id, revision, task, today=None):
     doc = get(db, scope, id, revision, today=day)
     if not doc or doc.get("pending"):
         return False
-    with closing(sqlite3.connect(_usage_path(db))) as conn, conn:
+    with closing(_connect(_usage_path(db))) as conn, conn:
         _usage_path(db).chmod(0o600)
         conn.execute("""CREATE TABLE IF NOT EXISTS uses (
             id TEXT, rev INTEGER, task TEXT, day TEXT, PRIMARY KEY(id,rev,task)
@@ -282,7 +398,8 @@ def mark(db, scope, id, revision, task, today=None):
 def _counts(conn, db, today, keys=None):
     if not _usage_path(db).exists():
         return {}
-    conn.execute("ATTACH DATABASE ? AS history", (str(_usage_path(db)),))
+    if not any(row[1] == "history" for row in conn.execute("PRAGMA database_list")):
+        conn.execute("ATTACH DATABASE ? AS history", (str(_usage_path(db)),))
     if not conn.execute("SELECT 1 FROM history.sqlite_master WHERE name='uses'").fetchone():
         return {}
     sql = """SELECT u.id, COUNT(*) FROM history.uses u
@@ -347,7 +464,7 @@ def _candidates(conn, scopes, pending, day, units, subject, bound, exact, catego
             yield from islice(visible(rows), bound)
 
 
-def query(db, scope, text, *, limit=5, pending=False, today=None, symbol=None, category=None, briefing=False, stats=None):
+def query(db, scope, text, *, limit=5, pending=False, today=None, symbol=None, category=None, briefing=False, stats=None, conn=None):
     """Return bounded candidates with authority checked before scoring."""
     if not 1 <= limit <= 100:
         raise ValueError("limit must be between 1 and 100")
@@ -364,17 +481,26 @@ def query(db, scope, text, *, limit=5, pending=False, today=None, symbol=None, c
     exact = re.compile(r"(?<!\w)" + re.escape(symbol) + r"(?!\w)") if symbol else None
     scopes = [scope] if pending or scope == "global" else [scope, "global"]
     fallback = False
-    with closing(_open_for_read(db)) as conn:
+
+    def _run_read(c):
+        nonlocal fallback, units
         bound = max(80, limit*2) if units or len(scopes) > 1 else limit
-        candidates = dict(_candidates(conn, scopes, pending, day, units, subject, bound, exact, category, stats))
+        candidates = dict(_candidates(c, scopes, pending, day, units, subject, bound, exact, category, stats))
         # A single unsegmented Chinese phrase may span separate words in a title.
         # Only retry failed full phrases. Keep all SQL and dependency checks in force.
         if (not candidates and not symbol and 4 <= len(subject) <= 24
                 and re.fullmatch(_HAN + "+", subject)):
             fallback = True
             units = list(dict.fromkeys(subject[i:i+2] for i in range(len(subject)-1)))
-            candidates = dict(_candidates(conn, scopes, pending, day, units, subject, bound, None, category, stats))
-        uses = _counts(conn, db, now, list(candidates)) if candidates else {}
+            candidates = dict(_candidates(c, scopes, pending, day, units, subject, bound, None, category, stats))
+        uses = _counts(c, db, now, list(candidates)) if candidates else {}
+        return candidates, uses
+
+    if conn is not None:
+        candidates, uses = _run_read(conn)
+    else:
+        with closing(_open_for_read(db)) as c:
+            candidates, uses = _run_read(c)
 
     ranked = []
     for key, doc in candidates.items():
