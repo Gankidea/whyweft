@@ -34,15 +34,16 @@
 | `whyweft/layout.py` | 目录结构、分类定义 `CATS`、协议文本 `ROUTE`/`PROTOCOL` 与初始化 |
 | `whyweft/common.py` | 原子写入（含目录 `fsync`）、文件锁、容错缓存读取、JSON 序列化、预编译 `slug` 与敏感/控制字符过滤 |
 | `whyweft/vcs.py` | 私有 Git 分支管理、Ed25519 签名验证、不可变 `main` OID 信任缓存、单次 `status --porcelain=v2`/`rev-parse` 合并校验、`checked.json` 损坏自愈与写事务回滚异常保护 |
-| `whyweft/store.py` | 卡片解析与校验、`submit` 队列、审核决议、撤回/恢复、版本依赖传播、仅队列变化增量同步（跳过 `Brain/` 全扫）与索引元数据损坏自愈 |
+| `whyweft/store.py` | 卡片解析与校验、`submit` 队列、审核决议、撤回/恢复、版本依赖传播、冲突/隔离提案诊断 `explain_proposal`/`review_items`、仅队列变化增量同步（跳过 `Brain/` 全扫）与索引元数据损坏自愈 |
 | `whyweft/search.py` | SQLite FTS5 trigram + 中文二元批量构建、单会话复用 `open_reader`、`busy_timeout`、完整性检查 `integrity_ok`、已审索引查询辅助与有效引用去重 |
 | `whyweft/api.py` | 面向助手的受限投影视图（`open`/`search`/`read`/`submit`/`mark`/`suggest`），支持请求级校验上下文透传、单读连接复用与索引页损坏自动重建自愈 |
 | `whyweft/bridge.py` | 本机 Unix 套接字代理（有界并发工作线程 + 锁外单飞重建 + 请求级上下文与队列增量快路径 + `SIGTERM`/`SIGINT` 优雅排空与安全套接字清理 + `_line` 整包截止时间防 Slowloris + `listen(64)` 与瞬时 `accept` 容错）、目录范围解析 `_resolve_scope`、MCP stdio 服务端（支持 `params`/`arguments` 为 `null` 与超长帧分块排空恢复）与 `check` 自检 |
 | `whyweft/weave.py` | `first-weave` 首次历史导入、敏感/身份正则拦截、同源去重与冲突检测 |
-| `whyweft/maintenance.py` | 每日对账日报（复用单次验证上下文与 `store.snapshot` 避免重复扫描）、外部附件 SHA-256 绑定、`launchd` 调度生成与 CMS 加密备份（先查子进程退出码并保留 stderr 诊断，再校验产物） |
+| `whyweft/maintenance.py` | 每日对账日报（复用单次验证上下文与 `store.snapshot` 避免重复扫描）、外部附件 SHA-256 绑定、`launchd` 调度生成、CMS 加密备份（先查子进程退出码并保留 stderr 诊断，再校验产物）与离线隔离备份验真 `verify_backup`（`ww verify-backup`） |
+| `whyweft/doctor.py` | 严格只读所有者全链路体检 `ww doctor`（工具链、目录权限/符号链接、Git 完整性与残留锁、24h 同步窗口余量、SQLite schema/`quick_check`、零泄露授权/项目统计、代理套接字探活与宿主漂移只读摘要） |
 | `whyweft/hosts.py` | 单源宿主指令块同步、六宿主（含 `gemini` CLI）JSON MCP 注册升级、`--dry-run` 只读预检、路径漂移诊断（`--refresh-mcp` 显式刷新）及 Codex TOML 只读体检 |
 | `whyweft/receipts.py` | 手机/外部审核桥批处理核心 `process(home, root, approve=None, reject=None)`（坏入箱文件隔离、回调异常路径下已签前缀回执与队列落盘保护）、逐项状态核验（批量复用索引句柄）与受保护 `review-bridge` CLI |
-| `tests/` | 10 个单元测试模块（`test_bridge`、`test_end_to_end`、`test_hosts`、`test_maintenance`、`test_receipts`、`test_retrieval_budget`、`test_search`、`test_v13`、`test_vcs`、`test_weave`），`handoff` 当前共 121 项测试（`v1.5.0` 基线 83 项） |
+| `tests/` | 11 个单元测试模块（`test_bridge`、`test_doctor`、`test_end_to_end`、`test_hosts`、`test_maintenance`、`test_receipts`、`test_retrieval_budget`、`test_search`、`test_v13`、`test_vcs`、`test_weave`），`handoff` 当前共 131 项测试（`v1.5.0` 基线 83 项） |
 
 ---
 
@@ -178,10 +179,15 @@
   - **故障注入与全量回归实测**：
     - 新增 8 项确定性全隔离单测（`test_bridge` +4、`test_receipts` +2、`test_maintenance` +2），覆盖 Slowloris 滴灌超时与线程池恢复、`SIGTERM`/非主线程优雅排空与归属套接字清理、`accept()` 瞬时错误容错、MCP `null` 参数/畸形 JSON/非 UTF-8/超长帧恢复、审核桥 5 类坏入箱文件隔离与 `approve`/`reject` 回调异常前缀回执落盘、备份失败错误保留与残留清理，以及冷索引日结单快照计数验证；
     - `python3 -B -m whyweft --version` → `whyweft 1.5.0`；`python3 -B demo.py` → 6/6 步通过；`python3 -B -m unittest -v` → **121 项全通过（`Ran 121 tests in 124.889s`, `OK`），0 跳过**。
-- **Batch E4（可直接派发）：所有者只读全链路体检与备份验真工具**
-  - **目标模块**：`whyweft/doctor.py`（新增）、`whyweft/__main__.py`、`whyweft/maintenance.py`、`whyweft/store.py`、`tests/test_maintenance.py`、`tests/test_end_to_end.py`；
-  - **改造点**：新增严格只读的 `ww doctor` 一键体检（工具链版本、目录权限、Git 完整性与残留 `.git/*.lock` 检测、24h 同步余量、SQLite `integrity_ok`、授权过期/缺失项目目录统计、代理套接字活性探活、宿主漂移摘要，零敏感内容泄露）；新增 `ww verify-backup <bundle.cms> --key <privkey>` 在隔离临时目录完成 CMS 解密与 `git bundle verify`；增强 `ww review --explain` 输出 `held` 提案的具体阻塞卡片/版本/决议原因；
-  - **预期收益**：大幅提升本地运维可观测性、备份可恢复性验证与提案冲突排障效率，完全契合零第三方依赖、密码学可审计定位。
+- **Batch E4：所有者只读全链路体检（`ww doctor`）、备份验真（`ww verify-backup`）与冲突排障诊断（`ww review --explain`）— 已在 `handoff` 完成**
+  - **涉及模块**：`whyweft/doctor.py`（新增）、`whyweft/__main__.py`、`whyweft/maintenance.py`、`whyweft/store.py`、`MAINTENANCE.md`、`AGENT-GUIDE.md`、`tests/test_doctor.py`（新增）、`tests/test_maintenance.py`、`tests/test_end_to_end.py`；
+  - **改造落地**：
+    - `doctor.py` + `__main__.py`：新增严格只读（`unlocked=True`、免 `state.json` 强校验以支持异常/未建库诊断）的 `ww doctor`（支持 `--socket <path>` 与 `--json`），覆盖工具链（Python 3.11+、SQLite FTS5 trigram、Git、OpenSSH、OpenSSL 3+）、核心目录权限与符号链接边界（绝不读取或遍历 `Private/`）、Git `fsck --connectivity-only` 与 `.git/*.lock` 残留检测、24 小时同步窗口剩余时长/临期/超期状态、SQLite `user_version` 与只读 `integrity_ok()`、零路径/零密钥泄露的授权与项目目录统计、轻量非阻断 broker socket 探活以及复用 `hosts.upgrade_hosts(..., dry_run=True)` 的宿主配置漂移只读摘要，输出整体状态（`ok`/`warn`/`error`）与可执行建议；
+    - `maintenance.py` + `__main__.py`：新增离线 `ww verify-backup <bundle.cms> --key <privkey>`（可选 `--cert`，`unlocked=True` 免锁支持无库目录离线验真），在独立 `0700` `tempfile.TemporaryDirectory()` 内执行 OpenSSL CMS 解密与空裸仓 `git bundle verify`/`list-heads`，返回可恢复状态、refs 摘要与大小并在 `finally` 彻底清除临时明文；
+    - `store.py` + `__main__.py`：保持 `ww review` / `ww review --show` 向后兼容，新增 `--explain`（`explain_proposal` / `review_items`）精准诊断 `held` / 冲突提案的目标版本偏差、取代决议、并列待审竞争、历史驳回主题、派生链根因与 `depends_on` 缺失/撤回/取代/过期明细，并给出 `can_approve` 判定与下一步处理建议；
+  - **全隔离回归实测**：
+    - 新增 10 项全隔离单测（`test_doctor` +8、`test_maintenance` +1、`test_end_to_end` +1），均使用独立临时 `HOME` 与临时库，覆盖零敏感泄露、只读不改盘、24h 窗口、残留锁、损坏 SQLite、socket 探活、合法/篡改/错密钥/坏 bundle 备份验真无明文残留及 `review --explain` 全场景；
+    - `python3 -B -m whyweft --version` → `whyweft 1.5.0`；`python3 -B demo.py` → 6/6 步通过；`python3 -B -m unittest -v` → **131 项全通过（`Ran 131 tests in 140.183s`, `OK`），0 跳过**。
 
 ---
 

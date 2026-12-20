@@ -210,6 +210,316 @@ def pending_view(events, cards, decisions):
     return pending, held
 
 
+def explain_proposal(proposal, cards, decisions, events, *, pending=None, today=None):
+    """Explain why a proposal is held, conflicted, or blocked on dependencies."""
+    day = today or now()
+    current_sources = {c.get('source_event'): c for c in cards.values() if c.get('source_event')}
+    state = 'held' if 'hold' in proposal else 'pending'
+    hold_reason = proposal.get('hold')
+    blocking_reasons: list[dict] = []
+    blocking_decisions: list[dict] = []
+    invalid_dependencies: list[dict] = []
+    next_steps: list[str] = []
+
+    target_info = None
+    tid = proposal.get('target')
+    if tid:
+        base = proposal.get('base')
+        target_card = cards.get(tid)
+        if target_card is None:
+            target_info = {
+                'id': tid, 'base': base, 'current_revision': None,
+                'revision_gap': None, 'status': 'missing',
+            }
+            blocking_reasons.append({
+                'code': 'target_missing', 'target_id': tid, 'base': base,
+                'detail': f'目标卡片 {tid} 不存在',
+            })
+            next_steps.append(f'目标卡片 {tid} 不存在，请以新提案重新提交或 reject 此提案')
+        else:
+            cur_rev = target_card['revision']
+            gap = (cur_rev - base) if isinstance(base, int) else None
+            src_ev = target_card.get('source_event')
+            src_dec = decisions.get(src_ev) if src_ev else None
+            target_info = {
+                'id': tid,
+                'base': base,
+                'current_revision': cur_rev,
+                'revision_gap': gap,
+                'status': target_card['status'],
+                'scope': target_card['scope'],
+                'category': target_card['category'],
+                'supersedes': target_card.get('supersedes'),
+                'source_event': src_ev,
+            }
+            if target_card['category'] == '01':
+                blocking_reasons.append({
+                    'code': 'target_identity', 'target_id': tid,
+                    'detail': f'目标卡片 {tid} 为个人画像（01），不可通过普通提案修改',
+                })
+                next_steps.append('个人画像仅支持本人通过 profile/hide-profile 修改，请 reject 此提案')
+            if target_card['scope'] != proposal['scope']:
+                blocking_reasons.append({
+                    'code': 'target_scope_mismatch', 'target_id': tid,
+                    'target_scope': target_card['scope'], 'proposal_scope': proposal['scope'],
+                    'detail': f"目标卡片 {tid} 属于 {target_card['scope']}，与提案范围 {proposal['scope']} 不一致",
+                })
+                next_steps.append(f"请在目标范围 {target_card['scope']} 下重新提交或 reject 此提案")
+            if target_card['status'] != 'active':
+                blocking_reasons.append({
+                    'code': 'target_inactive', 'target_id': tid,
+                    'status': target_card['status'], 'current_revision': cur_rev,
+                    'detail': f"目标卡片 {tid} 当前状态为 {target_card['status']}，不可继续修订",
+                })
+                next_steps.append(f"先确认是否恢复目标卡片 {tid}，否则请基于现状重新提交或 reject 此提案")
+            if cur_rev != base:
+                reason_row = {
+                    'code': 'target_revision_stale',
+                    'target_id': tid,
+                    'base': base,
+                    'current_revision': cur_rev,
+                    'revision_gap': gap,
+                    'supersedes': target_card.get('supersedes'),
+                    'detail': f'目标卡片 {tid} 当前版本为 v{cur_rev}，已超过提案基准 v{base}',
+                }
+                if src_ev:
+                    reason_row['superseding_event'] = src_ev
+                if src_dec:
+                    blocking_decisions.append({
+                        'id': src_dec['id'], 'action': src_dec['action'],
+                        'scope': src_dec['scope'], 'subject': src_dec['subject'],
+                        'relation': 'superseded_target',
+                    })
+                    reason_row['detail'] += f"（由决议 {src_dec['id']} 更新）"
+                blocking_reasons.append(reason_row)
+                next_steps.append(f'基于最新版本 {tid}@{cur_rev} 核对差异后重新提交新提案，或 reject 此过期修订')
+            if pending is not None:
+                peers = sorted(pid for pid, other in pending.items()
+                               if pid != proposal['id'] and other.get('target') == tid)
+                if peers:
+                    target_info['competing_pending'] = peers
+                    if state == 'pending':
+                        next_steps.append(
+                            f"存在针对 {tid} 的并列待审提案（{', '.join(peers)}），批准其一后其余将转为过期隔离")
+
+    key = (proposal['scope'], proposal['subject'].casefold())
+    rejected_topic = sorted(
+        (d for d in decisions.values()
+         if d['action'] == 'reject' and (d['scope'], d['subject'].casefold()) == key),
+        key=lambda d: d['id'],
+    )
+    if rejected_topic:
+        for d in rejected_topic:
+            blocking_decisions.append({
+                'id': d['id'], 'action': d['action'],
+                'scope': d['scope'], 'subject': d['subject'],
+                'relation': 'disputed_topic',
+            })
+        blocking_reasons.append({
+            'code': 'disputed_topic',
+            'subject': proposal['subject'],
+            'decision_ids': [d['id'] for d in rejected_topic],
+            'detail': f"主题 {proposal['subject']} 存在历史驳回决议（{', '.join(d['id'] for d in rejected_topic)}）",
+        })
+        next_steps.append('该主题已有驳回记录；如需采纳新结论请独立核验后以新主题或显式修订提交，或 reject 此隔离项')
+
+    topic_cards = [
+        {'id': card['id'], 'revision': card['revision'], 'status': card['status']}
+        for card in sorted(cards.values(), key=lambda x: x['id'])
+        if (card['scope'], card['subject'].casefold()) == key and card['id'] != tid
+    ]
+    if topic_cards and not tid and proposal.get('conflict'):
+        blocking_reasons.append({
+            'code': 'subject_conflict',
+            'subject': proposal['subject'],
+            'cards': topic_cards,
+            'detail': '同范围已存在同主题卡片（' + ', '.join(f"{x['id']}@{x['revision']}" for x in topic_cards) + '）',
+        })
+        next_steps.append('核对既有同主题卡片；若为修订请改用 target/base 显式更新，否则确认无冲突后再 approve')
+
+    for ref in proposal.get('derived_from', ()):
+        if ref not in events:
+            blocking_reasons.append({
+                'code': 'derived_source_missing', 'ref': ref,
+                'detail': f'派生来源事件 {ref} 不存在',
+            })
+            next_steps.append(f'缺失派生来源 {ref}，请独立核验后重新提交或 reject 此提案')
+        elif events[ref].get('scope') != proposal['scope'] or events[ref].get('kind') != 'milestone':
+            blocking_reasons.append({
+                'code': 'derived_source_invalid', 'ref': ref,
+                'detail': f'派生来源 {ref} 范围不匹配或非里程碑事件',
+            })
+            next_steps.append(f'派生来源 {ref} 不合法，请独立核验后重新提交或 reject 此提案')
+        else:
+            visited: set[str] = set()
+            stack = [ref]
+            found_chain_issue = False
+            while stack:
+                cur = stack.pop(0)
+                if cur in visited:
+                    continue
+                visited.add(cur)
+                dec = decisions.get(cur)
+                if dec and dec['action'] == 'reject':
+                    found_chain_issue = True
+                    blocking_decisions.append({
+                        'id': cur, 'action': 'reject',
+                        'scope': dec['scope'], 'subject': dec['subject'],
+                        'relation': 'derived_from' if cur == ref else 'derived_ancestor',
+                    })
+                    blocking_reasons.append({
+                        'code': 'derived_source_rejected', 'ref': ref, 'root_cause_id': cur,
+                        'detail': f'派生来源 {ref}（根因 {cur}）已被驳回',
+                    })
+                elif dec and dec['action'] == 'approve':
+                    parent_card = current_sources.get(cur)
+                    if not parent_card or parent_card.get('status') != 'active':
+                        found_chain_issue = True
+                        p_status = parent_card['status'] if parent_card else 'missing'
+                        p_id = parent_card['id'] if parent_card else None
+                        blocking_decisions.append({
+                            'id': cur, 'action': 'approve',
+                            'scope': dec['scope'], 'subject': dec['subject'],
+                            'card_id': p_id, 'card_status': p_status,
+                            'relation': 'derived_from_retired',
+                        })
+                        blocking_reasons.append({
+                            'code': 'derived_source_retired', 'ref': ref, 'root_cause_id': cur,
+                            'card_id': p_id, 'card_status': p_status,
+                            'detail': f'派生来源 {ref} 对应卡片状态已变为 {p_status}',
+                        })
+                if cur in events:
+                    stack.extend(events[cur].get('derived_from', ()))
+            if found_chain_issue:
+                next_steps.append('派生来源链存在已驳回或失效卡片，请独立核验后重新提交新提案，或 reject 此隔离项')
+            elif ref not in decisions:
+                blocking_reasons.append({
+                    'code': 'derived_source_unapproved', 'ref': ref,
+                    'detail': f'派生来源 {ref} 尚未批准，须先审核原证据',
+                })
+                next_steps.append(f'先审核并批准原始提案 {ref}，再批准当前派生提案')
+
+    for ref in proposal.get('depends_on', ()):
+        dep_id, sep, dep_rev_str = ref.rpartition('@')
+        if not sep or not dep_rev_str.isdecimal():
+            invalid_dependencies.append({
+                'ref': ref, 'id': dep_id or ref, 'expected_revision': None,
+                'current_revision': None, 'reason': 'malformed',
+                'detail': f'依赖引用格式非法：{ref}',
+            })
+            continue
+        dep_rev = int(dep_rev_str)
+        dep = cards.get(dep_id)
+        if dep is None:
+            invalid_dependencies.append({
+                'ref': ref, 'id': dep_id, 'expected_revision': dep_rev,
+                'current_revision': None, 'status': 'missing', 'reason': 'missing',
+                'detail': f'依赖卡片 {dep_id} 不存在',
+            })
+        elif dep['category'] == '01':
+            invalid_dependencies.append({
+                'ref': ref, 'id': dep_id, 'expected_revision': dep_rev,
+                'current_revision': dep['revision'], 'status': dep['status'],
+                'reason': 'identity_card', 'detail': f'依赖目标 {dep_id} 为个人画像（01），不可引用',
+            })
+        elif dep['scope'] not in (proposal['scope'], 'global'):
+            invalid_dependencies.append({
+                'ref': ref, 'id': dep_id, 'expected_revision': dep_rev,
+                'current_revision': dep['revision'], 'status': dep['status'],
+                'dep_scope': dep['scope'], 'reason': 'cross_scope',
+                'detail': f"依赖卡片 {dep_id} 属于跨项目范围 {dep['scope']}",
+            })
+        elif dep['status'] != 'active':
+            invalid_dependencies.append({
+                'ref': ref, 'id': dep_id, 'expected_revision': dep_rev,
+                'current_revision': dep['revision'], 'status': dep['status'],
+                'reason': dep['status'],
+                'detail': f"依赖卡片 {dep_id}@{dep_rev} 当前状态为 {dep['status']}",
+            })
+        elif dep['revision'] != dep_rev:
+            invalid_dependencies.append({
+                'ref': ref, 'id': dep_id, 'expected_revision': dep_rev,
+                'current_revision': dep['revision'], 'status': dep['status'],
+                'supersedes': dep.get('supersedes'), 'reason': 'superseded',
+                'detail': f"依赖卡片 {dep_id} 已更新至 v{dep['revision']}（提案引用 v{dep_rev}）",
+            })
+        elif dep.get('valid_until') and dep['valid_until'] <= day:
+            invalid_dependencies.append({
+                'ref': ref, 'id': dep_id, 'expected_revision': dep_rev,
+                'current_revision': dep['revision'], 'status': dep['status'],
+                'valid_until': dep['valid_until'], 'reason': 'expired',
+                'detail': f"依赖卡片 {dep_id}@{dep_rev} 已于 {dep['valid_until']} 过期",
+            })
+        elif dep.get('review_due') and dep['review_due'] <= day:
+            invalid_dependencies.append({
+                'ref': ref, 'id': dep_id, 'expected_revision': dep_rev,
+                'current_revision': dep['revision'], 'status': dep['status'],
+                'review_due': dep['review_due'], 'reason': 'review_due',
+                'detail': f"依赖卡片 {dep_id}@{dep_rev} 已到复核期（{dep['review_due']}）",
+            })
+
+    if invalid_dependencies:
+        blocking_reasons.append({
+            'code': 'invalid_dependencies',
+            'count': len(invalid_dependencies),
+            'refs': [d['ref'] for d in invalid_dependencies],
+            'detail': f"存在 {len(invalid_dependencies)} 条失效依赖（{', '.join(d['ref'] for d in invalid_dependencies)}）",
+        })
+        next_steps.append('先恢复或复核失效依赖卡片，或在 approve --file / 重新提交时更新 depends_on 至最新有效版本')
+
+    dedup_decisions: list[dict] = []
+    seen_dec: set[tuple[str, str]] = set()
+    for item in blocking_decisions:
+        marker = (item['id'], item['relation'])
+        if marker not in seen_dec:
+            seen_dec.add(marker)
+            dedup_decisions.append(item)
+
+    if not next_steps:
+        if state == 'pending' and proposal.get('conflict'):
+            next_steps.append('核对与现有目标/主题卡片的差异后再决定 approve 或 reject')
+        elif state == 'pending':
+            next_steps.append('核对内容与来源无误后可执行 approve 或 reject')
+        else:
+            next_steps.append('隔离项不可直接 approve；请独立核验后重新提交或 reject')
+
+    # approve fails if held, if any depends_on fails validate_links (missing/cross_scope/inactive/superseded/identity),
+    # or if a derived_from parent is not yet approved.
+    approve_blockers = {
+        d['reason'] for d in invalid_dependencies
+        if d['reason'] not in ('expired', 'review_due')
+    }
+    has_unapproved_parent = any(r['code'] == 'derived_source_unapproved' for r in blocking_reasons)
+    can_approve = state == 'pending' and not approve_blockers and not has_unapproved_parent
+
+    return {
+        'state': state,
+        'hold': hold_reason,
+        'conflict': bool(proposal.get('conflict')),
+        'can_approve': can_approve,
+        'target': target_info,
+        'blocking_reasons': blocking_reasons,
+        'blocking_decisions': dedup_decisions,
+        'invalid_dependencies': invalid_dependencies,
+        'next_steps': list(dict.fromkeys(next_steps)),
+    }
+
+
+def review_items(cards, decisions, events, pending, held, *, scope=None, show=False, explain=False, today=None):
+    rows = []
+    for c in [*pending.values(), *held.values()]:
+        if scope and scope != c['scope']:
+            continue
+        row = dict(c) if show else {
+            k: c[k] for k in ('id', 'tool', 'title', 'scope', 'created_at', 'hold', 'target', 'base', 'conflict')
+            if k in c
+        }
+        if explain:
+            row['explanation'] = explain_proposal(c, cards, decisions, events, pending=pending, today=today)
+        rows.append(row)
+    return rows
+
+
 def _base_snapshot(home, *, _verified=False, ctx=None):
     valid_ctx = ctx is not None and ctx.get('home') == Path(home).resolve()
     state = ctx['state'] if valid_ctx and ctx.get('state') is not None else None

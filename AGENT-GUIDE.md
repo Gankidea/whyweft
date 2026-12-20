@@ -144,7 +144,7 @@ ww grant-policy "$GRANT_ID" --global on
 
 ## 逐条核对审核结果
 
-本机用 `ww review-queue` 查看待审正文、来源和修订的目标版本。用 `ww review --show` 另查隔离项。工具凭证不含审核或签名权限。`check` 仅供命令行自检。
+本机用 `ww review-queue` 查看待审正文、来源和修订的目标版本。用 `ww review --show` 另查隔离项，或用 `ww review --explain`（可配合 `--show`）诊断隔离/冲突提案的具体阻塞版本、历史决议与失效依赖。日常排障可运行严格只读的 `ww doctor --socket "$RUN/w.sock"` 检查工具链、24 小时同步余量、索引完整性、授权统计、代理活性与宿主漂移。工具凭证不含审核或签名权限。`check` 仅供命令行自检。
 
 ### 手机端只查结果
 
