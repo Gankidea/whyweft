@@ -251,6 +251,8 @@ def _merge_queue(home, cards, decisions, base_events):
 def snapshot(home, *, _verified=False, ctx=None):
     cards, paths, decisions, base_events = _base_snapshot(home, _verified=_verified, ctx=ctx)
     events, pending, held = _merge_queue(home, cards, decisions, base_events)
+    if ctx is not None and ctx.get('home') == Path(home).resolve():
+        ctx['_base_events'] = base_events
     return cards, paths, decisions, events, pending, held
 
 
@@ -528,7 +530,7 @@ def database_if_ready(home, *, ctx=None, sync_queue=False):
     return None
 
 
-def database(home, force=False, *, ctx=None):
+def database(home, force=False, *, ctx=None, snapshot=None):
     """Cache keyed by verified branch heads. Never index profile or staging."""
     db = home / 'Workspace/search.sqlite'
     marker = home / 'Workspace/search.json'
@@ -546,8 +548,17 @@ def database(home, force=False, *, ctx=None):
             return synced
         if corrupt_fallback:
             must_rebuild = True
-    cards, _, decisions, base_events = _base_snapshot(home, _verified=True, ctx=ctx)
-    _, pending, _ = _merge_queue(home, cards, decisions, base_events)
+    base_events = None
+    if snapshot is not None:
+        cards, _, decisions, events, pending, _ = snapshot
+        valid_ctx = ctx is not None and ctx.get('home') == Path(home).resolve()
+        if valid_ctx and '_base_events' in ctx:
+            base_events = ctx['_base_events']
+        elif not queue_raw:
+            base_events = events
+    else:
+        cards, _, decisions, base_events = _base_snapshot(home, _verified=True, ctx=ctx)
+        _, pending, _ = _merge_queue(home, cards, decisions, base_events)
     docs = _project_docs(cards, aliases, pending)
     hashes = {i: digest(c) for i, c in docs.items()}
     before = _read_dict_cache(hashes_file, {})
@@ -562,7 +573,10 @@ def database(home, force=False, *, ctx=None):
             search.rebuild(db, docs.values())
     conflicts = [[c['scope'], c['id'], c['created_at']] for c in pending.values() if c['conflict']]
     approved_count = len(docs) - len(pending)
-    atomic(base_file, dump(_build_base_meta(base_stamp, cards, decisions, base_events)))
+    if base_events is not None:
+        atomic(base_file, dump(_build_base_meta(base_stamp, cards, decisions, base_events)))
+    else:
+        base_file.unlink(missing_ok=True)
     atomic(hashes_file, dump(hashes))
     atomic(marker, dump(dict(stamp=stamp, base_stamp=base_stamp, conflicts=conflicts,
                              pending_ids=sorted(pending), approved_count=approved_count)))

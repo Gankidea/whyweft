@@ -14,7 +14,7 @@ from zoneinfo import ZoneInfo
 
 from . import store, vcs, weave
 from .layout import CATS
-from .common import atomic, dump, read, slug
+from .common import atomic, dump, fsync_dir, read, slug
 
 SHANGHAI = ZoneInfo('Asia/Shanghai')
 
@@ -128,11 +128,27 @@ def _catalog(home, day, cards, paths):
 
 
 def _daily(home, day):
-    cards, paths, _, events, pending, held = store.snapshot(home)
+    state = vcs._state(home)
+    vcs.verify(home, state=state)
+    heads = vcs._heads(home)
+    if heads.get('main') != state['main']:
+        raise ValueError('Unexpected main revision. Restore the last trusted snapshot.')
+    trust = vcs._trust(home, state=state)
+    ctx = {
+        'home': Path(home).resolve(),
+        'state': state,
+        'verified': True,
+        'head': state['main'],
+        'heads': heads,
+        'vcs_stamp': vcs.stamp(home, heads=heads),
+        'trust': trust,
+    }
+    snap = store.snapshot(home, ctx=ctx)
+    cards, paths, _, events, pending, held = snap
     _catalog(home, day, cards, paths)
-    db = store.database(home)
+    db = store.database(home, ctx=ctx, snapshot=snap)
     uses = _usage(db, day)
-    single = len(vcs._trust(home)['devices']) == 1 and Path(str(db) + '.usage').exists()
+    single = len(trust['devices']) == 1 and Path(str(db) + '.usage').exists()
     state = home / 'Workspace/daily.json'
     last = read(state, {})
     yesterday = (day - timedelta(days=1)).isoformat()
@@ -168,7 +184,7 @@ def _daily(home, day):
     lines.extend(['', '## 仅统计', f'- 本轮新增 {new} 条小结' if new else '- 未收到新小结',
                   f'- 待审 {len(pending)}，隔离 {len(held)}',
                   '- 使用覆盖仅本机' if single else '- 使用覆盖未知，不按低频降级',
-                  f'- 主线 `{vcs.head(home)}`', ''])
+                  f'- 主线 `{ctx["head"]}`', ''])
     text = '\n'.join(lines)
     if report.is_symlink():
         raise ValueError('Unsafe report location')
@@ -212,6 +228,13 @@ def _asset(home, args):
     return {'id': key, 'status': 'ok' if digest == old['sha256'] else 'mismatch'}
 
 
+def _brief_stderr(raw):
+    if not raw:
+        return ''
+    text = raw.decode('utf-8', 'replace') if isinstance(raw, (bytes, bytearray)) else str(raw)
+    return ' '.join(line.strip() for line in text.splitlines() if line.strip())[:240]
+
+
 def _backup(home, recipient):
     """Stream a verified bundle into CMS. No plaintext backup on disk."""
     vcs.verify(home)
@@ -236,20 +259,37 @@ def _backup(home, recipient):
         output = Path(tmp) / name
         with subprocess.Popen(['git', '-C', str(home / 'Brain'), '-c', 'core.hooksPath=/dev/null',
                                'bundle', 'create', '-q', '-', *refs],
-                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env) as proc:
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env) as proc:
             try:
                 assert proc.stdout is not None
                 with proc.stdout:
-                    result = subprocess.run(['openssl', 'cms', '-encrypt', '-binary', '-outform',
-                                             'DER', '-aes-256-gcm', '-out', str(output), str(cert)],
-                                            stdin=proc.stdout, stderr=subprocess.DEVNULL, timeout=300)
-                if proc.wait(timeout=30) or result.returncode or not output.stat().st_size:
-                    raise ValueError('Encrypted bundle failed; check OpenSSL CMS and recipient')
+                    result = subprocess.run(
+                        ['openssl', 'cms', '-encrypt', '-binary', '-outform',
+                         'DER', '-aes-256-gcm', '-out', str(output), str(cert)],
+                        stdin=proc.stdout, stderr=subprocess.PIPE, timeout=300,
+                    )
+                git_rc = proc.wait(timeout=30)
+                git_err = _brief_stderr(proc.stderr.read(4096)) if proc.stderr is not None else ''
             finally:
                 if proc.poll() is None:
                     proc.kill()
+                    proc.wait(timeout=5)
+                if proc.stderr is not None:
+                    proc.stderr.close()
+        openssl_err = _brief_stderr(getattr(result, 'stderr', b''))
+        if result.returncode:
+            detail = f': {openssl_err}' if openssl_err else ''
+            if git_rc and git_rc not in (-13, 141) and git_err:
+                detail = f'{detail}; git bundle (rc={git_rc}): {git_err}'
+            raise ValueError(f'Encrypted bundle failed: openssl cms exited {result.returncode}{detail}')
+        if git_rc:
+            detail = f': {git_err}' if git_err else ''
+            raise ValueError(f'Encrypted bundle failed: git bundle exited {git_rc}{detail}')
+        if not output.is_file() or not output.stat().st_size:
+            raise ValueError('Encrypted bundle failed: empty or missing output')
         output.chmod(0o600)
         os.replace(output, folder / name)
+        fsync_dir(folder)
     return {'backup': name, 'head': vcs.head(home)}
 
 

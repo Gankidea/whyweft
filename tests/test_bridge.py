@@ -1,10 +1,13 @@
 """End-to-end tests for the real broker, CLI and MCP stdio client."""
 import argparse
 import concurrent.futures
+import errno
 import fcntl
+import io
 import json
 import os
 from pathlib import Path
+import signal
 import socket
 import subprocess
 import sys
@@ -450,3 +453,299 @@ class BridgeConcurrencyTest(unittest.TestCase):
             opened = bridge._dispatch(self.home, req(rcred, 'open', {}))
         self.assertEqual([r['id'] for r in searched['pending']], [sub['id']])
         self.assertIn(sub['id'], [r['id'] for r in opened['pending']])
+
+    def test_slowloris_drip_hits_whole_frame_deadline_and_recovers_pool(self):
+        # Direct _line unit checks on socketpair: slow drip timeout and oversized rejection.
+        s_srv, s_cli = socket.socketpair(socket.AF_UNIX)
+        self.addCleanup(s_srv.close)
+        self.addCleanup(s_cli.close)
+        drip_done = threading.Event()
+
+        def drip():
+            try:
+                for ch in b'{"slow":true}\n':
+                    s_cli.sendall(bytes([ch]))
+                    time.sleep(0.03)
+            except OSError:
+                pass
+            finally:
+                drip_done.set()
+
+        t = threading.Thread(target=drip, daemon=True)
+        t.start()
+        t0 = time.monotonic()
+        with self.assertRaises(TimeoutError):
+            bridge._line(s_srv, timeout=0.12)
+        self.assertLess(time.monotonic() - t0, 1.0)
+        s_srv.close()
+        drip_done.wait(timeout=2)
+
+        o_srv, o_cli = socket.socketpair(socket.AF_UNIX)
+        self.addCleanup(o_srv.close)
+        self.addCleanup(o_cli.close)
+        threading.Thread(target=lambda: o_cli.sendall(b'x' * (bridge.LIMIT + 16) + b'\n'),
+                         daemon=True).start()
+        with self.assertRaises(ValueError):
+            bridge._line(o_srv, timeout=2.0)
+
+        # Live pool exhaustion test: 2 slowloris clients occupy all 2 workers, must be evicted promptly.
+        sock = self.root / 'slow.sock'
+        listener = socket.socket(socket.AF_UNIX)
+        listener.bind(str(sock))
+        sock.chmod(0o600)
+        listener.listen(bridge._LISTEN_BACKLOG)
+        stop = threading.Event()
+
+        def stop_local():
+            stop.set()
+            try:
+                listener.close()
+            finally:
+                sock.unlink(missing_ok=True)
+
+        self.addCleanup(stop_local)
+        with patch.object(bridge, '_MAX_WORKERS', 2), patch.object(bridge, '_REQUEST_TIMEOUT', 0.25):
+            srv_thread = threading.Thread(
+                target=bridge._serve_loop, args=(self.home, listener, stop, 2.0), daemon=True)
+            srv_thread.start()
+            slow_conns = []
+            for _ in range(2):
+                c = socket.socket(socket.AF_UNIX)
+                self.addCleanup(c.close)
+                c.connect(str(sock))
+                slow_conns.append(c)
+
+            def drip_conn(c):
+                for ch in b'{"id":"x","token":"y","action":"open","data":{}}\n':
+                    try:
+                        c.sendall(bytes([ch]))
+                    except OSError:
+                        return
+                    time.sleep(0.04)
+
+            drippers = [threading.Thread(target=drip_conn, args=(c,), daemon=True) for c in slow_conns]
+            for d in drippers:
+                d.start()
+
+            # Legitimate request must succeed right after slowloris workers hit the 0.25s total deadline.
+            obj = read(self.reader)
+            payload = dump(dict(id=obj['id'], token=obj['token'], action='open',
+                                data={}, cwd=str(self.root))) + '\n'
+            t0 = time.monotonic()
+            with socket.socket(socket.AF_UNIX) as fast:
+                fast.settimeout(3.0)
+                fast.connect(str(sock))
+                fast.sendall(payload.encode())
+                resp = bridge._line(fast, timeout=3.0)
+            elapsed = time.monotonic() - t0
+            self.assertIn('result', resp)
+            self.assertEqual([r['id'] for r in resp['result']['approved']], ['seed_card'])
+            self.assertLess(elapsed, 2.0)
+
+            for c in slow_conns:
+                c.settimeout(1.0)
+                try:
+                    raw = c.recv(4096)
+                    if raw:
+                        self.assertIn('error', json.loads(raw.decode()))
+                except OSError:
+                    pass
+            stop.set()
+            srv_thread.join(timeout=3.0)
+            self.assertFalse(srv_thread.is_alive())
+
+    def test_serve_graceful_shutdown_drains_inflight_and_preserves_replaced_socket(self):
+        # 1. Real subprocess SIGTERM exits cleanly (rc=0) and removes its socket file.
+        proc_sock = self.root / 'sigterm.sock'
+        cmd = [sys.executable, '-m', 'whyweft', '--home', str(self.home),
+               'serve', '--socket', str(proc_sock)]
+        proc = subprocess.Popen(cmd, stderr=subprocess.PIPE)
+        self.addCleanup(lambda: proc.kill() if proc.poll() is None else None)
+        for _ in range(100):
+            if proc.poll() is not None:
+                self.fail(proc.stderr.read().decode())
+            if proc_sock.exists():
+                break
+            time.sleep(0.025)
+        self.assertTrue(proc_sock.is_socket())
+        proc.send_signal(signal.SIGTERM)
+        _, stderr = proc.communicate(timeout=5)
+        self.assertEqual(proc.returncode, 0, stderr.decode())
+        self.assertFalse(proc_sock.exists())
+
+        # 2. Non-main-thread _serve drains in-flight request before returning and cleans socket.
+        drain_sock = self.root / 'drain.sock'
+        stop = threading.Event()
+        entered = threading.Event()
+        release = threading.Event()
+        real_dispatch = bridge._dispatch
+
+        def slow_dispatch(home, req, rebuild_lock=None):
+            entered.set()
+            self.assertTrue(release.wait(timeout=5))
+            return real_dispatch(home, req, rebuild_lock)
+
+        srv_errors = []
+
+        def run_serve():
+            try:
+                bridge._serve(self.home, argparse.Namespace(socket=drain_sock),
+                              stop_event=stop, drain_timeout=3.0)
+            except BaseException as exc:
+                srv_errors.append(exc)
+
+        with patch.object(bridge, '_dispatch', side_effect=slow_dispatch):
+            t = threading.Thread(target=run_serve, daemon=True)
+            t.start()
+            for _ in range(100):
+                if drain_sock.exists():
+                    break
+                time.sleep(0.02)
+            self.assertTrue(drain_sock.is_socket())
+
+            obj = read(self.reader)
+            payload = dump(dict(id=obj['id'], token=obj['token'], action='open',
+                                data={}, cwd=str(self.root))) + '\n'
+
+            def send_one():
+                with socket.socket(socket.AF_UNIX) as conn:
+                    conn.settimeout(5.0)
+                    conn.connect(str(drain_sock))
+                    conn.sendall(payload.encode())
+                    return bridge._line(conn, timeout=5.0)
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
+                fut = ex.submit(send_one)
+                self.assertTrue(entered.wait(timeout=3.0))
+                stop.set()
+                # Listener must stop accepting new connections before drain finishes.
+                deadline = time.monotonic() + 2.0
+                rejected = False
+                while time.monotonic() < deadline:
+                    try:
+                        with socket.socket(socket.AF_UNIX) as probe:
+                            probe.settimeout(0.2)
+                            probe.connect(str(drain_sock))
+                    except OSError:
+                        rejected = True
+                        break
+                    time.sleep(0.03)
+                self.assertTrue(rejected)
+                release.set()
+                resp = fut.result(timeout=5.0)
+
+            t.join(timeout=3.0)
+            self.assertFalse(t.is_alive())
+            self.assertEqual(srv_errors, [])
+            self.assertIn('result', resp)
+            self.assertEqual([r['id'] for r in resp['result']['approved']], ['seed_card'])
+            self.assertFalse(drain_sock.exists())
+
+        # 3. _unlink_owned_socket never removes a socket overwritten by another process.
+        owned = self.root / 'owned.sock'
+        s1 = socket.socket(socket.AF_UNIX)
+        self.addCleanup(s1.close)
+        s1.bind(str(owned))
+        id1 = (owned.lstat().st_dev, owned.lstat().st_ino)
+        s1.close()
+        owned.unlink()
+        s2 = socket.socket(socket.AF_UNIX)
+        self.addCleanup(s2.close)
+        s2.bind(str(owned))
+        id2 = (owned.lstat().st_dev, owned.lstat().st_ino)
+        self.assertNotEqual(id1, id2)
+        bridge._unlink_owned_socket(owned, id1)
+        self.assertTrue(owned.is_socket())
+        bridge._unlink_owned_socket(owned, id2)
+        self.assertFalse(owned.exists())
+
+    def test_serve_loop_tolerates_transient_accept_errors_and_uses_backlog_64(self):
+        self.assertEqual(bridge._LISTEN_BACKLOG, 64)
+        sock = self.root / 'accept.sock'
+        real_listener = socket.socket(socket.AF_UNIX)
+        real_listener.bind(str(sock))
+        sock.chmod(0o600)
+        real_listener.listen(bridge._LISTEN_BACKLOG)
+        stop = threading.Event()
+        errors = [
+            ConnectionAbortedError(errno.ECONNABORTED, 'aborted'),
+            OSError(errno.EMFILE, 'too many open files'),
+        ]
+
+        class FlakyListener:
+            def settimeout(self, t):
+                return real_listener.settimeout(t)
+
+            def accept(self):
+                if errors:
+                    raise errors.pop(0)
+                return real_listener.accept()
+
+            def close(self):
+                return real_listener.close()
+
+        self.addCleanup(lambda: (stop.set(), real_listener.close(), sock.unlink(missing_ok=True)))
+        with patch.object(bridge, '_ACCEPT_BACKOFF', 0.01):
+            t = threading.Thread(
+                target=bridge._serve_loop, args=(self.home, FlakyListener(), stop, 2.0), daemon=True)
+            t.start()
+            obj = read(self.reader)
+            payload = dump(dict(id=obj['id'], token=obj['token'], action='open',
+                                data={}, cwd=str(self.root))) + '\n'
+            with socket.socket(socket.AF_UNIX) as conn:
+                conn.settimeout(3.0)
+                conn.connect(str(sock))
+                conn.sendall(payload.encode())
+                resp = bridge._line(conn, timeout=3.0)
+            self.assertEqual([r['id'] for r in resp['result']['approved']], ['seed_card'])
+            self.assertEqual(errors, [])
+            stop.set()
+            t.join(timeout=3.0)
+            self.assertFalse(t.is_alive())
+
+    def test_mcp_handles_null_params_malformed_json_and_oversized_frames(self):
+        frames = [
+            dump({'jsonrpc': '2.0', 'id': 1, 'method': 'initialize',
+                  'params': {'protocolVersion': '2025-11-25'}}).encode() + b'\n',
+            dump({'jsonrpc': '2.0', 'method': 'notifications/initialized',
+                  'params': None}).encode() + b'\n',
+            dump({'jsonrpc': '2.0', 'id': 2, 'method': 'ping', 'params': None}).encode() + b'\n',
+            dump({'jsonrpc': '2.0', 'id': 3, 'method': 'tools/list', 'params': None}).encode() + b'\n',
+            dump({'jsonrpc': '2.0', 'id': 4, 'method': 'tools/call',
+                  'params': {'name': 'open', 'arguments': None}}).encode() + b'\n',
+            dump({'jsonrpc': '2.0', 'id': 5, 'method': 'tools/call', 'params': None}).encode() + b'\n',
+            dump({'jsonrpc': '2.0', 'id': 6, 'method': 'tools/list', 'params': [1, 2]}).encode() + b'\n',
+            b'{malformed json\n',
+            b'\xff\xfe\x80\n',
+            b'{"jsonrpc":"2.0","id":7,"method":"ping","pad":"' + b'a' * (bridge.LIMIT + 2048) + b'"}\n',
+            dump({'jsonrpc': '2.0', 'id': 99, 'method': 'ping', 'params': None}).encode() + b'\n',
+        ]
+        fake_stdin = type('FakeStdin', (), {'buffer': io.BytesIO(b''.join(frames))})()
+        fake_stdout = io.StringIO()
+        with patch.object(sys, 'stdin', fake_stdin), patch.object(sys, 'stdout', fake_stdout):
+            bridge._mcp(self.home, argparse.Namespace(credential=self.reader))
+        replies = [json.loads(line) for line in fake_stdout.getvalue().splitlines()]
+        self.assertEqual(len(replies), 10)
+        # id 1: initialize
+        self.assertEqual(replies[0]['id'], 1)
+        self.assertEqual(replies[0]['result']['protocolVersion'], '2025-11-25')
+        # id 2: ping with params: null
+        self.assertEqual((replies[1]['id'], replies[1]['result']), (2, {}))
+        # id 3: tools/list with params: null
+        self.assertEqual(replies[2]['id'], 3)
+        self.assertEqual([t['name'] for t in replies[2]['result']['tools']], ['open', 'search', 'read'])
+        # id 4: tools/call open with arguments: null
+        self.assertEqual(replies[3]['id'], 4)
+        self.assertFalse(replies[3]['result'].get('isError', False))
+        self.assertIn('seed_card', replies[3]['result']['content'][0]['text'])
+        # id 5: tools/call with params: null -> -32602
+        self.assertEqual((replies[4]['id'], replies[4]['error']['code']), (5, -32602))
+        # id 6: tools/list with non-dict params -> -32602
+        self.assertEqual((replies[5]['id'], replies[5]['error']['code']), (6, -32602))
+        # malformed JSON & non-UTF-8 -> -32700
+        self.assertEqual((replies[6]['id'], replies[6]['error']['code']), (None, -32700))
+        self.assertEqual((replies[7]['id'], replies[7]['error']['code']), (None, -32700))
+        # oversized frame -> -32600 without killing server or corrupting framing
+        self.assertEqual((replies[8]['id'], replies[8]['error']['code']), (None, -32600))
+        # id 99: subsequent valid frame succeeds cleanly
+        self.assertEqual((replies[9]['id'], replies[9]['result']), (99, {}))

@@ -37,12 +37,12 @@
 | `whyweft/store.py` | 卡片解析与校验、`submit` 队列、审核决议、撤回/恢复、版本依赖传播、仅队列变化增量同步（跳过 `Brain/` 全扫）与索引元数据损坏自愈 |
 | `whyweft/search.py` | SQLite FTS5 trigram + 中文二元批量构建、单会话复用 `open_reader`、`busy_timeout`、完整性检查 `integrity_ok`、已审索引查询辅助与有效引用去重 |
 | `whyweft/api.py` | 面向助手的受限投影视图（`open`/`search`/`read`/`submit`/`mark`/`suggest`），支持请求级校验上下文透传、单读连接复用与索引页损坏自动重建自愈 |
-| `whyweft/bridge.py` | 本机 Unix 套接字代理（有界并发工作线程 + 锁外单飞重建 + 请求级上下文与队列增量快路径）、目录范围解析 `_resolve_scope`、MCP stdio 服务端与 `check` 自检 |
+| `whyweft/bridge.py` | 本机 Unix 套接字代理（有界并发工作线程 + 锁外单飞重建 + 请求级上下文与队列增量快路径 + `SIGTERM`/`SIGINT` 优雅排空与安全套接字清理 + `_line` 整包截止时间防 Slowloris + `listen(64)` 与瞬时 `accept` 容错）、目录范围解析 `_resolve_scope`、MCP stdio 服务端（支持 `params`/`arguments` 为 `null` 与超长帧分块排空恢复）与 `check` 自检 |
 | `whyweft/weave.py` | `first-weave` 首次历史导入、敏感/身份正则拦截、同源去重与冲突检测 |
-| `whyweft/maintenance.py` | 每日对账日报、外部附件 SHA-256 绑定、`launchd` 调度生成与 CMS 加密备份 |
+| `whyweft/maintenance.py` | 每日对账日报（复用单次验证上下文与 `store.snapshot` 避免重复扫描）、外部附件 SHA-256 绑定、`launchd` 调度生成与 CMS 加密备份（先查子进程退出码并保留 stderr 诊断，再校验产物） |
 | `whyweft/hosts.py` | 单源宿主指令块同步、六宿主（含 `gemini` CLI）JSON MCP 注册升级、`--dry-run` 只读预检、路径漂移诊断（`--refresh-mcp` 显式刷新）及 Codex TOML 只读体检 |
-| `whyweft/receipts.py` | 手机/外部审核桥批处理核心 `process(home, root, approve=None, reject=None)`、逐项状态核验（批量复用索引句柄）与受保护 `review-bridge` CLI |
-| `tests/` | 10 个单元测试模块（`test_bridge`、`test_end_to_end`、`test_hosts`、`test_maintenance`、`test_receipts`、`test_retrieval_budget`、`test_search`、`test_v13`、`test_vcs`、`test_weave`），`handoff` 当前共 113 项测试（`v1.5.0` 基线 83 项） |
+| `whyweft/receipts.py` | 手机/外部审核桥批处理核心 `process(home, root, approve=None, reject=None)`（坏入箱文件隔离、回调异常路径下已签前缀回执与队列落盘保护）、逐项状态核验（批量复用索引句柄）与受保护 `review-bridge` CLI |
+| `tests/` | 10 个单元测试模块（`test_bridge`、`test_end_to_end`、`test_hosts`、`test_maintenance`、`test_receipts`、`test_retrieval_budget`、`test_search`、`test_v13`、`test_vcs`、`test_weave`），`handoff` 当前共 121 项测试（`v1.5.0` 基线 83 项） |
 
 ---
 
@@ -169,10 +169,15 @@
     - 2,000 卡单次 `submit` 后首次查询：`search` P50 `731.73ms → 42.37ms`（**-94.2%，17.3x**），`open` P50 `699.75ms → 42.71ms`（**-93.9%，16.4x**）；
     - 10,000 卡单次 `submit` 后首次查询：`search` P50 `1767.96ms → 67.24ms`（**-96.2%，26.3x**），`open` P50 `1747.77ms → 70.61ms`（**-96.0%，24.8x**）；
     - 新增 7 项隔离单元测试（`test_vcs` +4、`test_bridge` +2、`test_search` +1），全量 113 项零跳过通过。
-- **Batch E3（可直接派发）：Unix Socket 代理抗压、优雅停机与审核桥/维护健壮性加固**
-  - **目标模块**：`whyweft/bridge.py`、`whyweft/receipts.py`、`whyweft/maintenance.py`、`tests/test_bridge.py`、`tests/test_receipts.py`、`tests/test_maintenance.py`；
-  - **改造点**：`_serve` 接入 `SIGTERM`/`SIGINT` 优雅退出（停止接收、限时排空在途工作线程、可靠清理 socket 文件）；`_line(conn)` 实施整包总截止时间防慢速滴灌（Slowloris）连接占满 16 个工作线程；显式 `listen(64)` 与瞬时 `accept` 错误容错；`_mcp` 规范处理 `params: null` 与超长帧；`receipts._requests` 隔离非 UTF-8/不可读入箱文件并保护自定义回调异常后已签前缀回执；`maintenance._backup` 先查 `result.returncode` 再 `stat()` 且 `_daily` 复用单次 `snapshot()`；
-  - **预期收益**：消除守护进程停机残留 socket 与慢连接拒绝服务隐患，确保审核桥与备份/日结在畸形输入与中断场景下可恢复。
+- **Batch E3：Unix Socket 代理抗压、优雅停机与审核桥/维护健壮性加固 — 已在 `handoff` 完成**
+  - **涉及模块**：`whyweft/bridge.py`、`whyweft/receipts.py`、`whyweft/maintenance.py`、`whyweft/store.py`、`tests/test_bridge.py`、`tests/test_receipts.py`、`tests/test_maintenance.py`；
+  - **改造落地**：
+    - `bridge.py`：`_serve` 仅在主线程安全注册/恢复 `SIGTERM`/`SIGINT` 处理器，停机时先关监听停止接收新连接、按总时限排空在途工作线程，并通过 `(st_dev, st_ino)` 归属校验清理本机套接字文件（防误删覆盖套接字与停机残留死套接字）；`_line(conn, timeout)` 基于 `time.monotonic()` 动态缩减每次 `recv` 剩余超时，实施整包总截止时间与 `LIMIT` 帧长硬上限，杜绝 Slowloris 逐字节滴灌耗尽线程池；显式 `listen(64)` 并对 `EINTR`/`EAGAIN`/`ECONNABORTED`/`EMFILE`/`ENOBUFS` 等瞬时 `accept()` 错误安全容错与短退避；`_mcp` 规范将 `params: null`/`arguments: null` 归一化为 `{}`、拒绝非对象参数与非法方法/ID，并新增 `_read_mcp_frame` 分块排空超长帧且返回标准 JSON-RPC `-32600` 错误后保持帧对齐与服务存活；
+    - `receipts.py`：`_requests` 对非 UTF-8、畸形 JSON、不可读权限文件、目录误入、符号链接及超 1 MiB 入箱文件逐条隔离并写出清晰错误回执，不阻断相邻合法请求；`process` 在回调抛任意异常路径下通过 `_finalize` 基于真实仓库快照写出已到达/已尝试请求的精确回执（含已签前缀与失败项状态）并刷新 `queue.json` 与 `proposals/`，同时保留未到达请求与原始异常传播；
+    - `maintenance.py` + `store.py`：`_backup` 改为先检查 `openssl cms` 与 `git bundle` 子进程 `returncode` 并保留精简 `stderr` 诊断（避免 `FileNotFoundError` 掩盖真实错误），再校验输出产物存在且非空，任何异常均由 `TemporaryDirectory` 与 `finally` 清理子进程和半成品；`_daily` 复用单次已核验上下文与 `store.snapshot(home, ctx=ctx)`（经 `store.database(..., ctx=ctx, snapshot=snap)` 透传），消除冷/过期索引场景下的二次全库扫描并保证目录、索引与日结视图完全一致；
+  - **故障注入与全量回归实测**：
+    - 新增 8 项确定性全隔离单测（`test_bridge` +4、`test_receipts` +2、`test_maintenance` +2），覆盖 Slowloris 滴灌超时与线程池恢复、`SIGTERM`/非主线程优雅排空与归属套接字清理、`accept()` 瞬时错误容错、MCP `null` 参数/畸形 JSON/非 UTF-8/超长帧恢复、审核桥 5 类坏入箱文件隔离与 `approve`/`reject` 回调异常前缀回执落盘、备份失败错误保留与残留清理，以及冷索引日结单快照计数验证；
+    - `python3 -B -m whyweft --version` → `whyweft 1.5.0`；`python3 -B demo.py` → 6/6 步通过；`python3 -B -m unittest -v` → **121 项全通过（`Ran 121 tests in 124.889s`, `OK`），0 跳过**。
 - **Batch E4（可直接派发）：所有者只读全链路体检与备份验真工具**
   - **目标模块**：`whyweft/doctor.py`（新增）、`whyweft/__main__.py`、`whyweft/maintenance.py`、`whyweft/store.py`、`tests/test_maintenance.py`、`tests/test_end_to_end.py`；
   - **改造点**：新增严格只读的 `ww doctor` 一键体检（工具链版本、目录权限、Git 完整性与残留 `.git/*.lock` 检测、24h 同步余量、SQLite `integrity_ok`、授权过期/缺失项目目录统计、代理套接字活性探活、宿主漂移摘要，零敏感内容泄露）；新增 `ww verify-backup <bundle.cms> --key <privkey>` 在隔离临时目录完成 CMS 解密与 `git bundle verify`；增强 `ww review --explain` 输出 `held` 提案的具体阻塞卡片/版本/决议原因；

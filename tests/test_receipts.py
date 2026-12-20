@@ -363,3 +363,103 @@ class MobileReview(test_end_to_end.WorkflowCase):
                          ('approved', True, 2))
         self.assertEqual((comp_rows[1]['status'], comp_rows[1]['effective']), ('held', False))
         self.assertEqual(read(bridge / 'queue.json')['pending'], [])
+
+    def test_bad_inbox_files_isolated_without_blocking_valid_requests(self):
+        pid = self.call('submit', **(self.work | {'subject': 'iso/ok'}))['id']
+        inbox = self.root / 'inbox'
+        inbox.mkdir(parents=True, exist_ok=True)
+        (inbox / '01_non_utf8.json').write_bytes(b'\xff\xfe\x80\x81')
+        (inbox / '02_broken.json').write_text('{"action":"approve",')
+        (inbox / '03_dir.json').mkdir()
+        unreadable = inbox / '04_unreadable.json'
+        unreadable.write_text(dump(dict(action='status', ids=[pid])))
+        os.chmod(unreadable, 0o000)
+        self.addCleanup(lambda: os.chmod(unreadable, 0o600) if unreadable.exists() else None)
+        target = self.root / 'ext_req.json'
+        target.write_text(dump(dict(action='status', ids=[pid])))
+        (inbox / '05_link.json').symlink_to(target)
+        self.request('06_valid_status', 'status', [pid])
+        self.request('07_valid_approve', 'approve', [pid])
+
+        approve = Mock(side_effect=lambda ids: [store.decide(self.home, i, 'approve') for i in ids])
+        summary = receipts.process(self.home, self.root, approve=approve)
+        approve.assert_called_once_with([pid])
+
+        expected_bad = ['01_non_utf8.json', '02_broken.json', '03_dir.json', '05_link.json']
+        if os.geteuid() != 0:
+            expected_bad.append('04_unreadable.json')
+        for fname in expected_bad:
+            self.assertIn(fname, summary['errors'])
+            self.assertEqual(read(self.root / 'outbox' / fname)['status'], 'error')
+
+        self.assertEqual(self.result('06_valid_status')['results'][0]['status'], 'approved')
+        self.assertEqual(self.result('07_valid_approve')['status'], 'approved')
+        self.assertTrue(self.result('07_valid_approve')['results'][0]['effective'])
+        self.assertEqual(read(self.root / 'queue.json')['pending'], [])
+
+    def test_partial_signed_prefix_receipts_and_queue_persisted_on_callback_exception(self):
+        p1 = self.call('submit', **(self.work | {'subject': 'exc/a1'}))['id']
+        p2 = self.call('submit', **(self.work | {'subject': 'exc/a2'}))['id']
+        p3 = self.call('submit', **(self.work | {'subject': 'exc/a3'}))['id']
+        self.request('a_batch', 'approve', [p1, p2])
+        self.request('b_later', 'approve', [p3])
+
+        def partial_approve(ids):
+            self.assertEqual(ids, [p1, p2])
+            store.decide(self.home, ids[0], 'approve')
+            raise RuntimeError('internal signer failure on second item')
+
+        with self.assertRaisesRegex(RuntimeError, 'internal signer failure'):
+            receipts.process(self.home, self.root, approve=partial_approve)
+
+        # Signed prefix and failed item receipt must be persisted, and queue refreshed accurately.
+        res_a = self.result('a_batch')
+        self.assertNotIn('internal signer failure', dump(res_a))
+        self.assertEqual((res_a['status'], res_a['remaining']), ('partial', 2))
+        row1, row2 = res_a['results']
+        self.assertEqual((row1['id'], row1['status'], row1['effective'], row1['already_approved']),
+                         (p1, 'approved', True, False))
+        self.assertEqual((row2['id'], row2['status'], row2['effective']),
+                         (p2, 'pending', False))
+        self.assertEqual({item['id'] for item in read(self.root / 'queue.json')['pending']}, {p2, p3})
+        self.assertFalse((self.root / 'proposals' / (p1 + '.json')).exists())
+        self.assertTrue((self.root / 'proposals' / (p2 + '.json')).exists())
+        # Unreached second request remains pending in inbox for the next checkout.
+        self.assertFalse((self.root / 'outbox/b_later.json').exists())
+
+        follow_approve = Mock(side_effect=lambda ids: [store.decide(self.home, i, 'approve') for i in ids])
+        receipts.process(self.home, self.root, approve=follow_approve)
+        follow_approve.assert_called_once_with([p3])
+        self.assertEqual(self.result('b_later')['status'], 'approved')
+
+        # Symmetric partial-prefix protection for reject callbacks throwing non-subprocess exceptions.
+        r1 = self.call('submit', **(self.work | {'subject': 'exc/r1'}))['id']
+        r2 = self.call('submit', **(self.work | {'subject': 'exc/r2'}))['id']
+        self.request('r_batch', 'reject', [r1, r2])
+
+        def partial_reject(ids):
+            self.assertEqual(ids, [r1, r2])
+            store.decide(self.home, ids[0], 'reject')
+            raise ValueError('reject callback crashed mid-batch')
+
+        with self.assertRaisesRegex(ValueError, 'reject callback crashed'):
+            receipts.process(self.home, self.root, reject=partial_reject)
+
+        res_r = self.result('r_batch')
+        self.assertNotIn('reject callback crashed', dump(res_r))
+        self.assertEqual(res_r['status'], 'partial')
+        rr1, rr2 = res_r['results']
+        self.assertEqual((rr1['id'], rr1['status'], rr1['effective'], rr1['already_rejected']),
+                         (r1, 'rejected', False, False))
+        self.assertEqual((rr2['id'], rr2['status'], rr2['effective']),
+                         (r2, 'pending', False))
+        self.assertEqual({item['id'] for item in read(self.root / 'queue.json')['pending']}, {p2, r2})
+        self.assertFalse((self.root / 'proposals' / (r1 + '.json')).exists())
+
+        # Retrying a new request with [r1, r2] skips already-rejected r1 and only signs r2.
+        self.request('r_retry', 'reject', [r1, r2])
+        retry_reject = Mock(side_effect=lambda ids: [store.decide(self.home, i, 'reject') for i in ids])
+        receipts.process(self.home, self.root, reject=retry_reject)
+        retry_reject.assert_called_once_with([r2])
+        self.assertEqual([(r['status'], r['already_rejected']) for r in self.result('r_retry')['results']],
+                         [('rejected', True), ('rejected', False)])

@@ -8,6 +8,8 @@ import subprocess
 from . import api, store, vcs
 from .common import atomic, dump, locked, read
 
+_MAX_INBOX_BYTES = 1_048_576
+
 
 def pending_rows(pending):
     fields = ('id', 'tool', 'scope', 'stage', 'title', 'created_at', 'category', 'tier',
@@ -112,12 +114,20 @@ def _requests(root, enabled, read_only):
     requests, deferred, errors = [], [], []
     for path in sorted((root / 'inbox').glob('*.json')):
         out = root / 'outbox' / path.name
-        if path.name.startswith('.') or out.exists():
+        if path.name.startswith('.') or out.exists() or out.is_symlink():
+            continue
+        if path.is_symlink() or not path.is_file():
+            atomic(out, dump(dict(status='error', detail='入箱请求文件类型无效，需为普通 UTF-8 JSON 文件')))
+            errors.append(path.name)
             continue
         try:
+            if path.stat().st_size > _MAX_INBOX_BYTES:
+                raise ValueError('Inbox request too large')
             cmd = read(path)
-        except ValueError:
-            cmd = None
+        except (UnicodeDecodeError, ValueError, OSError, RecursionError):
+            atomic(out, dump(dict(status='error', detail='入箱请求文件不可读、非 UTF-8 编码或 JSON 格式无效')))
+            errors.append(path.name)
+            continue
         ids = cmd.get('ids') if isinstance(cmd, dict) else None
         action = cmd.get('action') if isinstance(cmd, dict) else None
         if (not isinstance(ids, list) or not ids or action not in ('approve', 'reject', 'status')
@@ -138,46 +148,13 @@ def _requests(root, enabled, read_only):
     return requests, deferred, errors
 
 
-def process(home, root, approve=None, reject=None):
-    """Run one bridge checkout. Existing receipts never authorize another signature."""
-    for handler in (approve, reject):
-        if handler is not None and not callable(handler):
-            raise ValueError('Bridge action handler must be callable')
-    root = _validate_root(home, root)
-    handlers = {'approve': approve, 'reject': reject}
-    enabled = {k: v is not None for k, v in handlers.items()}
-    read_only = not any(enabled.values())
-    requests, deferred, errors = _requests(root, enabled, read_only)
-    attempted: dict[str, tuple[str, Path]] = {}
-    blocked: set[Path] = set()
-    for out, action, ids in requests:
-        if action == 'status':
-            continue
-        with locked(home):
-            _, _, decisions, _, pending, _ = store.snapshot(home)
-        # Only earlier decisions of the same action may be skipped when resuming a batch.
-        if any(i not in pending and decisions.get(i, {}).get('action') != action for i in ids):
-            blocked.add(out)
-            continue
-        if any(i in attempted and attempted[i][0] != action for i in ids):
-            blocked.add(out)
-            continue
-        batch = [i for i in ids if i in pending and i not in attempted]
-        if batch:
-            for i in batch:
-                attempted[i] = (action, out)
-            try:
-                handlers[action](batch)
-            except (OSError, subprocess.SubprocessError):
-                # The helper may have signed only a prefix or lost its response.
-                pass
-
+def _finalize(home, root, emittable, attempted, blocked):
     processed = []
     with locked(home):
         snapshot = store.snapshot(home)
         pending = snapshot[4]
         _publish(root, pending)
-        if requests:
+        if emittable:
             last = read(home / 'Workspace/last-sync.json', {})
             synced = not vcs._state(home).get('url') or last.get('main') == vcs.head(home)
             db = None
@@ -187,7 +164,7 @@ def process(home, root, approve=None, reject=None):
                 except ValueError:
                     db = None
             checked = datetime.now(timezone.utc).isoformat()
-            for out, action, ids in requests:
+            for out, action, ids in emittable:
                 rows = [
                     _result(
                         home, i, snapshot, synced,
@@ -207,8 +184,55 @@ def process(home, root, approve=None, reject=None):
                                       remaining=len(pending), checked_at=checked,
                                       detail='；'.join(r['id'] + ' ' + r['detail'] for r in rows))))
                 processed.append(dict(file=out.name, action=action, status=status))
+    return len(pending), processed
+
+
+def process(home, root, approve=None, reject=None):
+    """Run one bridge checkout. Existing receipts never authorize another signature."""
+    for handler in (approve, reject):
+        if handler is not None and not callable(handler):
+            raise ValueError('Bridge action handler must be callable')
+    root = _validate_root(home, root)
+    handlers = {'approve': approve, 'reject': reject}
+    enabled = {k: v is not None for k, v in handlers.items()}
+    read_only = not any(enabled.values())
+    requests, deferred, errors = _requests(root, enabled, read_only)
+    emittable: list[tuple[Path, str, list[str]]] = []
+    attempted: dict[str, tuple[str, Path]] = {}
+    blocked: set[Path] = set()
+    try:
+        for out, action, ids in requests:
+            emittable.append((out, action, ids))
+            if action == 'status':
+                continue
+            with locked(home):
+                _, _, decisions, _, pending, _ = store.snapshot(home)
+            # Only earlier decisions of the same action may be skipped when resuming a batch.
+            if any(i not in pending and decisions.get(i, {}).get('action') != action for i in ids):
+                blocked.add(out)
+                continue
+            if any(i in attempted and attempted[i][0] != action for i in ids):
+                blocked.add(out)
+                continue
+            batch = [i for i in ids if i in pending and i not in attempted]
+            if batch:
+                for i in batch:
+                    attempted[i] = (action, out)
+                try:
+                    handlers[action](batch)
+                except (OSError, subprocess.SubprocessError):
+                    # The helper may have signed only a prefix or lost its response.
+                    pass
+    except BaseException as exc:
+        try:
+            _finalize(home, root, emittable, attempted, blocked)
+        except Exception as fin_exc:
+            exc.add_note('receipt finalize failed: ' + type(fin_exc).__name__)
+        raise
+
+    pending_count, processed = _finalize(home, root, emittable, attempted, blocked)
     mode = 'read-only' if read_only else '+'.join(k for k in ('approve', 'reject') if enabled[k])
-    return dict(mode=mode, pending=len(pending), processed=processed, deferred=deferred, errors=errors)
+    return dict(mode=mode, pending=pending_count, processed=processed, deferred=deferred, errors=errors)
 
 
 def _owner_apply(home, action):
