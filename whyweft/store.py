@@ -22,6 +22,9 @@ _FIELD_KEY = re.compile(r'[a-z_]+')
 _DEP_REF = re.compile(r'[a-zA-Z0-9_-]{1,80}@[1-9][0-9]*')
 _TITLE_SAFE = re.compile(r'[^\w-]+')
 _OID40 = re.compile(r'[a-f0-9]{40}')
+_BASE_META_VERSION = 2
+_MAIN_INC_MAX_CHANGES = 64
+_AGENT_INC_MAX_BRANCHES = 8
 
 
 def now():
@@ -520,7 +523,7 @@ def review_items(cards, decisions, events, pending, held, *, scope=None, show=Fa
     return rows
 
 
-def _base_snapshot(home, *, _verified=False, ctx=None):
+def _base_snapshot_detail(home, *, _verified=False, ctx=None):
     valid_ctx = ctx is not None and ctx.get('home') == Path(home).resolve()
     state = ctx['state'] if valid_ctx and ctx.get('state') is not None else None
     trust = ctx['trust'] if valid_ctx and ctx.get('trust') is not None else None
@@ -543,6 +546,15 @@ def _base_snapshot(home, *, _verified=False, ctx=None):
         if source and card['status'] == 'active':
             if source not in decisions or decisions[source]['group'] in missing:
                 card['status'] = 'missing'
+    if valid_ctx:
+        ctx['_base_proofs'] = proofs
+        ctx['_has_missing_groups'] = bool(missing)
+    return cards, paths, decisions, events, proofs, bool(missing)
+
+
+def _base_snapshot(home, *, _verified=False, ctx=None):
+    cards, paths, decisions, events, _, _ = _base_snapshot_detail(
+        home, _verified=_verified, ctx=ctx)
     return cards, paths, decisions, events
 
 
@@ -615,15 +627,18 @@ def _db_state(home, *, ctx=None):
     queue_sig, queue_raw = _queue_entries(home)
     base_stamp = digest([search.SCHEMA_VERSION, vcs_stamp, aliases])
     stamp = digest([search.SCHEMA_VERSION, vcs_stamp, queue_sig, aliases])
-    return vcs_stamp, aliases, base_stamp, stamp, queue_raw
+    return vcs_stamp, aliases, base_stamp, stamp, queue_raw, state, heads
 
 
-def _build_base_meta(base_stamp, cards, decisions, base_events):
+def _build_base_meta(base_stamp, cards, decisions, base_events, *,
+                     heads, aliases, proofs=None, has_missing_groups=False):
     rejected = {i for i, x in decisions.items() if x['action'] == 'reject'}
+    approved_decisions = {i for i, x in decisions.items() if x['action'] == 'approve'}
     current_sources = {c.get('source_event'): c for c in cards.values() if c.get('source_event')}
-    retired = {i for i, d in decisions.items() if d['action'] == 'approve'
-               and current_sources.get(i, {}).get('status') != 'active'}
+    retired = {i for i in approved_decisions
+               if current_sources.get(i, {}).get('status') != 'active'}
     undecided_base_events = {}
+    undecided_base_proofs = {}
     decided_base_meta = {}
     for eid, ev in base_events.items():
         if eid in decisions:
@@ -633,9 +648,16 @@ def _build_base_meta(base_stamp, cards, decisions, base_events):
             decided_base_meta[eid] = row
         else:
             undecided_base_events[eid] = ev
+            if proofs is not None and eid in proofs:
+                undecided_base_proofs[eid] = proofs[eid]
     return {
-        'version': 1,
+        'version': _BASE_META_VERSION,
+        'schema_version': search.SCHEMA_VERSION,
         'base_stamp': base_stamp,
+        'main_oid': heads.get('main'),
+        'heads': dict(heads),
+        'aliases_digest': digest(aliases),
+        'has_missing_groups': bool(has_missing_groups),
         'profile_ids': sorted(i for i, c in cards.items() if c['category'] == '01'),
         'profile_subject_hashes': sorted(
             digest([c['scope'], c['subject'].casefold()])
@@ -647,6 +669,9 @@ def _build_base_meta(base_stamp, cards, decisions, base_events):
             if c['category'] != '01' and c['subject'].casefold() != search._norm(c['subject'])
         ),
         'decision_ids': sorted(decisions),
+        'approved_decision_ids': sorted(approved_decisions),
+        'rejected_ids': sorted(rejected),
+        'retired_ids': sorted(retired),
         'denied': sorted(
             [x['scope'], x['subject'].casefold()]
             for x in decisions.values() if x['action'] == 'reject'
@@ -657,18 +682,144 @@ def _build_base_meta(base_stamp, cards, decisions, base_events):
             for src, c in current_sources.items()
         },
         'undecided_base_events': undecided_base_events,
+        'undecided_base_proofs': undecided_base_proofs,
         'decided_base_meta': decided_base_meta,
     }
 
 
-def _valid_base_meta(meta, base_stamp):
-    if not isinstance(meta, dict) or meta.get('version') != 1 or meta.get('base_stamp') != base_stamp:
+def _valid_base_meta(meta, base_stamp=None):
+    if not isinstance(meta, dict) or meta.get('version') != _BASE_META_VERSION:
+        return False
+    if base_stamp is not None and meta.get('base_stamp') != base_stamp:
+        return False
+    if (meta.get('schema_version') != search.SCHEMA_VERSION
+            or not isinstance(meta.get('base_stamp'), str)
+            or not isinstance(meta.get('main_oid'), str)
+            or not _OID40.fullmatch(meta['main_oid'])
+            or not isinstance(meta.get('aliases_digest'), str)
+            or not isinstance(meta.get('has_missing_groups'), bool)):
+        return False
+    heads = meta.get('heads')
+    if (not isinstance(heads, dict) or heads.get('main') != meta['main_oid']
+            or any(not isinstance(k, str) or not isinstance(v, str) or not _OID40.fullmatch(v)
+                   for k, v in heads.items())):
         return False
     list_keys = ('profile_ids', 'profile_subject_hashes', 'non_nfkc_subjects',
-                 'decision_ids', 'denied', 'derived_seeds')
-    dict_keys = ('source_cards', 'undecided_base_events', 'decided_base_meta')
+                 'decision_ids', 'approved_decision_ids', 'rejected_ids', 'retired_ids',
+                 'denied', 'derived_seeds')
+    dict_keys = ('source_cards', 'undecided_base_events', 'undecided_base_proofs',
+                 'decided_base_meta')
     return (all(isinstance(meta.get(k), list) for k in list_keys)
             and all(isinstance(meta.get(k), dict) for k in dict_keys))
+
+
+def _project_card(card, aliases):
+    if card['scope'] == 'global' and card['subject'] in aliases:
+        extra = aliases[card['subject']]
+        if (not isinstance(extra, list) or len(extra) > 24 or
+                any(not isinstance(t, str) or not 0 < len(t) <= 64 for t in extra)):
+            raise ValueError('Invalid search aliases')
+        return dict(card, tags=card.get('tags', []) + [safe(t) for t in extra])
+    return card
+
+
+def _compute_pending_from_meta(conn, base_meta, queue_raw, *,
+                               added_cards=None, removed_ids=None, approved_keys=None):
+    undecided_base = base_meta['undecided_base_events']
+    decided_base = base_meta['decided_base_meta']
+    decision_ids = set(base_meta['decision_ids'])
+    profile_ids = set(base_meta['profile_ids'])
+    profile_subject_hashes = set(base_meta['profile_subject_hashes'])
+    non_nfkc_subjects = {(s, subj) for s, subj in base_meta['non_nfkc_subjects']}
+    denied = {(s, subj) for s, subj in base_meta['denied']}
+    source_cards = base_meta['source_cards']
+    added = added_cards or {}
+    removed = removed_ids or set()
+    exclude_from_db = removed | set(added)
+    added_subjects = {(c['scope'], c['subject'].casefold()) for c in added.values()}
+
+    local_events = {}
+    for _, raw in queue_raw:
+        e = json.loads(raw.decode('utf-8'))
+        eid = e['id']
+        if eid in undecided_base:
+            if undecided_base[eid] != e:
+                raise ValueError('Conflicting local proposal')
+        elif eid in decided_base:
+            if digest(e) != decided_base[eid][0]:
+                raise ValueError('Conflicting local proposal')
+        elif local_events.setdefault(eid, e) != e:
+            raise ValueError('Conflicting local proposal')
+
+    all_undecided = dict(undecided_base)
+    all_undecided.update(local_events)
+
+    derived = set(base_meta['derived_seeds'])
+    decided_edges = [(eid, row[3]) for eid, row in decided_base.items() if len(row) > 3]
+    while True:
+        extra = {x['id'] for x in all_undecided.values()
+                 if derived.intersection(x.get('derived_from', ()))}
+        extra.update(eid for eid, refs in decided_edges if derived.intersection(refs))
+        if not extra - derived:
+            break
+        derived.update(extra)
+
+    def event_info(ref):
+        if ref in all_undecided:
+            ev = all_undecided[ref]
+            return ev.get('scope'), ev.get('kind')
+        if ref in decided_base:
+            row = decided_base[ref]
+            return row[1], row[2]
+        return None
+
+    pending = {}
+    for i, e in all_undecided.items():
+        if e.get('kind') != 'milestone' or i in decision_ids:
+            continue
+        check(e)
+        key = (e['scope'], e['subject'].casefold())
+        tid = e.get('target')
+        target = None
+        if tid:
+            if tid in profile_ids:
+                target = {'category': '01'}
+            elif tid in added:
+                target = added[tid]
+            elif tid not in removed:
+                target = search.approved_card(conn, tid)
+        reason = None
+        if i in derived or key in denied:
+            reason = 'retired source or disputed topic'
+        elif any((info := event_info(ref)) is None or info[0] != e['scope'] or info[1] != 'milestone'
+                 for ref in e.get('derived_from', ())):
+            reason = 'missing source'
+        elif tid and (not target or target['category'] == '01' or target['scope'] != e['scope']
+                      or target['revision'] != e['base'] or target['status'] != 'active'):
+            reason = 'stale target'
+        if not reason:
+            refs = list(e.get('depends_on', []))
+            for ref in e.get('derived_from', ()):
+                parent = source_cards.get(ref)
+                if parent:
+                    refs.append(parent[0] + '@' + str(parent[1]))
+            has_subject = (
+                key in added_subjects
+                or digest([key[0], key[1]]) in profile_subject_hashes
+                or key in non_nfkc_subjects
+                or search.approved_subject_exists(
+                    conn, e['scope'], e['subject'], exclude_ids=exclude_from_db)
+            )
+            pending[i] = dict(e, depends_on=refs, pending=True, revision=1, status='active',
+                              conflict=bool(tid or has_subject))
+
+    for pid in pending:
+        if (pid in profile_ids
+                or (approved_keys is not None and pid in approved_keys)
+                or pid in added
+                or (pid not in removed and search.approved_card(conn, pid) is not None)):
+            raise ValueError('Proposal collision with official card')
+    return pending
 
 
 def _try_queue_sync(db, marker, hashes_file, base_file, base_stamp, stamp, old, queue_raw):
@@ -692,15 +843,6 @@ def _try_queue_sync(db, marker, hashes_file, base_file, base_stamp, stamp, old, 
     if not _valid_base_meta(base_meta, base_stamp):
         return None, True
 
-    undecided_base = base_meta['undecided_base_events']
-    decided_base = base_meta['decided_base_meta']
-    decision_ids = set(base_meta['decision_ids'])
-    profile_ids = set(base_meta['profile_ids'])
-    profile_subject_hashes = set(base_meta['profile_subject_hashes'])
-    non_nfkc_subjects = {(s, subj) for s, subj in base_meta['non_nfkc_subjects']}
-    denied = {(s, subj) for s, subj in base_meta['denied']}
-    source_cards = base_meta['source_cards']
-
     try:
         with search.open_reader(db) as conn:
             approved_count, existing_pending = search.index_summary(conn)
@@ -709,84 +851,11 @@ def _try_queue_sync(db, marker, hashes_file, base_file, base_stamp, stamp, old, 
                     or len(before) != approved_count + len(existing_pending)
                     or not existing_pending <= before.keys()):
                 return None, True
-
-            local_events = {}
-            for _, raw in queue_raw:
-                e = json.loads(raw.decode('utf-8'))
-                eid = e['id']
-                if eid in undecided_base:
-                    if undecided_base[eid] != e:
-                        raise ValueError('Conflicting local proposal')
-                elif eid in decided_base:
-                    if digest(e) != decided_base[eid][0]:
-                        raise ValueError('Conflicting local proposal')
-                elif local_events.setdefault(eid, e) != e:
-                    raise ValueError('Conflicting local proposal')
-
-            all_undecided = dict(undecided_base)
-            all_undecided.update(local_events)
-
-            derived = set(base_meta['derived_seeds'])
-            decided_edges = [(eid, row[3]) for eid, row in decided_base.items() if len(row) > 3]
-            while True:
-                extra = {x['id'] for x in all_undecided.values()
-                         if derived.intersection(x.get('derived_from', ()))}
-                extra.update(eid for eid, refs in decided_edges if derived.intersection(refs))
-                if not extra - derived:
-                    break
-                derived.update(extra)
-
-            def event_info(ref):
-                if ref in all_undecided:
-                    ev = all_undecided[ref]
-                    return ev.get('scope'), ev.get('kind')
-                if ref in decided_base:
-                    row = decided_base[ref]
-                    return row[1], row[2]
-                return None
-
-            pending = {}
-            for i, e in all_undecided.items():
-                if e.get('kind') != 'milestone' or i in decision_ids:
-                    continue
-                check(e)
-                key = (e['scope'], e['subject'].casefold())
-                tid = e.get('target')
-                target = None
-                if tid:
-                    target = {'category': '01'} if tid in profile_ids else search.approved_card(conn, tid)
-                reason = None
-                if i in derived or key in denied:
-                    reason = 'retired source or disputed topic'
-                elif any((info := event_info(ref)) is None or info[0] != e['scope'] or info[1] != 'milestone'
-                         for ref in e.get('derived_from', ())):
-                    reason = 'missing source'
-                elif tid and (not target or target['category'] == '01' or target['scope'] != e['scope']
-                              or target['revision'] != e['base'] or target['status'] != 'active'):
-                    reason = 'stale target'
-                if not reason:
-                    refs = list(e.get('depends_on', []))
-                    for ref in e.get('derived_from', ()):
-                        parent = source_cards.get(ref)
-                        if parent:
-                            refs.append(parent[0] + '@' + str(parent[1]))
-                    has_subject = (
-                        digest([key[0], key[1]]) in profile_subject_hashes
-                        or key in non_nfkc_subjects
-                        or search.approved_subject_exists(conn, e['scope'], e['subject'])
-                    )
-                    pending[i] = dict(e, depends_on=refs, pending=True, revision=1, status='active',
-                                      conflict=bool(tid or has_subject))
-
-            for pid in pending:
-                if pid in profile_ids or search.approved_card(conn, pid) is not None:
-                    raise ValueError('Proposal collision with official card')
+            approved_hash_keys = before.keys() - existing_pending
+            pending = _compute_pending_from_meta(
+                conn, base_meta, queue_raw, approved_keys=approved_hash_keys)
     except sqlite3.DatabaseError:
         return None, True
-
-    approved_hash_keys = before.keys() - existing_pending
-    if set(pending).intersection(approved_hash_keys):
-        raise ValueError('Proposal collision with official card')
 
     new_pending_hashes = {i: digest(c) for i, c in pending.items()}
     to_upsert = [c for i, c in pending.items() if new_pending_hashes[i] != before.get(i)]
@@ -809,16 +878,344 @@ def _try_queue_sync(db, marker, hashes_file, base_file, base_stamp, stamp, old, 
     return db, False
 
 
+def _safe_brain_file(brain: Path, rel_path: str) -> Path | None:
+    cur = brain
+    for part in rel_path.split('/'):
+        cur = cur / part
+        if cur.is_symlink():
+            return None
+    if not cur.is_file():
+        return None
+    return cur
+
+
+def _try_main_incremental_sync(home, db, marker, hashes_file, base_file,
+                               base_stamp, stamp, old, queue_raw, aliases,
+                               state, heads, *, ctx=None):
+    """Incrementally update search index when main advances with bounded Brain card changes.
+
+    Unconditionally returns (None, False) or (None, True) to fall back to full rebuild on any
+    non-card metadata change, unknown/non-ancestor OID, threshold breach, or inconsistency.
+    """
+    if not db.exists() or not old or old.get('base_stamp') == base_stamp:
+        return None, False
+    old_pending = old.get('pending_ids')
+    old_approved_count = old.get('approved_count')
+    if not isinstance(old_pending, list) or type(old_approved_count) is not int:
+        return None, False
+    if not search.compatible(db):
+        return None, True
+    before = _read_dict_cache(hashes_file, None)
+    if before is None:
+        return None, True
+    base_meta = _read_dict_cache(base_file, None)
+    if not _valid_base_meta(base_meta, old.get('base_stamp')):
+        return None, False
+    if base_meta['has_missing_groups'] or base_meta['aliases_digest'] != digest(aliases):
+        return None, False
+
+    old_heads = base_meta['heads']
+    old_main = old_heads.get('main')
+    new_main = heads.get('main')
+    if (not isinstance(old_main, str) or not isinstance(new_main, str)
+            or old_main == new_main
+            or not _OID40.fullmatch(old_main) or not _OID40.fullmatch(new_main)):
+        return None, False
+
+    # Any deleted branch falls back to full rebuild.
+    if set(old_heads) - set(heads):
+        return None, False
+    changed_branches = [b for b in heads if b != 'main' and heads.get(b) != old_heads.get(b)]
+    if len(changed_branches) > _AGENT_INC_MAX_BRANCHES:
+        return None, False
+
+    main_diff = vcs.changed_paths(home, old_main, new_main, max_changes=_MAIN_INC_MAX_CHANGES)
+    if not main_diff:
+        return None, False
+
+    review_adds: list[str] = []
+    card_changes: list[tuple[str, str, str]] = []
+    for status, rel in main_diff:
+        parts = rel.split('/')
+        if len(parts) < 2 or '.git' in parts or parts[0] not in TOPICS or not rel.endswith('.md'):
+            return None, False
+        if len(parts) == 3 and (parts[0] + '/' + parts[1]) == REVIEWS:
+            if status != 'A':
+                return None, False
+            review_adds.append(rel)
+        elif '__' in parts[-1] and parts[0] != '99_系统':
+            card_changes.append((status, rel, parts[0]))
+        else:
+            return None, False
+
+    if not card_changes and not review_adds:
+        return None, False
+
+    # Validate and load any incremental append-only agent branch proposals (e.g. flush before approve).
+    added_envelopes: dict[str, tuple[dict, str]] = {}
+    if changed_branches:
+        valid_ctx = ctx is not None and ctx.get('home') == Path(home).resolve()
+        trust = (ctx['trust'] if valid_ctx and ctx.get('trust') is not None
+                 else vcs._trust(home, state=state))
+        if valid_ctx and ctx.get('trust') is None:
+            ctx['trust'] = trust
+        for branch in changed_branches:
+            m = vcs.BRANCH.fullmatch(branch)
+            if not m or branch != vcs._branch(trust, m[1]):
+                return None, False
+            tool = m[1]
+            prev_tip = old_heads.get(branch) or state['base']
+            new_tip = heads[branch]
+            vcs._check_branch(home, state, trust, tool, new_tip)
+            b_diff = vcs.changed_paths(home, prev_tip, new_tip, max_changes=_MAIN_INC_MAX_CHANGES)
+            if not b_diff or any(st != 'A' for st, _ in b_diff):
+                return None, False
+            blobs = vcs.read_blobs_at(home, new_tip, [rel for _, rel in b_diff])
+            if blobs is None:
+                return None, False
+            for _, rel in b_diff:
+                raw_bytes = blobs[rel]
+                try:
+                    text = raw_bytes.decode('utf-8')
+                    ev = json.loads(text)['payload']['event']
+                    eid = ev['id']
+                except (UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError):
+                    return None, False
+                if (eid in added_envelopes
+                        or eid in base_meta['undecided_base_events']
+                        or eid in base_meta['decided_base_meta']):
+                    return None, False
+                added_envelopes[eid] = (ev, hashlib.sha256(raw_bytes).hexdigest())
+
+    brain = home / 'Brain'
+    decision_ids = set(base_meta['decision_ids'])
+    new_decisions: dict[str, dict] = {}
+    for rel in review_adds:
+        p = _safe_brain_file(brain, rel)
+        if p is None:
+            return None, False
+        try:
+            data = json.loads(p.read_text().split('\n~~~json\n', 1)[1].split('\n~~~', 1)[0])
+            rows = data['events']
+            if not isinstance(rows, list):
+                return None, False
+        except (OSError, IndexError, KeyError, json.JSONDecodeError, UnicodeDecodeError):
+            return None, False
+        for row in rows:
+            if not isinstance(row, dict) or not isinstance(row.get('id'), str):
+                return None, False
+            eid = row['id']
+            if eid in decision_ids or eid in new_decisions:
+                return None, False
+            new_decisions[eid] = dict(row, group=p.stem)
+
+    undecided_base = dict(base_meta['undecided_base_events'])
+    undecided_proofs = dict(base_meta['undecided_base_proofs'])
+    decided_base = dict(base_meta['decided_base_meta'])
+    for eid, (ev, p_dig) in added_envelopes.items():
+        undecided_base[eid] = ev
+        undecided_proofs[eid] = p_dig
+
+    for eid, row in new_decisions.items():
+        if eid not in undecided_base:
+            return None, False
+        ev = undecided_base[eid]
+        if row.get('action') != 'reject':
+            p_dig = undecided_proofs.get(eid)
+            proof_obj = row.get('proof')
+            if (not isinstance(proof_obj, dict)
+                    or p_dig is None
+                    or digest(ev) != row.get('digest')
+                    or p_dig != proof_obj.get('digest')):
+                return None, False
+
+    old_rel_paths = [rel for st, rel, _ in card_changes if st in ('M', 'D')]
+    old_blobs = vcs.read_blobs_at(home, old_main, old_rel_paths) if old_rel_paths else {}
+    if old_blobs is None:
+        return None, False
+
+    removed_cards: dict[str, dict] = {}
+    for st, rel, _ in card_changes:
+        if st not in ('M', 'D'):
+            continue
+        try:
+            old_card = parse(old_blobs[rel].decode('utf-8'))
+            old_id = old_card['id']
+        except (UnicodeDecodeError, ValueError, KeyError, TypeError):
+            return None, False
+        if (old_id in removed_cards
+                or old_card.get('category') == '01'
+                or old_card['subject'].casefold() != search._norm(old_card['subject'])):
+            return None, False
+        removed_cards[old_id] = old_card
+
+    updated_decision_ids = decision_ids | set(new_decisions)
+    added_cards: dict[str, dict] = {}
+    for st, rel, top_dir in card_changes:
+        if st not in ('A', 'M'):
+            continue
+        p = _safe_brain_file(brain, rel)
+        if p is None:
+            return None, False
+        try:
+            card = parse(p.read_text())
+            check(card, identity=(top_dir == CATS['01']))
+        except (OSError, ValueError, KeyError, TypeError, UnicodeDecodeError):
+            return None, False
+        if (CATS.get(card['category']) != top_dir
+                or card['category'] == '01'
+                or card['id'] in added_cards
+                or card['subject'].casefold() != search._norm(card['subject'])):
+            return None, False
+        src = card.get('source_event')
+        if src and card['status'] == 'active' and src not in updated_decision_ids:
+            return None, False
+        added_cards[card['id']] = card
+
+    deleted_card_ids = set(removed_cards) - set(added_cards)
+    created_card_ids = set(added_cards) - set(removed_cards)
+
+    # Migrate newly decided base events and update decision/source/retired metadata.
+    for eid in new_decisions:
+        ev = undecided_base.pop(eid)
+        undecided_proofs.pop(eid, None)
+        drow = [digest(ev), ev.get('scope'), ev.get('kind')]
+        if ev.get('derived_from'):
+            drow.append(list(ev['derived_from']))
+        decided_base[eid] = drow
+
+    approved_decision_ids = set(base_meta['approved_decision_ids'])
+    rejected_ids = set(base_meta['rejected_ids'])
+    retired_ids = set(base_meta['retired_ids'])
+    denied = {(s, subj) for s, subj in base_meta['denied']}
+    source_cards = {src: list(pair) for src, pair in base_meta['source_cards'].items()}
+
+    for eid, row in new_decisions.items():
+        act = row.get('action')
+        if act == 'reject':
+            rejected_ids.add(eid)
+            denied.add((row['scope'], row['subject'].casefold()))
+        elif act == 'approve':
+            approved_decision_ids.add(eid)
+
+    for cid, old_card in removed_cards.items():
+        old_src = old_card.get('source_event')
+        new_card = added_cards.get(cid)
+        new_src = new_card.get('source_event') if new_card is not None else None
+        if old_src and (new_card is None or new_src != old_src):
+            prev_pair = source_cards.get(old_src)
+            if not prev_pair or prev_pair[0] != cid:
+                return None, False
+            source_cards.pop(old_src, None)
+            if old_src in approved_decision_ids:
+                retired_ids.add(old_src)
+
+    for cid, card in added_cards.items():
+        src = card.get('source_event')
+        if src:
+            prev_pair = source_cards.get(src)
+            if prev_pair and prev_pair[0] != cid:
+                return None, False
+            source_cards[src] = [cid, card['revision']]
+            if src in approved_decision_ids:
+                if card['status'] == 'active':
+                    retired_ids.discard(src)
+                else:
+                    retired_ids.add(src)
+
+    for eid, row in new_decisions.items():
+        if row.get('action') == 'approve':
+            pair = source_cards.get(eid)
+            if not pair or pair[0] not in added_cards:
+                return None, False
+            if added_cards[pair[0]]['status'] == 'active':
+                retired_ids.discard(eid)
+            else:
+                retired_ids.add(eid)
+
+    new_base_meta = {
+        'version': _BASE_META_VERSION,
+        'schema_version': search.SCHEMA_VERSION,
+        'base_stamp': base_stamp,
+        'main_oid': new_main,
+        'heads': dict(heads),
+        'aliases_digest': digest(aliases),
+        'has_missing_groups': False,
+        'profile_ids': list(base_meta['profile_ids']),
+        'profile_subject_hashes': list(base_meta['profile_subject_hashes']),
+        'non_nfkc_subjects': list(base_meta['non_nfkc_subjects']),
+        'decision_ids': sorted(updated_decision_ids),
+        'approved_decision_ids': sorted(approved_decision_ids),
+        'rejected_ids': sorted(rejected_ids),
+        'retired_ids': sorted(retired_ids),
+        'denied': sorted([s, subj] for s, subj in denied),
+        'derived_seeds': sorted(rejected_ids | retired_ids),
+        'source_cards': source_cards,
+        'undecided_base_events': undecided_base,
+        'undecided_base_proofs': undecided_proofs,
+        'decided_base_meta': decided_base,
+    }
+
+    projected_cards = {cid: _project_card(card, aliases) for cid, card in added_cards.items()}
+    profile_ids = set(base_meta['profile_ids'])
+
+    try:
+        with search.open_reader(db) as conn:
+            approved_count, existing_pending = search.index_summary(conn)
+            if (approved_count != old_approved_count
+                    or existing_pending != set(old_pending)
+                    or len(before) != approved_count + len(existing_pending)
+                    or not existing_pending <= before.keys()):
+                return None, True
+            old_approved_keys = before.keys() - existing_pending
+            for cid in created_card_ids:
+                if (cid in profile_ids or cid in old_approved_keys
+                        or search.approved_card(conn, cid) is not None):
+                    return None, False
+            for cid in removed_cards:
+                if cid not in old_approved_keys or search.approved_card(conn, cid) is None:
+                    return None, True
+            effective_approved_keys = (old_approved_keys - deleted_card_ids) | set(projected_cards)
+            pending = _compute_pending_from_meta(
+                conn,
+                new_base_meta,
+                queue_raw,
+                added_cards=projected_cards,
+                removed_ids=deleted_card_ids,
+                approved_keys=effective_approved_keys,
+            )
+    except sqlite3.DatabaseError:
+        return None, True
+
+    new_approved_hashes = {i: digest(c) for i, c in projected_cards.items()}
+    new_pending_hashes = {i: digest(c) for i, c in pending.items()}
+    to_upsert = [c for i, c in projected_cards.items() if new_approved_hashes[i] != before.get(i)]
+    to_upsert.extend(c for i, c in pending.items() if new_pending_hashes[i] != before.get(i))
+    to_remove = (deleted_card_ids | (existing_pending - set(pending))) - set(projected_cards) - set(pending)
+
+    marker.unlink(missing_ok=True)
+    try:
+        if to_upsert or to_remove:
+            search.update(db, to_upsert, to_remove)
+    except sqlite3.DatabaseError:
+        return None, True
+
+    hashes = dict(before)
+    for rid in to_remove:
+        hashes.pop(rid, None)
+    hashes.update(new_approved_hashes)
+    hashes.update(new_pending_hashes)
+    new_approved_count = approved_count + len(created_card_ids) - len(deleted_card_ids)
+    conflicts = [[c['scope'], c['id'], c['created_at']] for c in pending.values() if c['conflict']]
+    atomic(base_file, dump(new_base_meta))
+    atomic(hashes_file, dump(hashes))
+    atomic(marker, dump(dict(stamp=stamp, base_stamp=base_stamp, conflicts=conflicts,
+                             pending_ids=sorted(pending), approved_count=new_approved_count)))
+    return db, False
+
+
 def _project_docs(cards, aliases, pending):
-    docs = {i: c for i, c in cards.items() if c['category'] != '01'}
-    # Local vocabulary affects only approved global search projections, never source cards.
-    for i, card in docs.items():
-        if card['scope'] == 'global' and card['subject'] in aliases:
-            extra = aliases[card['subject']]
-            if (not isinstance(extra, list) or len(extra) > 24 or
-                    any(not isinstance(t, str) or not 0 < len(t) <= 64 for t in extra)):
-                raise ValueError('Invalid search aliases')
-            docs[i] = dict(card, tags=card.get('tags', []) + [safe(t) for t in extra])
+    docs = {i: _project_card(c, aliases) for i, c in cards.items() if c['category'] != '01'}
     docs.update(pending)
     return docs
 
@@ -827,7 +1224,7 @@ def database_if_ready(home, *, ctx=None, sync_queue=False):
     """Return the index path when up to date and schema-compatible, else None."""
     db = home / 'Workspace/search.sqlite'
     marker = home / 'Workspace/search.json'
-    _, _, base_stamp, stamp, queue_raw = _db_state(home, ctx=ctx)
+    _, aliases, base_stamp, stamp, queue_raw, state, heads = _db_state(home, ctx=ctx)
     old = _read_dict_cache(marker, {})
     if db.exists() and old.get('stamp') == stamp and search.compatible(db):
         return db
@@ -835,6 +1232,11 @@ def database_if_ready(home, *, ctx=None, sync_queue=False):
         hashes_file = home / 'Workspace/search.hashes'
         base_file = home / 'Workspace/search.base.json'
         synced, _ = _try_queue_sync(db, marker, hashes_file, base_file, base_stamp, stamp, old, queue_raw)
+        if synced is not None:
+            return synced
+        synced, _ = _try_main_incremental_sync(
+            home, db, marker, hashes_file, base_file,
+            base_stamp, stamp, old, queue_raw, aliases, state, heads, ctx=ctx)
         if synced is not None:
             return synced
     return None
@@ -846,7 +1248,7 @@ def database(home, force=False, *, ctx=None, snapshot=None):
     marker = home / 'Workspace/search.json'
     hashes_file = home / 'Workspace/search.hashes'
     base_file = home / 'Workspace/search.base.json'
-    _, aliases, base_stamp, stamp, queue_raw = _db_state(home, ctx=ctx)
+    _, aliases, base_stamp, stamp, queue_raw, state, heads = _db_state(home, ctx=ctx)
     old = _read_dict_cache(marker, {})
     if not force and db.exists() and old.get('stamp') == stamp and search.compatible(db):
         return db
@@ -858,16 +1260,29 @@ def database(home, force=False, *, ctx=None, snapshot=None):
             return synced
         if corrupt_fallback:
             must_rebuild = True
+        elif snapshot is None:
+            synced, corrupt_fallback = _try_main_incremental_sync(
+                home, db, marker, hashes_file, base_file,
+                base_stamp, stamp, old, queue_raw, aliases, state, heads, ctx=ctx)
+            if synced is not None:
+                return synced
+            if corrupt_fallback:
+                must_rebuild = True
     base_events = None
+    base_proofs = None
+    has_missing_groups = False
     if snapshot is not None:
         cards, _, decisions, events, pending, _ = snapshot
         valid_ctx = ctx is not None and ctx.get('home') == Path(home).resolve()
         if valid_ctx and '_base_events' in ctx:
             base_events = ctx['_base_events']
+            base_proofs = ctx.get('_base_proofs')
+            has_missing_groups = bool(ctx.get('_has_missing_groups', False))
         elif not queue_raw:
             base_events = events
     else:
-        cards, _, decisions, base_events = _base_snapshot(home, _verified=True, ctx=ctx)
+        cards, _, decisions, base_events, base_proofs, has_missing_groups = _base_snapshot_detail(
+            home, _verified=True, ctx=ctx)
         _, pending, _ = _merge_queue(home, cards, decisions, base_events)
     docs = _project_docs(cards, aliases, pending)
     hashes = {i: digest(c) for i, c in docs.items()}
@@ -884,7 +1299,10 @@ def database(home, force=False, *, ctx=None, snapshot=None):
     conflicts = [[c['scope'], c['id'], c['created_at']] for c in pending.values() if c['conflict']]
     approved_count = len(docs) - len(pending)
     if base_events is not None:
-        atomic(base_file, dump(_build_base_meta(base_stamp, cards, decisions, base_events)))
+        atomic(base_file, dump(_build_base_meta(
+            base_stamp, cards, decisions, base_events,
+            heads=heads, aliases=aliases, proofs=base_proofs,
+            has_missing_groups=has_missing_groups)))
     else:
         base_file.unlink(missing_ok=True)
     atomic(hashes_file, dump(hashes))
@@ -900,7 +1318,7 @@ def refresh_database_unlocked(home):
     hashes_file = home / 'Workspace/search.hashes'
     base_file = home / 'Workspace/search.base.json'
     with locked(home):
-        vcs_stamp, aliases, base_stamp, stamp, queue_raw = _db_state(home)
+        vcs_stamp, aliases, base_stamp, stamp, queue_raw, state, heads = _db_state(home)
         old = _read_dict_cache(marker, {})
         if db.exists() and old.get('stamp') == stamp and search.compatible(db):
             return db
@@ -908,13 +1326,19 @@ def refresh_database_unlocked(home):
             db, marker, hashes_file, base_file, base_stamp, stamp, old, queue_raw)
         if synced is not None:
             return synced
+        if not corrupt_fallback:
+            synced, corrupt_fallback = _try_main_incremental_sync(
+                home, db, marker, hashes_file, base_file,
+                base_stamp, stamp, old, queue_raw, aliases, state, heads)
+            if synced is not None:
+                return synced
         before = _read_dict_cache(hashes_file, {})
         need_rebuild = corrupt_fallback or not db.exists() or not before or not search.compatible(db)
 
     with tempfile.TemporaryDirectory(dir=home / 'Workspace') as tmp:
         staged = Path(tmp) / 'index'
         try:
-            cards, _, decisions, base_events = _base_snapshot(home)
+            cards, _, decisions, base_events, base_proofs, has_missing_groups = _base_snapshot_detail(home)
             _, pending, _ = _merge_queue(home, cards, decisions, base_events)
             docs = _project_docs(cards, aliases, pending)
             hashes = {i: digest(c) for i, c in docs.items()}
@@ -925,7 +1349,7 @@ def refresh_database_unlocked(home):
                 return database(home)
 
         with locked(home):
-            vcs_stamp_now, aliases_now, base_stamp_now, stamp_now, _ = _db_state(home)
+            vcs_stamp_now, aliases_now, base_stamp_now, stamp_now, _, _, heads_now = _db_state(home)
             old = _read_dict_cache(marker, {})
             if db.exists() and old.get('stamp') == stamp_now and search.compatible(db):
                 return db
@@ -958,7 +1382,10 @@ def refresh_database_unlocked(home):
                 except sqlite3.DatabaseError:
                     search.rebuild(db, docs.values())
             approved_count = len(docs) - len(pending)
-            atomic(base_file, dump(_build_base_meta(base_stamp_now, cards, decisions, base_events)))
+            atomic(base_file, dump(_build_base_meta(
+                base_stamp_now, cards, decisions, base_events,
+                heads=heads_now, aliases=aliases_now, proofs=base_proofs,
+                has_missing_groups=has_missing_groups)))
             atomic(hashes_file, dump(hashes))
             atomic(marker, dump(dict(stamp=stamp_now, base_stamp=base_stamp_now, conflicts=conflicts,
                                      pending_ids=sorted(pending), approved_count=approved_count)))

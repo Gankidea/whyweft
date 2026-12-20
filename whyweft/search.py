@@ -293,14 +293,19 @@ def approved_card(conn, card_id):
     return json.loads(row[0]) if row else None
 
 
-def approved_subject_exists(conn, scope, subject):
+def approved_subject_exists(conn, scope, subject, *, exclude_ids=None):
     """Return True if any approved card in scope has matching casefolded subject."""
     folded = subject.casefold()
     rows = conn.execute(
-        "SELECT data FROM cards WHERE scope=? AND pending=0 AND subject=?",
+        "SELECT id, data FROM cards WHERE scope=? AND pending=0 AND subject=?",
         (scope, _norm(subject)),
     )
-    return any(json.loads(row[0])["subject"].casefold() == folded for row in rows)
+    if exclude_ids:
+        return any(
+            row[0] not in exclude_ids and json.loads(row[1])["subject"].casefold() == folded
+            for row in rows
+        )
+    return any(json.loads(row[1])["subject"].casefold() == folded for row in rows)
 
 
 def index_summary(conn):

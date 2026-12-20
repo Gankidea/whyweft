@@ -31,11 +31,11 @@
 |---|---|
 | `whyweft/__init__.py` | 定义软件版本号 `__version__ = '1.5.0'` |
 | `whyweft/__main__.py` | 所有者 CLI 入口与全局文件锁串行控制 |
-| `whyweft/layout.py` | 目录结构、分类定义 `CATS`、协议文本 `ROUTE`/`PROTOCOL` 与初始化 |
+| `whyweft/layout.py` | 目录结构、分类定义 `CATS`、协议文本 `ROUTE`/`PROTOCOL`、初始化与无符号链接追踪的 `0700` 目录权限硬加固 `ensure_private_dir` |
 | `whyweft/common.py` | 原子写入（含目录 `fsync`）、文件锁、容错缓存读取、JSON 序列化、预编译 `slug` 与敏感/控制字符过滤 |
-| `whyweft/vcs.py` | 私有 Git 分支管理、Ed25519 签名验证、不可变 `main` OID 信任缓存、单次 `status --porcelain=v2`/`rev-parse` 合并校验、`checked.json` 损坏自愈与写事务回滚异常保护 |
-| `whyweft/store.py` | 卡片解析与校验、`submit` 队列、审核决议、撤回/恢复、版本依赖传播、冲突/隔离提案诊断 `explain_proposal`/`review_items`、仅队列变化增量同步（跳过 `Brain/` 全扫）与索引元数据损坏自愈 |
-| `whyweft/search.py` | SQLite FTS5 trigram + 中文二元批量构建、单会话复用 `open_reader`、`busy_timeout`、完整性检查 `integrity_ok`、已审索引查询辅助与有效引用去重 |
+| `whyweft/vcs.py` | 私有 Git 分支管理、Ed25519 签名验证、不可变 `main` OID 信任缓存、单次 `status --porcelain=v2`/`rev-parse` 合并校验、`changed_paths`/`read_blobs_at` 安全增量查询、`checked.json` 损坏自愈与写事务回滚异常保护 |
+| `whyweft/store.py` | 卡片解析与校验、`submit` 队列、审核决议、撤回/恢复、版本依赖传播、冲突/隔离提案诊断 `explain_proposal`/`review_items`、队列增量与 `main` 推进 `git diff-tree` 增量索引同步（跳过 `Brain/` 全扫）及异常无条件回退自愈 |
+| `whyweft/search.py` | SQLite FTS5 trigram + 中文二元批量构建、单会话复用 `open_reader`、`busy_timeout`、完整性检查 `integrity_ok`、支持叠加排除的已审索引查询辅助与有效引用去重 |
 | `whyweft/api.py` | 面向助手的受限投影视图（`open`/`search`/`read`/`submit`/`mark`/`suggest`），支持请求级校验上下文透传、单读连接复用与索引页损坏自动重建自愈 |
 | `whyweft/bridge.py` | 本机 Unix 套接字代理（有界并发工作线程 + 锁外单飞重建 + 请求级上下文与队列增量快路径 + `SIGTERM`/`SIGINT` 优雅排空与安全套接字清理 + `_line` 整包截止时间防 Slowloris + `listen(64)` 与瞬时 `accept` 容错）、目录范围解析 `_resolve_scope`、MCP stdio 服务端（支持 `params`/`arguments` 为 `null` 与超长帧分块排空恢复）与 `check` 自检 |
 | `whyweft/weave.py` | `first-weave` 首次历史导入、敏感/身份正则拦截、同源去重与冲突检测 |
@@ -43,7 +43,7 @@
 | `whyweft/doctor.py` | 严格只读所有者全链路体检 `ww doctor`（工具链、目录权限/符号链接、Git 完整性与残留锁、24h 同步窗口余量、SQLite schema/`quick_check`、零泄露授权/项目统计、代理套接字探活与宿主漂移只读摘要） |
 | `whyweft/hosts.py` | 单源宿主指令块同步、六宿主（含 `gemini` CLI）JSON MCP 注册升级、`--dry-run` 只读预检、路径漂移诊断（`--refresh-mcp` 显式刷新）及 Codex TOML 只读体检 |
 | `whyweft/receipts.py` | 手机/外部审核桥批处理核心 `process(home, root, approve=None, reject=None)`（坏入箱文件隔离、回调异常路径下已签前缀回执与队列落盘保护）、逐项状态核验（批量复用索引句柄）与受保护 `review-bridge` CLI |
-| `tests/` | 11 个单元测试模块（`test_bridge`、`test_doctor`、`test_end_to_end`、`test_hosts`、`test_maintenance`、`test_receipts`、`test_retrieval_budget`、`test_search`、`test_v13`、`test_vcs`、`test_weave`），`handoff` 当前共 131 项测试（`v1.5.0` 基线 83 项） |
+| `tests/` | 11 个单元测试模块（`test_bridge`、`test_doctor`、`test_end_to_end`、`test_hosts`、`test_maintenance`、`test_receipts`、`test_retrieval_budget`、`test_search`、`test_v13`、`test_vcs`、`test_weave`），`handoff` 当前共 135 项测试（`v1.5.0` 基线 83 项） |
 
 ---
 
@@ -144,7 +144,7 @@
   - 若本人选定开源协议，新增 `LICENSE`、更新 `.gitignore` 白名单及 `README.md`；
   - 若本人授权，补充仅跑合成测试与 `demo.py` 的离线 CI 配置。
 
-### 7.3 持续深度迭代路线图（Batch E1–E4，稳定性 / 性能 / 功能全面升级）
+### 7.3 持续深度迭代路线图（Batch E1–E5，稳定性 / 性能 / 安全 / 诊断全面升级）
 
 - **Batch E1：核心索引构建与扫描加速 + 原子持久性及 SQLite 损坏自愈 — 已在 `handoff` 完成**
   - **涉及模块**：`whyweft/common.py`、`whyweft/search.py`、`whyweft/store.py`、`whyweft/api.py`、`whyweft/receipts.py`、`tests/test_search.py`；
@@ -188,6 +188,30 @@
   - **全隔离回归实测**：
     - 新增 10 项全隔离单测（`test_doctor` +8、`test_maintenance` +1、`test_end_to_end` +1），均使用独立临时 `HOME` 与临时库，覆盖零敏感泄露、只读不改盘、24h 窗口、残留锁、损坏 SQLite、socket 探活、合法/篡改/错密钥/坏 bundle 备份验真无明文残留及 `review --explain` 全场景；
     - `python3 -B -m whyweft --version` → `whyweft 1.5.0`；`python3 -B demo.py` → 6/6 步通过；`python3 -B -m unittest -v` → **131 项全通过（`Ran 131 tests in 140.183s`, `OK`），0 跳过**。
+- **Batch E5（收官批）：`main` 推进 `git diff-tree` 增量索引更新 + `layout.py` 敏感目录 `0700` 硬加固 — 已在 `handoff` 完成**
+  - **涉及模块**：`whyweft/vcs.py`、`whyweft/store.py`、`whyweft/search.py`、`whyweft/layout.py`、`tests/test_search.py`、`tests/test_vcs.py`、`HANDOFF.md`；
+  - **改造落地**：
+    - `vcs.py`：新增 `changed_paths(home, old_oid, new_oid, max_changes=64)`（严格校验 40-hex OID 与祖先关系，使用 `git diff-tree --no-commit-id --name-status -r --no-renames -z`，拒绝 rename/copy/非 `A/M/D`/超阈值/异常并统一返回 `None` 触发全量回退）与 `read_blobs_at(home, oid, rel_paths)`（单次 `cat-file --batch` 字节长度精准批量读取旧版本卡片）；
+    - `store.py` + `search.py`：升级 `search.base.json` 至 `v2`（记录 `main_oid`、`heads`、`aliases_digest`、`approved_decision_ids`/`rejected_ids`/`retired_ids`、`undecided_base_proofs` 与 `has_missing_groups`），抽出共享 `_compute_pending_from_meta`（支持只读连接叠加增量卡片与 `search.approved_subject_exists(..., exclude_ids=...)`），落地 `_try_main_incremental_sync` 并接入 `database_if_ready`/`database`/`refresh_database_unlocked`：单卡 `create`/`edit`（含改名改分类迁移）/`approve`（含 `agent/*` 同步追加）/`reject`/`withdraw`/`restore` 均跳过 `Brain/` 全扫，精确同步 SQLite 卡片/FTS5/冲突标志/`depends_on` 依赖链可见性与派生提案 `held ↔ pending` 传播；凡遇非卡片元文件（如信任清单 `devices.json`）、别名变更、`01` 身份卡、`old_oid` 无效/非祖先、超阈值变更或 `sqlite3.DatabaseError` 均无条件安全回退全量重建，确保与全量重建逐字段 100% 等价；
+    - `layout.py`（及 `vcs.py` 初始化目录）：新增基于 `O_NOFOLLOW | O_DIRECTORY` + `os.fchmod(..., 0o700)` 的 `ensure_private_dir()`，在 `local()` 与 `initialize()` 中逐层加固 `home`、`Brain`、`Workspace`、`Private` 及全部敏感子目录权限至 `0o700`（宽 `umask 0o022` 下亦生效，绝不追踪或修改符号链接）；
+  - **隔离前后量化对比（纯合成库，种子 `20261213`，单卡变更推进 `main` 后首次 `api.call` 延迟）**：
+    - 2,000 卡（7 轮）：
+      - `edit` 后首次 `search`：P50 `328.20 → 103.90 ms`（**-68.3%，3.2x**），P95 `344.33 → 117.20 ms`，P99 `346.56 → 119.41 ms`；
+      - `edit` 后首次 `open`：P50 `334.31 → 107.40 ms`（**-67.9%，3.1x**），P95 `341.23 → 118.49 ms`，P99 `343.06 → 121.19 ms`；
+      - `approve` 后首次 `search`：P50 `339.81 → 134.30 ms`（**-60.5%，2.5x**），P95 `356.86 → 160.14 ms`，P99 `360.81 → 168.54 ms`；
+      - `approve` 后首次 `open`：P50 `335.59 → 134.69 ms`（**-59.9%，2.5x**），P95 `340.02 → 177.14 ms`，P99 `340.58 → 178.13 ms`；
+    - 10,000 卡（5 轮）：
+      - `edit` 后首次 `search`：P50 `1324.63 → 142.10 ms`（**-89.3%，9.3x**），P95 `1340.51 → 157.15 ms`，P99 `1341.80 → 160.03 ms`；
+      - `edit` 后首次 `open`：P50 `1328.88 → 145.90 ms`（**-89.0%，9.1x**），P95 `1348.06 → 163.92 ms`，P99 `1350.10 → 166.14 ms`；
+      - `approve` 后首次 `search`：P50 `1323.26 → 173.83 ms`（**-86.9%，7.6x**），P95 `1364.16 → 175.82 ms`，P99 `1370.20 → 176.04 ms`；
+      - `approve` 后首次 `open`：P50 `1334.93 → 174.75 ms`（**-86.9%，7.6x**），P95 `1353.39 → 179.94 ms`，P99 `1354.27 → 180.82 ms`；
+  - **全隔离回归实测**：
+    - 新增 4 项确定性隔离单测（`test_search` +2、`test_vcs` +2），覆盖 `create`/`edit`/`approve`/`reject`/`withdraw`/`restore` 逐字段等价、依赖链与派生提案传播、非卡片/信任清单/无效 OID/超阈值/SQLite 错误全回退、`changed_paths`/`read_blobs_at` 边界，以及 `umask 0o022` 下 `layout.local()`/`initialize()` `0700` 硬加固与符号链接零篡改防护；
+    - `python3 -B -m whyweft --version` → `whyweft 1.5.0`；`python3 -B demo.py` → 6/6 步通过；`python3 -B -m unittest -v` → **135 项全通过（`Ran 135 tests in 159.347s`, `OK`），0 跳过**。
+- **E1–E5 整轮持续迭代总成果汇总（`handoff` 相对 `v1.5.0` 基线）**：
+  - **性能跃升**：冷库建索引降 14%–27%（E1）；代理热读 Git 子进程减 67%–75%、延迟降 61%–66%（E2）；10k 卡队列变更首次查询由 `1.77s → 67ms`（26x，E2），10k 卡主线推进（`edit`/`approve`）首次查询由 `1.33s → 142–175ms`（7.6x–9.3x，E5），全链路读写全面告别 O(N) 磁盘扫描；
+  - **稳定性与安全加固**：原子写目录 `fsync` + SQLite 页损/元数据损坏全自动自愈（E1）；不可变 OID 信任缓存 + 写回滚异常保护（E2）；代理 Slowloris 整包超时防护、优雅停机归属套接字清理、MCP 畸形/超长帧恢复、审核桥坏入箱隔离与前缀回执落盘、备份失败诊断（E3）；无符号链接追踪的 `0700` 目录权限硬加固（E5）；
+  - **运维诊断与回归质量**：补齐严格只读全链路体检 `ww doctor`、离线备份验真 `ww verify-backup` 与冲突排障 `ww review --explain`（E4）；单元测试由 `v1.5.0` 的 **83 项** 扩展至 **135 项（+52 项）**，保持零外部 Python 依赖、全量 0 跳过通过。
 
 ---
 

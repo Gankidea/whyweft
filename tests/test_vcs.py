@@ -261,6 +261,99 @@ class TransportTest(unittest.TestCase):
                 vcs.commit(self.a, 'review')
         self.assertTrue(any('rollback failed: OSError' in note for note in getattr(cm.exception, '__notes__', ())))
 
+    def test_changed_paths_and_read_blobs_at_boundaries(self):
+        from whyweft import layout, store
+        h = self.root / 'inc_vault'
+        layout.initialize(h, self.owner, 'test')
+        oid0 = vcs.head(h)
+        self.assertEqual(vcs.changed_paths(h, oid0, oid0), [])
+
+        store.owner_change(h, 'create', 'card_a', dict(
+            scope='orders', subject='sub/a', title='Alpha',
+            body='line1\nline2 中文多行', category='02'))
+        oid1 = vcs.head(h)
+        diff1 = vcs.changed_paths(h, oid0, oid1)
+        self.assertIsNotNone(diff1)
+        self.assertTrue(any(st == 'A' and p.endswith('__card_a.md') for st, p in diff1))
+        self.assertTrue(any(st == 'A' and p.startswith('99_系统/审核记录/') for st, p in diff1))
+
+        # Rename/move (title + category change) splits cleanly into D + A under --no-renames.
+        store.owner_change(h, 'edit', 'card_a', dict(title='Beta', category='21', body='updated'))
+        oid2 = vcs.head(h)
+        diff2 = vcs.changed_paths(h, oid1, oid2)
+        self.assertIsNotNone(diff2)
+        d_paths = [p for st, p in diff2 if st == 'D' and p.endswith('__card_a.md')]
+        a_paths = [p for st, p in diff2 if st == 'A' and p.endswith('__card_a.md')]
+        self.assertEqual(len(d_paths), 1)
+        self.assertEqual(len(a_paths), 1)
+
+        # read_blobs_at reads multi-line UTF-8 blobs accurately and returns None on missing/invalid inputs.
+        blobs = vcs.read_blobs_at(h, oid1, d_paths)
+        self.assertIsNotNone(blobs)
+        self.assertIn('line1\nline2 中文多行', blobs[d_paths[0]].decode('utf-8'))
+        self.assertIsNone(vcs.read_blobs_at(h, oid1, ['no/such/file.md']))
+        self.assertIsNone(vcs.read_blobs_at(h, 'not-an-oid', d_paths))
+
+        # Invalid OIDs, non-ancestor reverse order, threshold overflow, and rename/copy codes return None.
+        self.assertIsNone(vcs.changed_paths(h, 'bad-oid', oid1))
+        self.assertIsNone(vcs.changed_paths(h, 'f' * 40, oid1))
+        self.assertIsNone(vcs.changed_paths(h, oid2, oid1))
+        self.assertIsNone(vcs.changed_paths(h, oid0, oid2, max_changes=1))
+        with patch.object(vcs, '_git', return_value='R100\0old.md\0new.md\0'):
+            with patch.object(vcs, '_ancestor', return_value=True):
+                self.assertIsNone(vcs.changed_paths(h, oid1, oid2))
+
+    def test_layout_local_hardens_0700_under_wide_umask_and_rejects_symlinks(self):
+        import stat
+        from whyweft import doctor, layout
+        prev_umask = os.umask(0o022)
+        try:
+            # 1. Pre-existing wide-permission home/Workspace + fresh Private dirs are all hardened to 0o700.
+            h1 = self.root / 'wide_local'
+            h1.mkdir(mode=0o755)
+            (h1 / 'Workspace').mkdir(mode=0o755)
+            layout.local(h1)
+            checked = [
+                h1,
+                h1 / '00_收件箱',
+                h1 / 'Backups',
+                h1 / 'Workspace',
+                h1 / 'Workspace/First-Weave',
+                h1 / 'Workspace/queue',
+                h1 / 'Workspace/身份建议',
+                h1 / 'Workspace/receipts',
+                h1 / 'Workspace/links',
+                h1 / 'Private',
+                *(h1 / 'Private' / d for d in layout.PRIVATE.split()),
+            ]
+            for d in checked:
+                info = d.lstat()
+                self.assertTrue(stat.S_ISDIR(info.st_mode), str(d))
+                self.assertEqual(stat.S_IMODE(info.st_mode), 0o700, str(d))
+
+            # 2. Programmatic initialize() under wide umask passes doctor directories check cleanly.
+            h2 = self.root / 'wide_init'
+            layout.initialize(h2, self.owner, 'wide')
+            for d in (h2, h2 / 'Brain', h2 / 'Workspace', h2 / 'Workspace/vcs', h2 / 'Private'):
+                self.assertEqual(stat.S_IMODE(d.lstat().st_mode), 0o700, str(d))
+            with patch.dict(os.environ, HOME=str(self.root)):
+                report = doctor.run(h2)
+            dir_check = next(item for item in report['checks'] if item['name'] == 'directories')
+            self.assertEqual(dir_check['status'], 'ok', dir_check)
+
+            # 3. Symlinked sensitive dir is rejected without modifying symlink target permissions.
+            outside = self.root / 'outside_target'
+            outside.mkdir(mode=0o755)
+            os.chmod(outside, 0o755)
+            h3 = self.root / 'sym_vault'
+            h3.mkdir(mode=0o700)
+            (h3 / 'Private').symlink_to(outside)
+            with self.assertRaisesRegex(ValueError, 'Unsafe local directory'):
+                layout.local(h3)
+            self.assertEqual(stat.S_IMODE(outside.lstat().st_mode), 0o755)
+        finally:
+            os.umask(prev_umask)
+
 class GithubGuard(unittest.TestCase):
     def test_visibility_and_pinned_id(self):
         url = 'https://github.com/example/test.git'

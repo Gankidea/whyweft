@@ -11,7 +11,7 @@ import unicodedata
 from pathlib import Path
 
 from .common import atomic, dump, read, read_cache, safe, slug
-from .layout import TOPICS, local
+from .layout import TOPICS, ensure_private_dir, local
 
 TRUST = '99_系统/设备授权/devices.json'
 ROOTS = set('AGENTS.md CLAUDE.md GEMINI.md README.md agent.md'.split())
@@ -51,6 +51,22 @@ def _run(args, data='', check=True, env=None):
     return proc.stdout.decode('utf8')
 
 
+def _run_bytes(args, data=b'', check=True, env=None):
+    try:
+        clean = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+        clean.update(GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull,
+                     GIT_NO_REPLACE_OBJECTS='1', GIT_TERMINAL_PROMPT='0', LC_ALL='C')
+        proc = subprocess.run(args, input=data, capture_output=True,
+                              env=clean | (env or {}), timeout=90)
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        raise ValueError('Git/SSH unavailable or timeout') from exc
+    if proc.returncode:
+        if not check and proc.returncode in (1, 128):
+            return None
+        raise ValueError('Git/SSH rejected operation: ' + str(args[0]) + ' check')
+    return proc.stdout
+
+
 def _brain(h):
     b = h / 'Brain'
     if b.is_symlink() or (b / '.git').is_symlink():
@@ -58,13 +74,21 @@ def _brain(h):
     return b
 
 
-def _git(h, *args, **kwargs):
+def _git_cmd(h, *args):
     b = _brain(h)
-    return _run(['git', '-C', str(b), '-c', 'core.hooksPath=/dev/null',
-                 '-c', 'core.precomposeunicode=true', '-c', 'gpg.format=ssh',
-                 '-c', 'user.name=Whyweft', '-c', 'user.email=owner@whyweft.local',
-                 '-c', 'fetch.fsckObjects=true', '-c', 'http.followRedirects=false',
-                 '-c', 'credential.https://github.com.helper=!gh auth git-credential', *args], **kwargs)
+    return ['git', '-C', str(b), '-c', 'core.hooksPath=/dev/null',
+            '-c', 'core.precomposeunicode=true', '-c', 'gpg.format=ssh',
+            '-c', 'user.name=Whyweft', '-c', 'user.email=owner@whyweft.local',
+            '-c', 'fetch.fsckObjects=true', '-c', 'http.followRedirects=false',
+            '-c', 'credential.https://github.com.helper=!gh auth git-credential', *args]
+
+
+def _git(h, *args, **kwargs):
+    return _run(_git_cmd(h, *args), **kwargs)
+
+
+def _git_bytes(h, *args, **kwargs):
+    return _run_bytes(_git_cmd(h, *args), **kwargs)
 
 
 def _state(h):
@@ -93,9 +117,15 @@ def _owner(h, key=None):
 
 
 def _device_key(h, name):
-    h.mkdir(mode=0o700, parents=True, exist_ok=True)
+    h = Path(h)
+    if h.is_symlink():
+        raise ValueError('Unsafe credentials directory')
+    if not h.exists():
+        h.mkdir(mode=0o700, parents=True, exist_ok=True)
+    ensure_private_dir(h)
     d = _dir(h)
-    d.mkdir(mode=0o700, parents=True, exist_ok=True)
+    ensure_private_dir(d.parent)
+    ensure_private_dir(d)
     key = d / 'device'
     slug(name)
     if key.is_symlink() or (d / 'device.pub').is_symlink():
@@ -112,7 +142,9 @@ def _repo(h):
     b = h / 'Brain'
     if (b / '.git').exists() or _dir(h).joinpath('state.json').exists():
         raise ValueError('Vault already initialized')
-    b.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if b.is_symlink():
+        raise ValueError('Unsafe repository path')
+    ensure_private_dir(b)
     _git(h, 'init', '-q', '-b', 'main', '--object-format=sha1')
 
 
@@ -274,6 +306,94 @@ def _heads(h, prefix='refs/heads/'):
 def stamp(home: Path, *, heads=None):
     all_heads = _heads(home) if heads is None else heads
     return hashlib.sha256(dump(all_heads).encode()).hexdigest()
+
+
+def changed_paths(home: Path, old_oid: str, new_oid: str, *, max_changes: int = 64):
+    """Return [(status, nfc_path), ...] between two ancestor-ordered 40-hex commits, or None to fallback."""
+    if (not isinstance(old_oid, str) or not isinstance(new_oid, str)
+            or not _OID40.fullmatch(old_oid) or not _OID40.fullmatch(new_oid)
+            or max_changes < 0):
+        return None
+    if old_oid == new_oid:
+        return []
+    try:
+        if not _ancestor(home, old_oid, new_oid):
+            return None
+        raw = _git(home, 'diff-tree', '--no-commit-id', '--name-status', '-r',
+                   '--no-renames', '-z', old_oid, new_oid, check=False)
+    except (ValueError, OSError):
+        return None
+    if raw is None:
+        return None
+    if not raw:
+        return []
+    tokens = raw.split('\0')
+    if tokens[-1] != '' or len(tokens) % 2 != 1:
+        return None
+    changes = []
+    for i in range(0, len(tokens) - 1, 2):
+        status = tokens[i]
+        rel = unicodedata.normalize('NFC', tokens[i + 1])
+        if status not in ('A', 'M', 'D') or not rel:
+            return None
+        parts = rel.split('/')
+        if any(not part or part in ('.', '..') or '\\' in part or '\n' in part or '\r' in part
+               for part in parts):
+            return None
+        changes.append((status, rel))
+        if len(changes) > max_changes:
+            return None
+    return changes
+
+
+def read_blobs_at(home: Path, oid: str, rel_paths):
+    """Batch-read bounded blob bytes at an exact 40-hex commit OID, or None on any mismatch."""
+    if not isinstance(oid, str) or not _OID40.fullmatch(oid):
+        return None
+    unique = []
+    seen = set()
+    for rel in rel_paths:
+        if (not isinstance(rel, str) or not rel
+                or any(ch in rel for ch in ('\n', '\r', '\0'))):
+            return None
+        if rel not in seen:
+            seen.add(rel)
+            unique.append(rel)
+    if not unique:
+        return {}
+    req = ''.join(f'{oid}:{rel}\n' for rel in unique).encode('utf-8')
+    try:
+        out = _git_bytes(home, 'cat-file', '--batch', data=req, check=False)
+    except (ValueError, OSError):
+        return None
+    if out is None:
+        return None
+    blobs = {}
+    pos = 0
+    total = len(out)
+    for rel in unique:
+        nl = out.find(b'\n', pos)
+        if nl == -1:
+            return None
+        try:
+            header = out[pos:nl].decode('utf-8')
+        except UnicodeDecodeError:
+            return None
+        parts = header.split()
+        if len(parts) != 3 or parts[1] != 'blob' or not parts[2].isdecimal():
+            return None
+        size = int(parts[2])
+        if size > MAX:
+            return None
+        start = nl + 1
+        end = start + size
+        if end >= total or out[end:end + 1] != b'\n':
+            return None
+        blobs[rel] = out[start:end]
+        pos = end + 1
+    if pos != total:
+        return None
+    return blobs
 
 
 def _active(trust, device, tool):

@@ -1,6 +1,7 @@
 """A small human-readable starting vault. Only Brain goes to Git."""
 import os
 from pathlib import Path
+import stat
 import tempfile
 
 from .common import atomic, slug
@@ -45,14 +46,46 @@ MCP 不可用须报告，仅用本工具的只读入口 check/open/search/read �
 ENTRY = '使用已授权的 Whyweft 接口。按 agent.md 路由，只检索当前项目，不遍历整个库。\n'
 
 
+def ensure_private_dir(path: Path):
+    """Ensure path is a real 0700 directory without ever following or chmodding symlinks."""
+    if path.is_symlink():
+        raise ValueError('Unsafe local directory')
+    if not path.exists():
+        path.mkdir(mode=0o700)
+    flags = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NOFOLLOW', 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise ValueError('Unsafe local directory') from exc
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISDIR(info.st_mode):
+            raise ValueError('Unsafe local directory')
+        if stat.S_IMODE(info.st_mode) != 0o700:
+            os.fchmod(fd, 0o700)
+    finally:
+        os.close(fd)
+
+
 def local(home):
+    home = Path(home)
+    if home.is_symlink():
+        raise ValueError('Unsafe local directory')
+    if not home.exists():
+        home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    ensure_private_dir(home)
+    home_resolved = home.resolve()
     for sub in ['00_收件箱', 'Workspace/First-Weave', 'Backups', 'Workspace/queue',
                 'Workspace/身份建议', 'Workspace/receipts', 'Workspace/links',
                 *('Private/' + d for d in PRIVATE.split())]:
-        path = home / sub
-        if path.is_symlink() or not path.resolve().is_relative_to(home.resolve()):
-            raise ValueError('Unsafe local directory')
-        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+        cur = home
+        for part in Path(sub).parts:
+            cur = cur / part
+            if cur.is_symlink():
+                raise ValueError('Unsafe local directory')
+            ensure_private_dir(cur)
+            if not cur.resolve().is_relative_to(home_resolved):
+                raise ValueError('Unsafe local directory')
     if not (home / 'README.md').exists():
         atomic(home / 'README.md', '# Whyweft\n仅 Brain 参与 Git。Private 不接入检索。'
                '同账号权限无法阻止其他进程读取，敏感内容请使用隔离账号和加密存储。\n')
@@ -60,14 +93,18 @@ def local(home):
 
 def initialize(home, key, device):
     from . import vcs
+    home = Path(home)
     slug(device)
+    if home.is_symlink():
+        raise ValueError('Unsafe local directory')
     if not key.is_file() or key.resolve().is_relative_to(home.resolve()):
         raise ValueError('Provide an existing owner key outside this vault')
     if home.exists() and any(home.iterdir()):
         raise ValueError('Initialize in an empty directory')
     vcs._pub(str(key) + '.pub')
-    home.mkdir(mode=0o700, parents=True, exist_ok=True)
-    os.chmod(home, 0o700)
+    if not home.exists():
+        home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    ensure_private_dir(home)
     with tempfile.TemporaryDirectory(dir=home) as folder:
         staging = Path(folder)
         _templates(staging)
@@ -80,6 +117,7 @@ def initialize(home, key, device):
 def _templates(home):
     local(home)
     brain = home / 'Brain'
+    ensure_private_dir(brain)
     for name in ['AGENTS.md', 'CLAUDE.md', 'GEMINI.md']:
         atomic(brain / name, ENTRY)
     atomic(brain / 'agent.md', ROUTE)
