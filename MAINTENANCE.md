@@ -1,5 +1,7 @@
 # 本人维护手册
 
+[回到 Whyweft](README.md) · [建库与审核](GETTING-STARTED.md) · [接入助手](AGENT-GUIDE.md) · [远端同步](SYNC.md) · [验收记录](VERIFICATION.md)
+
 下文用 `ww` 代表在 Whyweft 源码目录执行 `python3 -m whyweft --home "$VAULT"`。所有命令均在受保护的本人环境运行，只使用已初始化的库。不要向 Agent 暴露主目录或解密密钥。
 
 ## 对账与调度

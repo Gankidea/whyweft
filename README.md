@@ -2,75 +2,101 @@
 
 **换个助手，也知道当初为什么这么改。**
 
-Whyweft 把决定和依据保存在本机 Markdown 文件里。新助手能看到同一项目的新证据。你签名采纳后，正式决定才会更新。
+Whyweft 把跨 AI 助手共享的工程决策与依据保存为本机 Markdown 文件，由 Git 保留完整版本历史。AI 只能通过本机 Unix 套接字或 MCP 提交待审提案，必须经本人 SSH 密钥签署后才会更新正式记录。零 Python 第三方依赖，当前发布版为 `v1.6.0`（记忆协议 `1.4.1`）。
 
-[运行演示](#运行演示) · [建库](GETTING-STARTED.md) · [接入助手](AGENT-GUIDE.md) · [验收记录](VERIFICATION.md) · [v1.6.0](CHANGELOG.md)
+[运行演示](#运行演示) · [建库与审核](GETTING-STARTED.md) · [接入助手](AGENT-GUIDE.md) · [首次导入](IMPORT.md) · [远端同步](SYNC.md) · [维护与体检](MAINTENANCE.md) · [验收记录](VERIFICATION.md) · [v1.6.0](CHANGELOG.md)
 
 ## 运行演示
 
-订单系统开始支持分批付款。第二笔付款被当成重复回调，接手的助手会看到两条记录。
+订单系统开始支持分批付款，第二笔付款被当成重复回调。接手的助手通过 `open` 会同时看到正式决定与待审新证据：
 
 > **已审核**　按订单号去重，前提是每单只付款一次。
 >
 > **未核实**　分批付款用例 T24 失败。改按支付事件 ID 去重。
 
-在 macOS 终端运行以下命令。需要 Python 3.11+（SQLite 支持 FTS5 trigram）、支持 SSH 签名和 SHA-1 仓库的 Git，以及支持 `ssh-keygen -Y` 的 OpenSSH。无需安装 Python 第三方包。
+在 macOS 或类 Unix 终端运行以下命令。核心运行零 `pip` 依赖，需 Python 3.11+（SQLite 支持 FTS5 trigram）、支持 SSH 签名与 SHA-1 仓库的 Git，以及支持 `ssh-keygen -Y` 的 OpenSSH；加密备份与验真另需 OpenSSL 3+，GitHub 私有远端校验另需 `gh`。
 
 ```sh
-git clone https://github.com/\
-Gankidea/whyweft
+git clone https://github.com/Gankidea/whyweft.git
 cd whyweft
-python3 demo.py
+python3 -B -m whyweft --version
+python3 -B demo.py
 ```
 
-[演示](demo.py)用合成数据模拟两个助手。两份相同的历史摘要合成一条，另一项目看不到修订提案。接着你会看到两次版本变化。
+预期版本输出为 `whyweft 1.6.0`。随后 [演示脚本](demo.py) 会在独立临时目录中生成一次性 Ed25519 密钥，离线模拟 Codex、WorkBuddy 与 Claude 三个助手的完整接力：
 
-- **v2 · 采纳**　分批付款用例 T24 失败。改按支付事件 ID 去重。
-- **v3 · 恢复**　按订单号去重，前提是每单只付款一次。
-
-恢复会新增一个版本，v2 的依据仍留在 Git 历史里。看到第 ⑥ 步生成日结即完成。演示不连接模型或远端，退出时自动清理临时库和一次性密钥。也可双击 [Whyweft.command](Whyweft.command) 选 1。
+1. 两份同源历史摘要折叠为一条正式记录；
+2. WorkBuddy 在同项目看到「已审核」与「未核实」并存，Claude 在另一项目看不到该提案；
+3. 模拟本人签署产生 **v2**（改按支付事件 ID 去重），再用 `restore` 通过反向提交恢复为 **v3**（v2 及其依据仍留在 Git 历史里）；
+4. 第 ⑥ 步生成本机日结报告即完成。全程不连接模型或远端，退出时自动清除临时库与一次性密钥。macOS 也可双击 [Whyweft.command](Whyweft.command) 选 `1`。
 
 ## 一条记忆如何生效
 
-**助手提交线索。** 确认决策、完成测试或阶段交付时，用 `submit` 交一份脱敏小结。同项目的助手可以立即查到待审提案。跨设备接续要等双方同步。[查看提案如何进入队列](whyweft/store.py)
-
-**新会话按需读取。** `open` 返回不超过 6 KiB 的简报。用 `search` 查主题或代码符号，再用 `read` 指定 ID 和版本。每页正文最多 2,048 字节，下一页用返回的 `next` 作字符偏移。[读取接口](whyweft/api.py) · [检索与排序](whyweft/search.py)
-
-**你决定采纳哪一版。** 在本人终端用 `ww review --show` 看正文、目标和依据。可采纳、修订或驳回。旧版本上的修订会被隔离，依赖已撤回版本的结论也会停止出现在查询里。[审核与恢复示例](GETTING-STARTED.md#3日常审核) · [回归测试](tests/test_end_to_end.py)
-
-**签名后还能查结果。** 如果你在电脑上已采纳 v2，手机上的批准请求稍后才到，接入[逐项回执](AGENT-GUIDE.md#逐条核对审核结果)的审核桥会跳过重复签署。恢复到 v3 后再查，回执会标明 v2 已被取代。用 `status` 查询即可，无需重新批准。
+- **助手只提线索，不改主线**　确认决策、测试完成或阶段交付时，持有写凭证的助手通过 `submit` 提交脱敏小结，写入本机队列并同步至该工具专属分支 `agent/<tool>`。同项目助手可立即查到待审摘要，跨设备接续需等双方同步。[提案队列与状态机](whyweft/store.py)
+- **新会话按预算检索**　`open` 返回不超过 `6 KiB` 的开场简报（含路由指引、当前项目与共享全局摘要，以及最多 24 条 `global_index`）。进一步查找用 `search`（支持主题、`symbol` 精确符号、`category` 分类与 `global_only`），再用 `read` 指定 ID 与版本分页读取正文（每页最多 `2,048` 字节，用 `next` 续读）。检索会先排除依赖失效、过期与已撤回记录，再限制候选数。[读取投影](whyweft/api.py) · [检索与排序](whyweft/search.py)
+- **本人签名采纳与冲突诊断**　在受保护的本人终端用 `ww review --show` 查看待审正文、目标版本与来源，确认后用 `ww approve` / `ww reject` 签署决议（或附 `--file` 修订字段）。针对旧版本的更新、并行竞争、命中历史驳回或依赖失效的提案会被隔离（`held`）；运行 `ww review --explain` 可直接列出目标版本偏差、派生链根因、失效依赖与可批准性建议。[审核与恢复示例](GETTING-STARTED.md#3日常审核) · [端到端测试](tests/test_end_to_end.py)
+- **可逆回滚与离线回执**　`ww withdraw` 撤回有效视图，`ww restore <id> <commit>` 以更高版本恢复旧提交，均不重写 Git 历史；整批导入可用 `ww undo` 预览并撤回。若接入手机或外部审批通道，可通过 [回执模块](whyweft/receipts.py) 或默认纯只读的 `ww review-bridge`（显式 `--apply approve|reject` 才用本人密钥签署）防止重复批准，并用 `status` 逐条核对生效状态及同步滞后（区分 `sync_pending` 与超过 24 小时的 `stale_sync`）。[逐条核对审核结果](AGENT-GUIDE.md#逐条核对审核结果) · [回执测试](tests/test_receipts.py)
 
 ## 从自己的项目开始
 
-1. [建库并写下第一个决定](GETTING-STARTED.md)。把数据目录与源码分开。指南中的 `ww` 是在当前终端定义的函数。
-2. [接入一个助手](AGENT-GUIDE.md)。启动本机代理，给工具单独授权，先验证读取，再换工具确认能看到「未核实」。
-3. 已有历史可[导入选定的摘要](IMPORT.md)。需要换设备时再开[私有 Git 同步](SYNC.md)，需要复核提醒时再配[日结与备份](MAINTENANCE.md)。
+1. **建库并隔离存储**　按 [建库与审核](GETTING-STARTED.md) 在源码库和云同步目录之外初始化数据目录（`ww init --device mac`），将本人签名私钥保存在库外。指南中的 `ww` 是当前终端定义的封装函数。
+2. **启动本机代理并独立授权**　按 [接入助手](AGENT-GUIDE.md) 在私有 `0700` 目录启动 Unix 套接字代理（`ww serve --socket ...`），为每款工具签发独立限时凭证（`ww grant`，默认 24 小时，可选 1–720 小时）。跨项目接入时用 `ww project add` 登记目录，并按需开启 `--global`。
+3. **接入宿主并逐级验收**　当前支持六款宿主（Codex、Claude Code、Gemini CLI、Antigravity、DeepSeek Harness、WorkBuddy）的命令行或 MCP stdio 接入。批量更新指令或 JSON MCP 配置前，先运行 `ww upgrade-hosts --dry-run` 只读预检路径漂移（默认保留已有同名条目，确认后可用 `--refresh-mcp` 备份刷新；Codex 的 `config.toml` 仅只读体检不改写）。验收时需逐级核对：**配置已写入** → **客户端已识别**（如 `codex mcp get whyweft --json`、`claude mcp get whyweft`）→ **工具可调用**（`client check` / `open`）→ **新会话首轮自动开场生效**。
+4. **按需启用导入、同步与备份**　历史摘要用 [首次合并](IMPORT.md) 筛选暂存；多设备协作再开 [私有 Git 同步](SYNC.md)；定期对账、`launchd` 调度与加密备份见 [维护与体检](MAINTENANCE.md)。停用时先执行 `ww revoke-grant` 撤销凭证、移除宿主配置并停止代理与定时任务，个人库、签名密钥与备份原样保留。[连接诊断与停用](AGENT-GUIDE.md#codex-连接诊断与停用)
 
-### 接入与自动开场
+## 技术设计与关键取舍
 
-助手可以通过本机命令行或模型上下文协议（MCP）连接。新会话能否自动拿到简报取决于客户端。用一句普通问题开启新会话，在第一次回答前核对简报和 `project_scope`。[连接诊断与停用](AGENT-GUIDE.md#codex-连接诊断与停用)
-
-<details>
-<summary>数据在哪里，谁能看到？</summary>
-
-- `Brain` 保存正式 Markdown 和 Git 历史。本人签署主线，每款工具向自己的分支追加提案。[同步实现](whyweft/vcs.py)会核验原始事件。私有远端的读者也能读到已同步的待审内容。撤回不会擦除历史或外发副本。
-- `Workspace` 保存授权、暂存内容和可重建的 SQLite 索引。`Private` 保存本人原件。两者都不随 Brain 同步。Private 默认未加密，同一系统账号下能读盘的程序仍可能访问它。
-- 连接云端助手前，确认允许它接收返回的片段。普通工具不能批准提案。仓库提供本机审核命令和[回执处理模块](whyweft/receipts.py)。手机通知、远程传输和本人签名流程需自行接入。
-
-</details>
-
-## 验证与排错
-
-```sh
-PYTHONPATH="$PWD" \
-  python3 -B -m unittest -v
+```text
+AI 宿主 (MCP stdio / client CLI)
+  -> bridge.py  私有 Unix 套接字，16 线程并发、逐次验权
+  -> api.py     受限投影与字节预算裁剪 (open / search / read / submit)
+  -> search.py  可重建 SQLite FTS5 trigram + 中文二元索引
+  -> store.py   卡片状态机、队列增量与 main 推进增量同步
+  -> vcs.py     本人签名 main 主线 + agent/<tool> 仅追加分支
 ```
 
-在仓库根目录运行。确认结尾为 `OK`，并检查是否有跳过项。若环境禁止本机套接字，代理和跨目录用例可能跳过。[测试范围与十万条检索基准](VERIFICATION.md)
+- **Markdown + Git 签名主线为唯一真相，SQLite 仅作可重建索引**　正式记录全部以带前置元数据的可读 Markdown 存在 `Brain/` 中，主线提交与设备授权经 OpenSSH Ed25519 验签（[vcs.py](whyweft/vcs.py)）；`Workspace/search.sqlite`（Schema v2，含独立 `category` 列、FTS5 trigram 与中文二元索引，[search.py](whyweft/search.py)）只负责查询加速。代价是读写校验需经 Git 子进程；换来无厂商锁定的透明存储、可审计历史，以及索引损坏或旧版升级时的自动原子重建自愈。
+- **并发解耦 + 两级增量同步，遇边界无条件回退全量**　本地代理以 16 线程有界并发服务请求，冷重建在全局锁外单飞执行后短锁原子切换，避免重建阻塞 `submit` 与其他读请求，并对不可变 `main` OID 缓存信任校验结果（[bridge.py](whyweft/bridge.py)）。仅本地队列变动走队列增量，单卡推进 `main` 走 `git diff-tree` + `cat-file --batch` 增量同步（[store.py](whyweft/store.py)）；遇到非卡片元文件、身份卡、检索别名变更、超阈值（>64 变更）或 SQLite 异常时立即无条件回退全量重建，确保与全量索引逐字段等价。[并发测试](tests/test_bridge.py) · [增量同步测试](tests/test_search.py)
+- **显式安全边界，不假装操作系统沙箱**　核心目录创建与校验使用 `O_NOFOLLOW | O_DIRECTORY` + 属主检查 + `fchmod(0700)`，拒绝符号链接（[layout.py](whyweft/layout.py)）；但本机套接字隔离依赖宿主沙箱。若客户端运行在同一系统账号且具备任意读盘或命令执行权限，可绕过接口直接读盘，此时应使用隔离账号、加密卷或 [文件交接](AGENT-GUIDE.md#文件或粘贴交接)。
 
-- **搜不到已知决定**　先查项目范围、复核日期和依赖版本。检索会先排除依赖失效的记录，再限制候选数。目录截断时按主题查询。已知 ID 和版本时可直接读取。
-- **快速体检与冲突排障**　运行 `ww doctor` 可在只读模式下核查工具链、目录权限、Git 完整性、24 小时同步窗口、SQLite 索引、代理套接字与宿主配置漂移；提案被隔离或冲突时可用 `ww review --explain` 查看阻塞原因与建议。
-- **签名前提示同步**　远端模式先执行 `ww sync`，核对剩余提案。每次批准后再同步，成功后再处理下一条。
-- **读取暂停**　远端超过 24 小时未同步时先恢复同步。若直接修改了受管 Markdown，先保存库外副本，恢复受管文件后用 `ww edit` 提交。
+## 数据与运行边界
 
-反馈问题请附版本、复现命令和合成输入，去掉真实记忆与凭证。仓库尚未指定开源许可证。
+| 目录 | 存放内容 | 同步与权限边界 |
+|---|---|---|
+| `Brain/` | 正式 Markdown 卡片、审核记录与 Git 历史 | 唯一进入 Git 同步的目录；`main` 由本人签署，`agent/<tool>` 仅追加待审事件 |
+| `Workspace/` | 本地授权、待投递队列、可重建 SQLite 索引与使用统计 | 仅存本机，不随 Git 同步；敏感目录以 `0700` 加固 |
+| `Private/` | 本人私密原件 | 不进 Git、不进共享索引、`ww doctor` 亦不读取；默认未加密 |
+| `Backups/` | 显式生成的 OpenSSL CMS AES-256-GCM 加密备份 | 仅含共享 Git 历史，不含 `Private/`、密钥、授权与本地索引 |
+
+- **网络与云端边界**：本地模式零外网请求；仅配置私有远端执行 `ww sync` 时通信（GitHub HTTPS 会经 `gh` 核验私有状态与仓库 ID）。接入云端助手前，需确认允许其接收返回的记忆片段；私有远端的读者均可读取已同步的待审提案。
+- **远端 24 小时读取窗口**：绑定远端后，若超过 24 小时未成功同步，助手读取接口会主动暂停以防沿用过期授权，运行 `ww sync` 即可恢复。
+- **撤回与删除语义**：`ww withdraw` 与 `ww hide-profile` 仅隐藏当前有效视图，**不会擦除 Git 历史、远端副本或已外发内容**；若凭据误入提交，应先轮换凭据而非依赖回滚。
+- **签名权边界**：普通工具凭证不能批准提案，也不接触 `WHYWEFT_OWNER_KEY`。手机推送、远程传输与本人签名触发需由部署方另行接入。
+
+## 诊断、验证与排错
+
+### 只读体检与离线备份验真
+
+- **`ww doctor`**（支持 `--socket <path>` 与 `--json`）：严格只读、不改盘、不触碰 `Private/`，一次核查 9 项状态——工具链、核心目录权限与符号链接、Git `fsck` 与残留 `.git/*.lock`、24 小时同步窗口余量、只读 `?mode=ro` SQLite 完整性、零泄露授权与项目统计、代理套接字活性及宿主配置漂移摘要。[体检实现](whyweft/doctor.py) · [只读全链路体检](MAINTENANCE.md#只读全链路体检)
+- **`ww verify-backup <bundle.cms> --key <privkey>`**：在独立 `0700` 临时目录内离线解密 CMS 备份并执行 `git bundle verify`，退出时彻底清理明文。[加密备份与隔离恢复](MAINTENANCE.md#加密备份与隔离恢复)
+
+### 回归测试
+
+在仓库根目录运行全隔离测试（全部采用合成数据、临时目录与一次性密钥，不触碰本机真实库或宿主配置）：
+
+```sh
+PYTHONPATH="$PWD" PYTHONNOUSERSITE=1 python3 -B -m unittest -v
+```
+
+确认结尾输出 `OK` 且检查是否有跳过项（`v1.6.0` 发布基线为 135 项全通过、0 跳过；若运行环境禁止本机 Unix 套接字，代理与跨目录用例可能跳过）。详细测试范围、合成性能对比与十万条检索基准见 [验收记录](VERIFICATION.md)。
+
+**当前未覆盖与限制**：尚未完成真实手机端与私有通知/传输/解锁签名服务的端到端联调；尚未完成全部 6 款宿主实机新会话自动开场、真实多设备并发竞争与十万级真实签名卡片全链路端到端实测；当前未配置自动化 CI，仓库尚未指定开源许可证。
+
+### 常见排错
+
+- **搜不到已知决定**　先核对 `project_scope`、复核到期日与 `depends_on` 依赖版本；`global_index_truncated` 为真时改用关键词 `search`；已知 ID 和版本可直接 `read`。
+- **提案被隔离或冲突**　运行 `ww review --show --explain` 查看阻塞的目标版本、并行冲突、历史驳回或失效依赖，再决定修订重提或驳回。
+- **签名前提示同步或读取暂停**　远端模式审核前后各运行一次 `ww sync`；超过 24 小时未同步时先恢复同步。若直接修改了 `Brain/` 内受管 Markdown，先将草稿另存库外、恢复受管文件后再用 `ww edit` 提交。
+- **源码移动或升级后宿主失联**　先运行 `ww upgrade-hosts --dry-run` 查看路径漂移，按需用 `--refresh-mcp` 刷新 JSON 宿主或手动核对 Codex/DeepSeek 配置，再重启 `ww serve` 并重连客户端。
+
+反馈问题请附带版本（`python3 -m whyweft --version`）、复现命令与脱敏合成输入，勿包含真实记忆或凭证。仓库尚未指定开源许可证。

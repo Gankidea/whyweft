@@ -1,5 +1,7 @@
 # Git 同步与设备管理
 
+[回到 Whyweft](README.md) · [建库与审核](GETTING-STARTED.md) · [接入助手](AGENT-GUIDE.md) · [首次合并](IMPORT.md) · [维护与体检](MAINTENANCE.md)
+
 Whyweft 自己维护 Brain 的 Git 分支及签名，项目源码仓、私库与原始资料不参与。两个分支层次分别是本人签名的 main 和每个工具仅追加事件的 `agent/<tool>`。事件文件为可读的签名 JSON，正式卡片为 Markdown。不要在 Brain 内手动 pull、切分支、提交或强推。只读查看可以使用 git log 和 git show。
 
 ## 先用空的私有远端

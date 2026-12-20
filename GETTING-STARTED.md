@@ -1,6 +1,6 @@
 # 本人建库与审核
 
-[回到 Whyweft](README.md) · [首次合并](IMPORT.md) · [接入助手](AGENT-GUIDE.md)
+[回到 Whyweft](README.md) · [首次合并](IMPORT.md) · [接入助手](AGENT-GUIDE.md) · [远端同步](SYNC.md) · [维护与体检](MAINTENANCE.md) · [验收记录](VERIFICATION.md)
 
 ## 1　初始化本人库
 
@@ -61,7 +61,7 @@ restore 使用当前主线上的完整 40 位旧提交号，恢复成更高版�
 
 ## 3　日常审核
 
-- 先运行 ww review，按需使用 ww review --scope orders --show 查看原始提案。日报由 ww daily 生成。
+- 先运行 ww review，按需使用 ww review --scope orders --show 查看原始提案；遇到隔离或冲突提案时加 `--explain` 查看阻塞原因与建议。日报由 ww daily 生成。
 - 已绑定远端时先执行 ww sync。确认后用 ww approve "$EVENT_ID" 采纳，或加 --file 修订字段的 JSON。明确否决用 ww reject "$EVENT_ID"。未决定的条目保留。签署后再同步。
 - 同一任务和主题的交接在开场简报折叠，所有未处置事件都能在审核箱复查。派生提案先核实上游。针对旧版卡片的更新必须重新提交。被否决的主题或不确定的衍生关系会隔离，出现独立新证据时由本人审阅后另建记录。
 - 记录按 short、medium、long 分别在 7、45、180 天复查。硬截止及到期记录不进入默认结果。自动展示和反复打开不算有效使用。使用、检索缓存和临时队列不跨设备。检索与有效期按 UTC 日期，日结按北京时间。

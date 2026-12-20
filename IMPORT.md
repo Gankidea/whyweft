@@ -1,5 +1,7 @@
 # First Weave · 首次合并
 
+[回到 Whyweft](README.md) · [建库与审核](GETTING-STARTED.md) · [接入助手](AGENT-GUIDE.md) · [远端同步](SYNC.md) · [维护与体检](MAINTENANCE.md)
+
 以下示例沿用[建库指南](GETTING-STARTED.md)的命令行目录。使用启动器或自选目录时，请改为实际路径。先按账号、项目和时间范围挑选来源。不要把整个配置目录、会话数据库、ZIP、原始对话、身份文件或云端凭据交给导入器。首次导入不会改写原工具。将选定的导出摘要暂存在库外、其他 Agent 无权访问的本机目录中。
 
 ## 1　识别来源
