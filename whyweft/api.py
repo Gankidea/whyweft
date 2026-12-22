@@ -53,7 +53,7 @@ def call(home, tool, scope, action, data, profile=(), *, db=None, ctx=None, gran
     last = active_ctx['last']
     if action == 'submit':
         return store.submit(home, tool, scope, data,
-                            state=active_ctx['state'], trust=active_ctx['trust'])
+                            state=active_ctx['state'], trust=active_ctx['trust'], db=db)
     if action == 'suggest':
         text = safe(data['text'])
         if len(text.encode()) > 2048:
@@ -91,7 +91,7 @@ def call(home, tool, scope, action, data, profile=(), *, db=None, ctx=None, gran
                 raise ValueError('Invalid offset')
             piece = clip(item['body'][start:], 2048)
             result = dict(id=item['id'], scope=item['scope'], revision=item['revision'], body=piece,
-                          title=display_title(item),
+                          title=display_title(item), subject=item['subject'],
                           status='未核实' if item.get('pending') else '已审核',
                           tool=item.get('tool'), sources=item.get('sources', [])[:2],
                           next=start+len(piece) if start+len(piece)<len(item['body']) else None)

@@ -78,7 +78,9 @@ class TestMaintenance(unittest.TestCase):
         external = self.root / 'document'
         external.write_text('a')
         self.assertEqual(self.call('check-asset', 'item')['status'], 'unmapped')
+        self.assertFalse((self.h / 'Workspace/links').exists())
         self.call('link-asset', 'item', external)
+        self.assertEqual((self.h / 'Workspace/links').stat().st_mode & 0o777, 0o700)
         self.assertEqual(self.call('check-asset', 'item'), dict(id='item', status='ok'))
         external.write_text('b')
         self.assertEqual(self.call('check-asset', 'item')['status'], 'mismatch')
@@ -154,6 +156,121 @@ class TestMaintenance(unittest.TestCase):
         catalog.write_text('owner notes')
         self.call('daily')
         self.assertEqual(catalog.read_text(), 'owner notes')
+
+    def test_library_formats_existing_and_future_cards_without_changing_signed_files(self):
+        store.owner_change(self.h, 'profile', 'intro', 'private profile')
+        data = dict(scope='demo', category='21', title='回调 / 核验', body='首行\n## 旧标题\n末行',
+                    sources=['用例 A'], subject='demo/callback')
+        store.owner_change(self.h, 'create', 'sample', data)
+        store.submit(self.h, 'codex', 'demo', dict(task='test', stage='test',
+                                                   title='pending', body='unreviewed'))
+        head = vcs.head(self.h)
+        root = self.h / '记忆'
+        self.assertEqual(self.call('library')['cards'], 1)
+        self.assertEqual([p.name for p in root.iterdir() if p.is_dir()], ['04_知识'])
+        page, = (root / '04_知识').glob('*__sample.md')
+        text = page.read_text()
+        self.assertIn('# 【demo·知识】回调 / 核验', text)
+        self.assertEqual([s for s in text.splitlines() if s.startswith('## ')],
+                         ['## 摘要', '## 正文', '## 依据', '## 适用边界'])
+        self.assertIn('    ## 旧标题', text)
+        self.assertIn('用例 A', text)
+        plan = (root / '原件迁移预览.md').read_text()
+        self.assertIn(page.name, plan)
+        self.assertIn(head, plan)
+        for forbidden in ('private profile', 'pending', 'unreviewed'):
+            self.assertNotIn(forbidden, text + plan)
+        self.assertEqual(self.call('library')['written'], 0)
+        self.assertEqual(vcs.head(self.h), head)
+        vcs.verify(self.h)
+        store.owner_change(self.h, 'edit', 'sample', dict(category='03', title='决策'))
+        self.call('tick')
+        self.assertFalse(page.exists())
+        page, = (root / '01_决策').glob('*__sample.md')
+        self.assertIn('sample@2', page.read_text())
+        store.owner_change(self.h, 'withdraw', 'sample')
+        self.call('daily')
+        self.assertFalse(page.exists())
+        self.assertFalse(page.parent.exists())
+
+    def test_library_checks_access_and_preserves_previous_links_on_publish_failure(self):
+        store.owner_change(self.h, 'create', 'memo', dict(scope='demo', category='05', title='OLD', body='原稿'))
+        root = self.h / '记忆'
+        with patch('whyweft.api.check_read_access', side_effect=ValueError('expired')):
+            with self.assertRaises(ValueError):
+                self.call('library')
+        self.assertFalse(root.exists())
+        self.call('library')
+        old, = root.glob('*/*__memo.md')
+        store.owner_change(self.h, 'edit', 'memo', dict(title='NEW'))
+        with patch('whyweft.library.atomic', side_effect=OSError('no space')):
+            with self.assertRaises(OSError):
+                self.call('library')
+        self.assertTrue(old.is_file())
+        self.assertIn(old.name, (root / '原件迁移预览.md').read_text())
+        self.call('library')
+        self.assertFalse(old.exists())
+
+    def test_library_retries_interrupted_withdrawal(self):
+        from whyweft import library
+        store.owner_change(self.h, 'create', 'old', dict(scope='demo', category='21', title='旧', body='旧文'))
+        self.call('library')
+        page, = (self.h / '记忆').glob('*/*__old.md')
+        store.owner_change(self.h, 'withdraw', 'old')
+        unlink = Path.unlink
+        def fail_once(path, **kwargs):
+            if path == page:
+                raise OSError('interrupted')
+            return unlink(path, **kwargs)
+        with patch.object(Path, 'unlink', fail_once), self.assertRaises(OSError):
+            library.refresh(self.h, automatic=True)
+        self.assertTrue(page.exists())
+        library.refresh(self.h, automatic=True)
+        self.assertFalse(page.exists())
+
+    def test_library_protects_local_notes_and_refuses_linked_directories(self):
+        store.owner_change(self.h, 'create', 'note',
+                           dict(scope='global', category='05', title='手记', body='初稿'))
+        self.call('library')
+        root = self.h / '记忆'
+        page, = root.glob('*/*__note.md')
+        page.write_text(page.read_text() + 'owner note')
+        with self.assertRaises(ValueError):
+            self.call('library')
+        self.assertTrue(page.read_text().endswith('owner note'))
+        page.parent.rename(self.h / 'saved')
+        page.parent.symlink_to(self.root, target_is_directory=True)
+        with self.assertRaises(ValueError):
+            self.call('library')
+        self.assertFalse((self.root / page.name).exists())
+
+    def test_library_flags_expired_and_invalid_dependencies_for_owner(self):
+        data = dict(scope='demo', category='21', title='原因', body='内容')
+        store.owner_change(self.h, 'create', 'parent', data)
+        store.owner_change(self.h, 'create', 'child', dict(data, title='后果', depends_on=['parent@1']))
+        self.assertEqual(self.call('library')['cards'], 2)
+        store.owner_change(self.h, 'edit', 'parent', dict(valid_until='2001-01-01'))
+        self.assertEqual(self.call('library')['review'], 2)
+        for page in (self.h / '记忆').glob('*/*__*.md'):
+            self.assertIn('待复核', page.read_text())
+
+    def test_guarded_revision_inherits_unspecified_metadata_and_retry(self):
+        data = dict(scope='demo', category='21', subject='demo/flow', tier='long',
+                    title='流程', body='第一版', tags=['标签'], section='工程实践',
+                    valid_until='2099-01-01', sources=['用例 A'])
+        store.owner_change(self.h, 'create', 'parent', dict(data, subject='demo/base'))
+        store.owner_change(self.h, 'create', 'child', dict(data, depends_on=['parent@1']))
+        db = store.database(self.h)
+        event = dict(task='update', stage='delivery', title='流程变更', subject='demo/flow',
+                     target='child', base=1, body='第二版', event_key='delta', section='工程实践')
+        pid = store.submit(self.h, 'codex', 'demo', event, db=db)['id']
+        self.assertTrue(store.submit(self.h, 'codex', 'demo', event, db=db)['duplicate'])
+        store.decide(self.h, pid, 'approve')
+        card = store.records(self.h)[0]['child']
+        self.assertEqual(card['depends_on'], ['parent@1'])
+        for key in ('sources', 'tier', 'tags', 'section', 'category', 'valid_until'):
+            self.assertEqual(card[key], data[key])
+        self.assertTrue(store.submit(self.h, 'codex', 'demo', event, db=db)['duplicate'])
 
     def test_encrypted_bundle(self):
         if not subprocess.check_output(['openssl', 'version']).startswith(b'OpenSSL '):

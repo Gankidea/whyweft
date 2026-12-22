@@ -44,6 +44,36 @@ class WorkflowCase(unittest.TestCase):
 
 
 class Workflow(WorkflowCase):
+    def test_grouped_write_cannot_overwrite_another_id(self):
+        self.create('y__z', title='x', category='04')
+        before = vcs.head(self.home)
+        with self.assertRaisesRegex(ValueError, 'collision'):
+            self.create('z', title='x__y', category='10')
+        self.assertEqual(vcs.head(self.home), before)
+        self.assertEqual(set(store.records(self.home)[0]), {'y__z'})
+        self.create('z', title='another', category='10')
+        self.assertEqual(store.historical(self.home, vcs.head(self.home), 'z')['title'], 'another')
+        vcs.verify(self.home)
+
+    def test_no_content_does_not_enter_the_queue(self):
+        for body in ('已完成！', '测试通过。', '收到，谢谢', 'OK', '  Done. ', '👍'):
+            self.assertEqual(self.call('submit', **dict(self.work, body=body)), {'skipped': 'no_signal'})
+        self.assertFalse(list(store.queue(self.home).glob('*.json')))
+        self.assertTrue(self.call('submit', **dict(self.work, body='T24 重放失败，修复后通过。'))['queued'])
+
+    def test_stage_defaults_preserve_legacy_retries_and_explicit_categories(self):
+        for stage, expected in [('decision', '03'), ('test', '21'), ('delivery', '40')]:
+            data = dict(self.work, stage=stage)
+            pid = self.call('submit', **data)['id']
+            path = store.queue(self.home) / (pid + '.json')
+            event = json.loads(path.read_text())
+            self.assertEqual(event['category'], expected)
+            path.write_text(dump(dict(event, category='02')))
+            self.assertTrue(self.call('submit', **data)['duplicate'])
+            self.assertEqual(json.loads(path.read_text())['category'], '02')
+        pid = self.call('submit', category='10', **self.work)['id']
+        self.assertEqual(json.loads((store.queue(self.home) / (pid + '.json')).read_text())['category'], '10')
+
     def test_memory_groups_preserve_signed_titles_and_version_lookup(self):
         self.create()
         self.create('tech', category='21', title='回调验证')
@@ -64,10 +94,10 @@ class Workflow(WorkflowCase):
 
     def test_grouped_title_preserves_proposal_retry_and_scope(self):
         pid = self.call('submit', **self.work)['id']
-        row, = self.call('search', category='记录')['pending']
-        self.assertEqual(row['title'], '【orders·记录】分批回调测试')
+        row, = self.call('search', category='知识')['pending']
+        self.assertEqual(row['title'], '【orders·知识】分批回调测试')
         self.assertEqual(self.call('submit', **self.work), dict(id=pid, duplicate=True))
-        self.assertEqual(self.call('search', category='记录', global_only=True)['pending'], [])
+        self.assertEqual(self.call('search', category='知识', global_only=True)['pending'], [])
         self.assertEqual(self.call('read', id=pid, revision=1)['title'], row['title'])
 
     def test_milestone_cli_and_new_revision(self):

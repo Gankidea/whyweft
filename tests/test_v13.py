@@ -132,10 +132,28 @@ class UniversalAccess(unittest.TestCase):
         self.assertIn('only for check', err)
         self.call('muse.key', 'submit', guarded, cwd=self.other, fail=True)
         self.call('muse.key', 'submit', dict(event, expected_scope='global'), cwd=self.project, fail=True)
+        self.call('muse.key', 'submit', dict(event, expected_scope='global'), cwd=self.other, fail=True)
         self.assertFalse(self.cli('review-queue', owner=True)['pending'])
         pid = self.call('muse.key', 'submit', guarded, cwd=self.project)['id']
         self.assertEqual(self.call('muse.key', 'submit', event, cwd=self.project),
                          dict(id=pid, duplicate=True))
+
+    def test_guarded_submission_requires_real_delta_and_current_revision(self):
+        event = dict(task='verify', stage='decision', title='核对规则变更', subject='项目决策',
+                     body='同一订单只处理一次回调。', expected_scope='alpha')
+        def submit(**changes):
+            return self.call('muse.key', 'submit', dict(event, **changes), cwd=self.project)
+        self.assertEqual(submit()['skipped'], 'read_before_update')
+        card = self.call('muse.key', 'read', dict(id='card_alpha', revision=1), cwd=self.project)
+        self.assertEqual(card['subject'], event['subject'])
+        self.assertEqual(submit(target='card_global', base=1)['skipped'], 'check_target')
+        self.assertEqual(submit(target='card_alpha', base=2)['skipped'], 'check_target')
+        self.assertEqual(submit(target='card_alpha', base=1, body='项目决策正文')['skipped'], 'no_change')
+        self.assertFalse(self.cli('review-queue', owner=True)['pending'])
+        self.assertTrue(submit(target='card_alpha', base=1)['queued'])
+        self.assertTrue(submit(target='card_alpha', base=1)['duplicate'])
+        self.assertEqual(submit(target='card_alpha', base=1, task='again')['skipped'], 'already_pending')
+        self.assertEqual(len(self.cli('review-queue', owner=True)['pending']), 1)
 
     def test_six_independent_mcp_clients_relay_unverified_milestones(self):
         def session(config, *calls):
@@ -216,7 +234,7 @@ class UniversalAccess(unittest.TestCase):
         brief = self.call('new', 'open', expect, cwd=self.project)
         self.assertNotIn('grant_warning', brief)
         self.assertEqual(row()['outstanding'], 1)
-        event = dict(task='review', stage='delivery', title='summary', body='passed')
+        event = dict(task='review', stage='delivery', title='summary', body='alpha 范围核验通过')
         self.call('new', 'submit', dict(event, expected_scope='beta'), cwd=self.project, fail=True)
         self.assertEqual(row()['outstanding'], 1)
         self.call('new', 'submit', dict(event, expected_scope='alpha'), cwd=self.project)

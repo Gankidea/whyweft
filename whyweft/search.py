@@ -419,7 +419,7 @@ def _evidence(doc, refs):
     return result
 
 
-def get(db, scope, id, revision, *, today=None, conn=None, include_evidence=False):
+def get(db, scope, id, revision, *, today=None, conn=None, include_evidence=False, validity=None):
     """Read exactly one visible version, never silently returning its replacement."""
     day = _day(today).isoformat()
     def _lookup(c):
@@ -430,7 +430,7 @@ def get(db, scope, id, revision, *, today=None, conn=None, include_evidence=Fals
         if row:
             doc = json.loads(row[0])
             refs = {}
-            if _valid(c, doc, day, {}, refs):
+            if _valid(c, doc, day, {} if validity is None else validity, refs):
                 if include_evidence:
                     doc["evidence"] = _evidence(doc, refs)
                 return doc

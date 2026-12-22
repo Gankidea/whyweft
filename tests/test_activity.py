@@ -44,6 +44,13 @@ class ActivityTests(unittest.TestCase):
         self.assertNotIn('never-record', self.file.read_text())
         self.assertNotIn('hidden', self.file.read_text())
 
+    def test_filtered_work_is_not_a_successful_submission(self):
+        self.record('open', dict(task='check', expect_stage='test'), {})
+        self.record('submit', dict(task='check', stage='test'), dict(skipped='no_signal'))
+        row = self.report()['agents']['codex']
+        self.assertEqual((row['outstanding'], row['last_skipped']), (0, 10))
+        self.assertNotIn('last_submit', row)
+
     def test_cross_agent_exact_pending_reads_only(self):
         item = dict(status='未核实', tool='claude', id=self.pid, body='sensitive',
                     revision=1, next=10)

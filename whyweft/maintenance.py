@@ -12,8 +12,8 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from . import store, vcs, weave
-from .layout import display_title
+from . import library, store, vcs, weave
+from .layout import display_title, ensure_private_dir
 from .common import atomic, dump, fsync_dir, read, slug
 
 SHANGHAI = ZoneInfo('Asia/Shanghai')
@@ -117,6 +117,8 @@ def _catalog(home, day, cards, paths):
     lines = [marker, '# 我的记忆目录', '',
              f'{day} 日结生成，手动修改会被下次日结覆盖。只列正式卡片，不含身份与待审内容。'
              '到期或依赖失效时，以接口实时可用性为准。']
+    if (home / '记忆' / library.PLAN).is_file():
+        lines.extend(['', f'[五组阅读文件与待复核清单](记忆/{library.PLAN})'])
     if not groups:
         lines.extend(['', '尚无正式卡片。首次导入候选和日常提案的数量见 00_收件箱 的日结。'])
     for scope in sorted(groups, key=lambda x: (x != 'global', x)):
@@ -147,6 +149,7 @@ def _daily(home, day):
     cards, paths, _, events, pending, held = snap
     _catalog(home, day, cards, paths)
     db = store.database(home, ctx=ctx, snapshot=snap)
+    copies = _refresh_library(home, snapshot=snap, db=db)
     uses = _usage(db, day)
     single = len(trust['devices']) == 1 and Path(str(db) + '.usage').exists()
     state = home / 'Workspace/daily.json'
@@ -193,7 +196,10 @@ def _daily(home, day):
     # Report is durable before advancing the checkpoint. A crash only replays an overwrite.
     atomic(state, dump({'date': day.isoformat(), 'events': sources, 'baseline': baseline,
                         'idle': quiet, 'report': report.name}))
-    return {'report': report.name, 'new': new, 'urgent': len(urgent), 'routine': len(routine)}
+    result = {'report': report.name, 'new': new, 'urgent': len(urgent), 'routine': len(routine)}
+    if copies is not None:
+        result['library'] = copies
+    return result
 
 
 def _asset(home, args):
@@ -223,6 +229,7 @@ def _asset(home, args):
     if args.bind:
         if old and old['sha256'] != digest:
             raise ValueError('Different content requires a new asset ID')
+        ensure_private_dir(index.parent)
         atomic(index, dump({'path': str(source.resolve()), 'sha256': digest}))
         return {'id': key, 'status': 'linked'}
     return {'id': key, 'status': 'ok' if digest == old['sha256'] else 'mismatch'}
@@ -419,6 +426,14 @@ def _window(clock):
     return (local - timedelta(hours=23, minutes=30)).date()
 
 
+def _refresh_library(home, **kwargs):
+    try:
+        return library.refresh(home, automatic=True, **kwargs)
+    except (OSError, ValueError, sqlite3.Error, KeyError, TypeError) as exc:
+        print('Whyweft: reading copies unavailable. Check with library.', file=sys.stderr)
+        return {'status': 'unavailable', 'reason': type(exc).__name__}
+
+
 def _tick(home, args):
     day = _window(datetime.now(SHANGHAI))
     if args.recipient and not args.leader:
@@ -438,6 +453,10 @@ def _tick(home, args):
             atomic(home / 'Workspace/backup-date.json', dump(day.isoformat()))
     if result['sync']['mode'] == 'failed':
         raise ValueError('Synchronization failed. Local review and backup run independently; retry next tick.')
+    if 'daily' not in result:
+        refreshed = _refresh_library(home)
+        if refreshed is not None:
+            result['library'] = refreshed
     return result
 
 
@@ -462,6 +481,8 @@ def _schedule(home, args):
 
 
 def commands(subparsers):
+    p = subparsers.add_parser('library', help='Build local reading copies and a migration preview without signing')
+    p.set_defaults(handler=lambda h, a: library.refresh(h))
     p = subparsers.add_parser('daily', help='Reconcile locally without approving proposals')
     p.set_defaults(handler=lambda h, a: _daily(h, datetime.now(SHANGHAI).date()))
     for name, func in [('schedule', _schedule), ('tick', _tick)]:

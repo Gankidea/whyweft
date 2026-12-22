@@ -11,7 +11,7 @@ import unicodedata
 from pathlib import Path
 
 from .common import artifact_digest, atomic, dump, read, read_cache, safe, slug
-from .layout import TOPICS, ensure_private_dir, local
+from .layout import CARD_ROOTS, ensure_private_dir, local
 
 TRUST = '99_系统/设备授权/devices.json'
 ROOTS = set('AGENTS.md CLAUDE.md GEMINI.md README.md agent.md'.split())
@@ -164,7 +164,7 @@ def _verify_sig(h, oid, public):
 def _valid_path(path):
     parts = path.split('/')
     if (path not in ROOTS and path != TRUST and not
-            (len(parts) > 1 and parts[0] in TOPICS and path.endswith('.md'))):
+            (len(parts) > 1 and parts[0] in CARD_ROOTS and path.endswith('.md'))):
         raise ValueError('Unexpected Brain path')
     if any(not part or part.startswith('.') or '\\' in part for part in parts):
         raise ValueError('Unsafe Brain path')
@@ -193,6 +193,7 @@ def verify(h, *, state=None):
                '-z', '--untracked-files=all', env={'GIT_OPTIONAL_LOCKS': '0'})
     oid = branch = None
     dirty = False
+    finder_only = True
     for entry in raw.split('\0'):
         if not entry:
             continue
@@ -202,9 +203,13 @@ def verify(h, *, state=None):
             branch = entry[14:]
         elif not entry.startswith('# '):
             dirty = True
+            if not entry.startswith('? ') or Path(entry[2:]).name != '.DS_Store':
+                finder_only = False
     if branch != 'main' or oid != s['main']:
         raise ValueError('Unexpected main revision. Restore the last trusted snapshot.')
     if dirty:
+        if finder_only:
+            raise ValueError('Uncommitted Brain changes. Check untracked Finder .DS_Store files.')
         raise ValueError('Uncommitted Brain changes. Review the owner draft first.')
 
 
@@ -235,7 +240,7 @@ def _write(h, message, s, key, paths=None):
     if _pub(str(key) + '.pub') != s['owner']:
         raise ValueError('Unexpected owner key')
     if paths is not None:
-        expected = {str(Path(p).relative_to(h / 'Brain') if Path(p).is_absolute() else p)
+        expected = {unicodedata.normalize('NFC', str(Path(p).relative_to(h / 'Brain') if Path(p).is_absolute() else p))
                     for p in paths}
         if changed - expected:
             raise ValueError('Unrelated working tree changes')
@@ -258,6 +263,13 @@ def _write(h, message, s, key, paths=None):
         oid = _sign_commit(h, tree, s['main'], key, 'owner', message)
         _verify_sig(h, oid, s['owner'])
         _git(h, 'update-ref', 'refs/heads/main', oid, s['main'])
+        try:
+            _save(h, dict(s, main=oid))
+        except OSError:
+            # An error after atomic replacement may already have persisted the new tip.
+            if read(_dir(h) / 'state.json', {}).get('main') != oid:
+                _git(h, 'update-ref', 'refs/heads/main', s['main'], oid)
+                raise
     except Exception as exc:
         try:
             _git(h, 'read-tree', s['main'])
@@ -265,7 +277,6 @@ def _write(h, message, s, key, paths=None):
             exc.add_note('rollback failed: ' + type(rb_exc).__name__)
         raise
     s['main'] = oid
-    _save(h, s)
     return oid
 
 

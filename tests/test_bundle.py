@@ -79,7 +79,8 @@ class Bundle(WorkflowCase):
 
     def test_filename_delimiters_and_tamper(self):
         self.create('a__b', title='test__title_')
-        self.export(dict(id='a__b', revision=1))
+        self.create('b', title='another')
+        self.export(dict(id='a__b', revision=1), dict(id='b', revision=1))
         raw = self.out.read_text()
         for changed in (raw.replace('orders', 'other'),
                         raw.replace('"version":1', '"version":1,"version":1'),

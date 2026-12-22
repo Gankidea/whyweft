@@ -7,14 +7,16 @@ import tempfile
 import uuid
 from datetime import datetime, timezone, date, timedelta
 from pathlib import Path
+from unicodedata import normalize
 import json
 
 from . import search, vcs, weave
 from .common import atomic, safe, dump, locked, read, read_cache, slug, fsync_dir
-from .layout import CATS, TOPICS
+from .layout import CARD_ROOTS, CATS, GROUP_BY_CODE, GROUP_MARKER, TOPICS, group_path, matches_category
 
 PERIOD = {'short': 7, 'medium': 45, 'long': 180}
-STAGES = ('decision', 'test', 'delivery')
+STAGE_CATEGORY = {'decision': '03', 'test': '21', 'delivery': '40'}
+STAGES = tuple(STAGE_CATEGORY)
 REVIEWS = '99_系统/审核记录'
 EDITABLE = {'title', 'body', 'category', 'tier', 'subject', 'tags', 'depends_on',
             'sources', 'valid_until', 'section'}
@@ -86,6 +88,9 @@ def check(doc, identity=False):
 
 
 def path_for(home, c):
+    readme = home / 'Brain/README.md'
+    if c['category'] in GROUP_BY_CODE and readme.is_file() and readme.read_text().startswith(GROUP_MARKER):
+        return home / 'Brain' / group_path(c)
     title = _TITLE_SAFE.sub('_', c['title'])[:38]
     folder = home / 'Brain' / CATS[c['category']]
     if c['category'] == '40':
@@ -98,7 +103,7 @@ def path_for(home, c):
 def records(home):
     brain = home / 'Brain'
     cards, paths, decisions = {}, {}, {}
-    for path in (p for name in TOPICS for p in (brain / name).rglob('*.md')):
+    for path in (p for name in CARD_ROOTS for p in (brain / name).rglob('*.md')):
         parts = path.relative_to(brain).parts
         if len(parts) < 2 or '.git' in parts:
             continue
@@ -110,10 +115,10 @@ def records(home):
                 if row['id'] in decisions:
                     raise ValueError('Duplicate decision')
                 decisions[row['id']] = dict(row, group=path.stem)
-        elif '__' in path.name and parts[0] in TOPICS:
+        elif '__' in path.name:
             card = parse(path.read_text())
             check(card, identity=parts[0] == CATS['01'])
-            if card['id'] in cards or CATS[card['category']] != parts[0]:
+            if card['id'] in cards or not matches_category(parts[0], card['category']):
                 raise ValueError('Duplicate card or mismatched category')
             cards[card['id']] = card
             paths[card['id']] = path
@@ -124,7 +129,43 @@ def queue(home):
     return home / 'Workspace/queue'
 
 
-def submit(home, tool, scope, data, *, state=None, trust=None):
+def _inherit(event, supplied, old):
+    for key in ('category', 'tier', 'tags', 'depends_on', 'sources', 'valid_until', 'section'):
+        if key not in supplied and key in old:
+            if key != 'section' or event['category'] == old['category']:
+                event[key] = old[key]
+
+
+def _submission_check(db, event, supplied):
+    scope, day = event['scope'], now()
+    subject = search._norm(event['subject'])
+    target = event.get('target')
+    with search.open_reader(db) as conn:
+        if target:
+            old = search.get(db, scope, target, event['base'], conn=conn, today=day)
+            if (not old or old.get('pending') or old['scope'] != scope
+                    or search._norm(old['subject']) != subject):
+                return 'check_target'
+            _inherit(event, supplied, old)
+            if old['body'].strip() == event['body'].strip() and not (
+                    set(event['sources']) - set(old.get('sources', []))):
+                return 'no_change'
+        for cid, rev, pending in conn.execute(
+                'SELECT id,rev,pending FROM cards WHERE scope=? AND subject=? AND expires>?',
+                (scope, subject, day)):
+            if target and not pending:
+                continue
+            card = search.get(db, scope, cid, rev, conn=conn, today=day)
+            if not card:
+                continue
+            if not pending:
+                return 'read_before_update'
+            if (card.get('target') == target and card['body'].strip() == event['body'].strip()
+                    and not set(event['sources']) - set(card.get('sources', []))):
+                return 'already_pending'
+
+
+def submit(home, tool, scope, data, *, state=None, trust=None, db=None):
     """Accept only an allowlist of data, never metadata granting privileges."""
     if set(data) - EDITABLE - {'task', 'stage', 'event_key', 'derived_from', 'target', 'base'}:
         raise ValueError('Unknown field or attempted control field')
@@ -139,22 +180,37 @@ def submit(home, tool, scope, data, *, state=None, trust=None):
     if stage not in STAGES:
         raise ValueError('Unsupported milestone')
     target = data.get('target')
-    if target and (not slug(target) or type(data.get('base')) is not int or data['base'] < 1):
+    if ('target' in data or 'base' in data) and (
+            not slug(target) or type(data.get('base')) is not int or data['base'] < 1):
         raise ValueError('Supply target and base revision')
     if data.get('category') == '01':
         raise ValueError('Use the private identity suggestion inbox')
-    e = dict(category='02', subject=data['title'], tier='short', sources=[], tags=[],
+    e = dict(category=STAGE_CATEGORY[stage], subject=data['title'], tier='short', sources=[], tags=[],
              depends_on=[], derived_from=[])
     e.update(data)
     e.update(tool=slug(tool), scope=slug(scope), created_at=now(), kind='milestone')
     e['id'] = 'p_' + digest([tool, scope, task, stage, data.get('event_key') or data])[:32]
-    check(e)
+    # A guarded revision can specify a section before its category is inherited.
+    check(dict(e, section='') if db is not None and target and 'category' not in data else e)
     path = queue(home) / (e['id'] + '.json')
     old = read(path) or read(home / 'Workspace/receipts' / path.name)
     if old:
+        if target:
+            _inherit(e, data, old)
+        elif 'category' not in data and old.get('category') == '02':
+            e['category'] = old['category']  # Preserve retries across changes to defaults.
         if dict(old, created_at=e['created_at']) != dict(e, recorded_at=old['recorded_at']):
             raise ValueError('Event key reused for different content')
         return {'id': e['id'], 'duplicate': True}
+    signal = re.sub(r'[^\w]+', '', search._norm(e['body']))
+    if signal in ('', 'ok', 'done', 'passed', 'thanks', '收到', '谢谢', '收到谢谢', '已完成',
+                  '完成', '测试通过', '全部通过', '无变化', '同上', '继续', '好的'):
+        return {'skipped': 'no_signal'}
+    if db is not None:
+        reason = _submission_check(db, e, data)
+        if reason:
+            return {'skipped': reason}
+        check(e)
     e['recorded_at'] = datetime.now(timezone.utc).isoformat()
     atomic(path, dump(e))
     return {'id': e['id'], 'queued': True}
@@ -944,7 +1000,7 @@ def _try_main_incremental_sync(home, db, marker, hashes_file, base_file,
     card_changes: list[tuple[str, str, str]] = []
     for status, rel in main_diff:
         parts = rel.split('/')
-        if len(parts) < 2 or '.git' in parts or parts[0] not in TOPICS or not rel.endswith('.md'):
+        if len(parts) < 2 or '.git' in parts or parts[0] not in CARD_ROOTS or not rel.endswith('.md'):
             return None, False
         if len(parts) == 3 and (parts[0] + '/' + parts[1]) == REVIEWS:
             if status != 'A':
@@ -1069,7 +1125,7 @@ def _try_main_incremental_sync(home, db, marker, hashes_file, base_file,
             check(card, identity=(top_dir == CATS['01']))
         except (OSError, ValueError, KeyError, TypeError, UnicodeDecodeError):
             return None, False
-        if (CATS.get(card['category']) != top_dir
+        if (not matches_category(top_dir, card['category'])
                 or card['category'] == '01'
                 or card['id'] in added_cards
                 or card['subject'].casefold() != search._norm(card['subject'])):
@@ -1406,9 +1462,16 @@ def _write(home, changes, rows, action, paths, batch=None):
     vcs.verify(home)
     head = vcs.head(home)
     updates: dict[Path, str | None] = {}
+    destinations = set()
     for c in changes:
         check(c, c['category'] == '01')
         dest = path_for(home, c)
+        key = normalize('NFC', str(dest)).casefold()
+        old = paths.get(c['id'])
+        if (key in destinations or dest.is_symlink()
+                or (dest.exists() and (not old or not old.samefile(dest)))):
+            raise ValueError('Card destination collision')
+        destinations.add(key)
         if c['id'] in paths and paths[c['id']] != dest:
             updates[paths[c['id']]] = None
         updates[dest] = card_text(c)
@@ -1624,16 +1687,24 @@ def apply_markdown(home, cid, raw):
     return owner_change(home, 'edit', cid, changes)
 
 
+def signed_card(home, oid, cid, names):
+    """An ID can itself contain '__'. Resolve suffix matches using signed metadata."""
+    blobs = vcs.read_blobs_at(home, oid, names)
+    if blobs is None:
+        raise ValueError('Unreadable card')
+    matches = [(name, parse(raw.decode())) for name, raw in blobs.items()]
+    matches = [(name, card) for name, card in matches if card['id'] == cid]
+    if len(matches) > 1:
+        raise ValueError('Ambiguous historical record')
+    return matches[0] if matches else (None, None)
+
+
 def historical(home, oid, cid):
     if not re.fullmatch('[a-f0-9]{40}', oid) or not vcs._ancestor(home, oid, vcs.head(home)):
         raise ValueError('Use a full main ancestor commit ID')
     names = vcs._git(home, 'ls-tree', '-rz', '--name-only', oid).split('\0')
-    matches = [n for n in names if n.endswith('__' + slug(cid) + '.md')]
-    if not matches:
-        return None
-    if len(matches) != 1:
-        raise ValueError('Ambiguous historical record')
-    return parse(vcs._git(home, 'show', oid + ':' + matches[0]))
+    suffix = '__' + slug(cid) + '.md'
+    return signed_card(home, oid, cid, [n for n in names if n.endswith(suffix)])[1]
 
 
 def undo(home, oid, apply=False):

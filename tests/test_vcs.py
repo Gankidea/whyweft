@@ -138,6 +138,106 @@ class TransportTest(unittest.TestCase):
         h = self.root / 'Whyweft'
         initialize(h, self.owner, 'test')
         vcs.verify(h)
+        self.assertFalse((h / 'Brain/03_决策').exists())
+        self.assertIn('03_决策', (h / 'Brain/README.md').read_text())
+
+    def test_compact_layout_requires_owner_and_exact_preview(self):
+        from whyweft import layout
+        b = self.a / 'Brain'
+        (b / 'README.md').write_text(layout.legacy_navigation())
+        for d in ('04_目标与规划', '21_技术知识', '10_想法'):
+            (b / d).mkdir()
+            (b / d / 'INDEX.md').write_text(layout.legacy_index(d))
+        (b / '21_技术知识' / 'note.md').write_text('extra')
+        (b / '10_想法/INDEX.md').write_text('owner notes')
+        vcs.commit(self.a, 'old layout')
+        before = vcs.head(self.a)
+        report = layout.compact(self.a)
+        self.assertEqual(report['folders'], ['04_目标与规划'])
+        self.assertEqual(before, vcs.head(self.a))
+        with self.assertRaises(ValueError):
+            layout.compact(self.a, '0' * 40)
+        with patch.dict(os.environ, WHYWEFT_OWNER_KEY=''):
+            with self.assertRaises(ValueError):
+                layout.compact(self.a, before)
+        with patch.object(vcs, 'commit', side_effect=ValueError('stopped')):
+            with self.assertRaises(ValueError):
+                layout.compact(self.a, before)
+        vcs.verify(self.a)
+        layout.compact(self.a, before)
+        self.assertFalse((b / '04_目标与规划').exists())
+        self.assertTrue((b / '21_技术知识/INDEX.md').exists())
+        self.assertEqual((b / '10_想法/INDEX.md').read_text(), 'owner notes')
+        self.assertFalse(layout.compact(self.a)['folders'])
+        vcs.verify(self.a)
+
+    def test_signed_regroup_survives_sync_history_and_new_writes(self):
+        from whyweft import bundle, layout, store
+        b = self.a / 'Brain'
+        (b / 'README.md').write_text(layout.legacy_navigation())
+        (b / '40_项目').mkdir()
+        (b / '40_项目/INDEX.md').write_text(layout.legacy_index('40_项目'))
+        vcs.commit(self.a, 'old layout')
+        data = dict(scope='alpha', title='迁移标题', body='正文', category='40', section='问题记录')
+        store.owner_change(self.a, 'create', 'memo', data)
+        self.pair()
+        store.synchronize(self.a)
+        before = vcs.head(self.a)
+        original, paths, _ = store.records(self.a)
+        raw = paths['memo'].read_bytes()
+        plan = layout.compact(self.a)
+        self.assertEqual(plan['folders'], ['40_项目'])
+        self.assertEqual(plan['moves'], 1)
+        self.assertEqual(before, vcs.head(self.a))
+        with patch.object(vcs, 'commit', side_effect=ValueError('stopped')):
+            with self.assertRaises(ValueError):
+                layout.compact(self.a, before)
+        self.assertEqual(paths['memo'].read_bytes(), raw)
+        vcs.verify(self.a)
+        with patch.object(vcs, '_save', side_effect=OSError('disk full')):
+            with self.assertRaises(OSError):
+                layout.compact(self.a, before)
+        self.assertEqual(vcs.head(self.a), before)
+        self.assertEqual(paths['memo'].read_bytes(), raw)
+        self.assertFalse((b / '05_记录').exists())
+        vcs.verify(self.a)
+        layout.compact(self.a, before)
+        self.assertFalse((b / '40_项目').exists())
+        self.assertEqual(layout.compact(self.a)['moves'], 0)
+        store.synchronize(self.a)
+        store.synchronize(self.b)
+        cards, paths, _ = store.records(self.b)
+        self.assertEqual(cards, original)
+        self.assertEqual(paths['memo'].parent.name, '05_记录')
+        self.assertEqual(paths['memo'].read_bytes(), raw)
+        self.assertEqual(store.historical(self.b, before, 'memo'), original['memo'])
+        bundle._check_versions(self.b, dict(scope='alpha', items=[dict(id='memo', revision=1)]))
+        store.database(self.b, force=True)
+        store.owner_change(self.a, 'edit', 'memo', dict(title='新标题', category='03', section=''))
+        store.synchronize(self.a)
+        store.synchronize(self.b)
+        store.database(self.b)
+        self.assertEqual(store.records(self.b)[1]['memo'].parent.name, '01_决策')
+        store.owner_change(self.a, 'restore', 'memo', before)
+        self.assertEqual(store.records(self.a)[0]['memo']['revision'], 3)
+        self.assertEqual(store.records(self.a)[1]['memo'].parent.name, '05_记录')
+
+    def test_compact_preserves_custom_files_and_rejects_existing_destination(self):
+        from whyweft import layout, store
+        b = self.a / 'Brain'
+        (b / 'README.md').write_text(layout.legacy_navigation())
+        vcs.commit(self.a, 'legacy')
+        store.owner_change(self.a, 'create', 'memo', dict(scope='demo', category='21',
+                                                          title='测试', body='正文'))
+        card = store.records(self.a)[0]['memo']
+        dest = b / layout.group_path(card)
+        dest.parent.mkdir()
+        dest.write_text('owner notes')
+        vcs.commit(self.a, 'custom notes')
+        with self.assertRaises(ValueError):
+            layout.compact(self.a, vcs.head(self.a))
+        self.assertEqual(dest.read_text(), 'owner notes')
+        vcs.verify(self.a)
 
     def test_trust_cache_immutable_invalidates_on_main_change_and_bounded(self):
         real_run = vcs._run
@@ -223,6 +323,16 @@ class TransportTest(unittest.TestCase):
             vcs.verify(self.a)
         subprocess.run(['git', '-C', str(self.a / 'Brain'), 'checkout', '-q', 'main'], check=True)
         vcs.verify(self.a)
+
+    def test_finder_only_diagnostic_keeps_the_clean_tree_gate(self):
+        finder = self.a / 'Brain' / '.DS_Store'
+        finder.write_bytes(b'cache')
+        with self.assertRaisesRegex(ValueError, 'Finder'):
+            vcs.verify(self.a)
+        (self.a / 'Brain' / 'manual.md').write_text('draft')
+        with self.assertRaisesRegex(ValueError, 'owner draft'):
+            vcs.verify(self.a)
+        self.assertTrue(finder.exists())
 
     def test_checked_json_corrupt_self_heals_and_rejects_symlink(self):
         vcs.append(self.a, self.e)
@@ -322,10 +432,10 @@ class TransportTest(unittest.TestCase):
                 h1 / 'Workspace/queue',
                 h1 / 'Workspace/身份建议',
                 h1 / 'Workspace/receipts',
-                h1 / 'Workspace/links',
                 h1 / 'Private',
                 *(h1 / 'Private' / d for d in layout.PRIVATE.split()),
             ]
+            self.assertFalse((h1 / 'Workspace/links').exists())
             for d in checked:
                 info = d.lstat()
                 self.assertTrue(stat.S_ISDIR(info.st_mode), str(d))

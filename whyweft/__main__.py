@@ -18,6 +18,9 @@ def cli():
     default = local if (local / 'Workspace/vcs/state.json').is_file() else Path.home() / 'Documents/Whyweft'
     p.add_argument('--home', type=Path, default=default)
     sub = p.add_subparsers(dest='command', required=True)
+    compact = sub.add_parser('compact-layout', help='Preview grouping signed cards and retiring default indexes')
+    compact.add_argument('--apply', metavar='REVIEWED_HEAD', help='Owner only, sign the reviewed cleanup')
+    compact.set_defaults(handler=lambda h, a: layout.compact(h, a.apply))
     init = sub.add_parser('init', help='Create a local vault using WHYWEFT_OWNER_KEY')
     init.add_argument('--device', required=True)
     for cmd in ('status', 'sync', 'reindex'):

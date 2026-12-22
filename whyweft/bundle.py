@@ -9,7 +9,7 @@ from pathlib import Path
 
 from . import api, store, vcs
 from .common import artifact_digest, artifact_loads, dump, safe, slug
-from .layout import CATS, GROUP_BY_CODE
+from .layout import CATS, FOLDERS, GROUP_BY_CODE, matches_category
 
 _LIMIT = 65536
 
@@ -99,7 +99,7 @@ def _check_versions(home, body):
     oid = state['main']
     vcs._verify_sig(home, oid, state['owner'])
     heads = vcs._heads(home)
-    folders = [CATS[code] for code in GROUP_BY_CODE]
+    folders = [CATS[code] for code in GROUP_BY_CODE] + list(FOLDERS.values())
     tree = vcs._git(home, 'ls-tree', '-rz', oid, '--', *folders)
     paths = {}
     for entry in tree.split('\0'):
@@ -121,15 +121,11 @@ def _check_versions(home, body):
         if cid in visiting:
             raise ValueError('Cyclic dependency')
         if cid not in cards:
-            names = paths.get(cid, [])
-            if len(names) != 1:
-                raise ValueError('Missing or ambiguous card')
-            blobs = vcs.read_blobs_at(home, oid, names)
-            if not blobs:
-                raise ValueError('Unreadable card')
-            card = store.parse(blobs[names[0]].decode())
+            name, card = store.signed_card(home, oid, cid, paths.get(cid, []))
+            if card is None:
+                raise ValueError('Missing card')
             store.check(card)
-            if (card['id'] != cid or CATS[card['category']] != names[0].split('/')[0]
+            if (not matches_category(name.split('/')[0], card['category'])
                     or card['status'] != 'active' or card.get('pending')
                     or type(card['revision']) is not int or not card.get('review_due')
                     or card['review_due'] <= today or (card.get('valid_until') or '9999-12-31') <= today):

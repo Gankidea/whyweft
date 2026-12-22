@@ -260,14 +260,14 @@ def _dispatch(home, req, rebuild_lock=None, *, observed=None):
         if action == 'submit' and 'expected_scope' in data:
             # Check under the same lock as routing. Keep the guard out of the event ID.
             payload = data.copy()
-            if payload.pop('expected_scope') != scope:
+            if payload.pop('expected_scope') != scope or scope == 'global':
                 raise ValueError('Project scope mismatch')
-        if action in ('submit', 'suggest'):
+        if action == 'suggest' or (action == 'submit' and 'expected_scope' not in data):
             return api.call(home, rule['tool'], scope, action, payload, rule['profile'])
         ctx = api.check_read_access(home)
         db = store.database(home, ctx=ctx) if force else store.database_if_ready(home, ctx=ctx, sync_queue=True)
         if db is not None:
-            return api.call(home, rule['tool'], scope, action, data, rule['profile'], db=db, ctx=ctx,
+            return api.call(home, rule['tool'], scope, action, payload, rule['profile'], db=db, ctx=ctx,
                             grant_id=gid, expiring=rule['expires'] <= time.time() + 86400)
 
     with locked(home):

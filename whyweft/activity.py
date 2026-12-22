@@ -34,7 +34,8 @@ def _update(state, tool, scope, action, data, result, now):
     if result is None:
         row.update(last_failure=now, failed_action=action)
         return
-    row['last_' + action] = now
+    skipped = action == 'submit' and 'skipped' in result
+    row['last_skipped' if skipped else 'last_' + action] = now
     if action == 'open':
         row['last_scope'] = 'global' if scope == 'global' else 'project'
     if action == 'submit' or (action == 'open' and 'expect_stage' in data):
@@ -91,7 +92,7 @@ def report(home, proposal=None, *, now=None):
         for tool in TOOLS:
             row = state['agents'].get(tool, {})
             values = {}
-            for key in (*ACTIONS, 'failure'):
+            for key in (*ACTIONS, 'failure', 'skipped'):
                 stamp = row.get('last_' + key)
                 if type(stamp) is int:
                     values['last_' + key] = stamp

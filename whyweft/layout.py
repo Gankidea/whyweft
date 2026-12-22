@@ -1,5 +1,8 @@
 """A small human-readable starting vault. Only Brain goes to Git."""
 import os
+import re
+from datetime import date
+from unicodedata import normalize
 from pathlib import Path
 import stat
 import tempfile
@@ -32,10 +35,15 @@ GROUPS = {
     '知识': ('20', '21', '60'), '记录': ('02', '30', '40', '50', '70', '80'),
 }
 GROUP_BY_CODE = {code: group for group, codes in GROUPS.items() for code in codes}
+FOLDERS = {name: f'{n:02d}_{name}' for n, name in enumerate(GROUPS, 1)}
+CARD_ROOTS = (*TOPICS, *FOLDERS.values())
+GROUP_MARKER = '<!-- Whyweft groups v1 -->'
 MEMORY_RULES = (
     '查找时 category 可用决策、计划、方法、知识、记录或原编号。先按主题查，再按 id 和 revision 核对原文。'
     '写入用两位编号，决策 03、测试 21、交付 40。标题写对象和结论，范围与分组由系统显示。'
     '正文写依据、结论和适用边界，同一主题沿用 subject。'
+    '不提交闲聊、例行通过、重复状态或无新依据的进度。先查同主题，已有结论用 target 和 base 提修订，'
+    '写清变化与新证据。skipped 表示未入队，勿换标识重投。'
 )
 
 
@@ -96,7 +104,7 @@ def local(home):
     ensure_private_dir(home)
     home_resolved = home.resolve()
     for sub in ['00_收件箱', 'Workspace/First-Weave', 'Backups', 'Workspace/queue',
-                'Workspace/身份建议', 'Workspace/receipts', 'Workspace/links',
+                'Workspace/身份建议', 'Workspace/receipts',
                 *('Private/' + d for d in PRIVATE.split())]:
         cur = home
         for part in Path(sub).parts:
@@ -106,6 +114,9 @@ def local(home):
             ensure_private_dir(cur)
             if not cur.resolve().is_relative_to(home_resolved):
                 raise ValueError('Unsafe local directory')
+    links = home / 'Workspace/links'
+    if links.exists() or links.is_symlink():
+        ensure_private_dir(links)
     if not (home / 'README.md').exists():
         atomic(home / 'README.md', '# Whyweft\n仅 Brain 参与 Git。Private 不接入检索。'
                '同账号权限无法阻止其他进程读取，敏感内容请使用隔离账号和加密存储。\n')
@@ -134,6 +145,138 @@ def initialize(home, key, device):
     return {'home': str(home), 'device': device, 'head': vcs.head(home)}
 
 
+def legacy_navigation():
+    return ('# Whyweft\n\n文件可手动阅读。请先在库外编辑副本，再通过本人审核提交。\n\n' +
+            ''.join(f'- [{d}]({d}/INDEX.md)\n' for d in TOPICS))
+
+
+def legacy_index(folder):
+    return f'# {folder}\n\n' + '\n'.join('- ' + s for s in TOPICS[folder].split()) + '\n'
+
+
+def navigation():
+    lines = [GROUP_MARKER, '# Whyweft', '', '签名原件按需建目录。请在库外编辑副本，经本人审核提交。下列编号为分类元数据。', '']
+    for group, codes in GROUPS.items():
+        lines.extend([f'## {FOLDERS[group]}', ''])
+        for code in codes:
+            name = CATS[code]
+            lines.append(f'- {name}　{TOPICS[name]}')
+        lines.append('')
+    lines.extend(['## 独立管理', '', '身份、归档、系统与附件沿用原有权限和路径。', ''])
+    return '\n'.join(lines)
+
+
+def matches_category(folder, category):
+    return folder == CATS[category] or folder == FOLDERS.get(GROUP_BY_CODE.get(category))
+
+
+def group_path(card):
+    group = GROUP_BY_CODE[card['category']]
+    scope, cid = slug(card['scope']), slug(card['id'])
+    label = display_title(card).removeprefix(f'【{scope}·{group}】')
+    label = re.sub(r'[^\w-]+', '_', normalize('NFC', label)).strip('_')[:32] or '记忆'
+    label = label.encode()[:66].decode(errors='ignore')
+    created = date.fromisoformat(card['created_at']).isoformat()
+    return Path(FOLDERS[group]) / f'{created}_{scope}_{label}__{cid}.md'
+
+
+def unused_indexes(brain, moving=()):
+    result = []
+    for d in TOPICS:
+        folder = brain / d
+        if d in (CATS['01'], CATS['99']) or folder.is_symlink() or not folder.is_dir():
+            continue
+        index = folder / 'INDEX.md'
+        if (index.is_symlink() or not index.is_file() or index.stat().st_nlink != 1
+                or index.read_bytes() != legacy_index(d).encode()):
+            continue
+        if all(p == index or p in moving or (p.is_dir() and not p.is_symlink())
+               for p in folder.rglob('*')):
+            result.append(d)
+    return result
+
+
+def compact(home, apply=None):
+    """Move signed blobs unchanged. Never rewrite history or sign during preview."""
+    from . import api, store, vcs
+    ctx = api.check_read_access(home)
+    head = ctx['state']['main']
+    cards, paths = store.snapshot(home, ctx=ctx)[:2]
+    brain = home / 'Brain'
+    readme = brain / 'README.md'
+    if readme.is_symlink() or not readme.is_file() or readme.stat().st_nlink != 1:
+        raise ValueError('Check the signed navigation file')
+    old = readme.read_bytes().decode()
+    if old not in (legacy_navigation(), navigation()):
+        raise ValueError('Preserve customized navigation')
+    moves = {}
+    destinations = set()
+    for cid, card in cards.items():
+        if card['status'] != 'active' or card['category'] not in GROUP_BY_CODE:
+            continue
+        src, dst = paths[cid], brain / group_path(card)
+        key = str(dst).casefold()
+        if key in destinations or dst.parent.is_symlink():
+            raise ValueError('Grouped destination collision')
+        destinations.add(key)
+        if src == dst or (dst.exists() and not dst.is_symlink() and src.samefile(dst)):
+            continue
+        if src.stat().st_nlink != 1 or dst.exists() or dst.is_symlink():
+            raise ValueError('Unsafe grouped destination')
+        moves[src] = dst
+    folders = unused_indexes(brain, moves)
+    report = dict(head=head, folders=folders, moves=len(moves), navigation=old != navigation())
+    if apply is None:
+        return report
+    if apply != head:
+        raise ValueError('Preview the current main before signing')
+    vcs.require_owner(home)
+    if not (folders or moves or report['navigation']):
+        return report
+    previous, moved, created = {}, {}, set()
+    vcs.verify(home, state=ctx['state'])
+    try:
+        for src, dst in moves.items():
+            if not dst.parent.exists():
+                dst.parent.mkdir(mode=0o700)
+                created.add(dst.parent)
+            os.link(src, dst, follow_symlinks=False)
+            moved[src] = dst
+            src.unlink()
+        for d in folders:
+            p = brain / d / 'INDEX.md'
+            if p.is_symlink() or p.read_bytes() != legacy_index(d).encode():
+                raise ValueError('Template changed during review')
+            p.unlink()
+            previous[p] = legacy_index(d)
+        if report['navigation']:
+            previous[readme] = old
+            atomic(readme, navigation())
+        report['commit'] = vcs.commit(home, 'Group memory cards and consolidate navigation',
+                                      [*previous, *moves, *moves.values()])
+    except BaseException:
+        if vcs.head(home) == head:
+            for src, dst in moved.items():
+                if not src.exists():
+                    os.link(dst, src, follow_symlinks=False)
+                if src.samefile(dst):
+                    dst.unlink()
+            for path, text in previous.items():
+                if not path.exists() or (path == readme and path.read_text() == navigation()):
+                    atomic(path, text)
+            for folder in created:
+                if not any(folder.iterdir()):
+                    folder.rmdir()
+        raise
+    parents = {p.parent for p in previous if p != readme}
+    for src in moves:
+        parents.update(src.parents[:len(src.relative_to(brain).parts) - 1])
+    for folder in sorted(parents, key=lambda p: -len(p.parts)):
+        if not folder.is_symlink() and not any(folder.iterdir()):
+            folder.rmdir()
+    return report
+
+
 def _templates(home):
     local(home)
     brain = home / 'Brain'
@@ -141,10 +284,7 @@ def _templates(home):
     for name in ['AGENTS.md', 'CLAUDE.md', 'GEMINI.md']:
         atomic(brain / name, ENTRY)
     atomic(brain / 'agent.md', ROUTE)
-    atomic(brain / 'README.md', '# Whyweft\n\n文件可手动阅读。请先在库外编辑副本，再通过本人审核提交。\n\n' +
-           ''.join(f'- [{d}]({d}/INDEX.md)\n' for d in TOPICS))
-    for d, sections in TOPICS.items():
-        atomic(brain / d / 'INDEX.md', f'# {d}\n\n' + '\n'.join('- ' + s for s in sections.split()) + '\n')
+    atomic(brain / 'README.md', navigation())
     atomic(brain / '99_系统/文件模板/决定.md',
            '# 决定\n\n## 背景与约束\n\n## 选择与理由\n\n## 放弃的方案\n\n## 证据\n\n## 什么变化会使我重新考虑\n')
     atomic(brain / '99_系统/文件模板/技术.md',
