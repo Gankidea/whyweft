@@ -143,6 +143,7 @@ class TestMaintenance(unittest.TestCase):
         text = catalog.read_text()
         self.assertIn('title_global', text)
         self.assertIn('title_demo', text)
+        self.assertIn('【demo·方法】title_demo', text)
         self.assertNotIn('private profile', text)
         self.assertNotIn('pending title', text)
         self.assertNotIn('body', text)

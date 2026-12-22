@@ -20,6 +20,14 @@ launchctl bootout "gui/$(id -u)" "$PLIST"
 
 同步异常时会在本机可核验快照上尝试日结并报告失败。远端异常时不要根据本地日报执行高影响操作。授权或快照无法通过检查时需先修复。定时进程不负责审核、删除、强推或修改系统配置。
 
+## 确认助手是否实际读取
+
+本人可在任务前后运行 `ww doctor --agents`，比较每种工具最近一次成功的 `open`、`search`、`read`、`submit` 及失败动作的 Unix 秒时间戳。查看最近开场的范围类型、有效和可写授权数、24 小时内到期数。新代理启用前的活动不回填。统计按授权工具汇总，多会话可能共用标识，需结合宿主调用记录判断是否自动触发。
+
+可写项目用 `open` 的 `task` 和 `expect_stage` 登记预期。同工具、项目、任务和阶段的成功提交关闭预期，满 900 秒仍未关闭计入 `overdue`。未登记的任务无法检测漏提。普通问答无需登记。
+
+`ww doctor --agents --proposal p_…` 只筛选指定候选的跨工具读取回执，参数换成完整候选 ID。核对发送方、读取方、版本和时间。单次从头返回全部正文记为 `full`，分页只记 `partial`，不能据此推断模型理解、审批或远端同步。预期和读取回执分别最多保留 128 条，存于本机 Workspace，记录失败不会中断业务请求。
+
 ## 外部附件
 
 用 `ww link-asset asset_demo "$FILE"` 将源文件与不透明 ID 绑定。共享说明卡只写 `asset_demo` 和经审核的摘要。映射存于本机 Workspace/links。原件必须为库外普通文件，不接受符号链接和硬链接。
@@ -55,6 +63,30 @@ git -C "$RESTORE/archive.git" rev-parse refs/heads/main
 - 只读核验 SQLite 索引 schema 版本与 `PRAGMA quick_check(1)` 完整性；
 - 仅统计活跃/过期本地授权与已登记项目目录存在/缺失数量，并可选对 broker socket 做轻量探活；
 - 复用 `upgrade-hosts --dry-run` 只读汇总宿主配置漂移并输出修复建议。
+
+### 比较体检与预演同步
+
+源码版 `ww doctor --snapshot` 保留版本、检查状态和选定计数，去掉时间、路径、详情和建议。可比较两次 `digest`，发生变化时用完整 `ww doctor` 定位原因。相同摘要只表示这些字段一致。
+
+`ww sync-plan` 比较记忆库本地分支与最近保留的 `refs/whyweft/in/`，不会刷新远端、写缓存、签署或合并。它只检查提交关系与提案文件的对象标识。快照可能过时或缺失，`suspected_rollback` 是复核提示。工具分支的 `duplicate` 指同 ID 同内容，`conflict` 指同 ID 不同内容。主线分歧、祖先关系未知、旧代提示均需人工核实。预演没有执行入口，不能代替签名和权限验证。
+
+## 离线核对选定版本
+
+源码版 `export-bundle` 只供本人使用。把要分享的版本另存为库外 JSON 数组，按 ID 升序列出 1 至 100 个同范围条目。示例使用合成 ID。
+
+~~~json
+[{"id":"d17","revision":2},{"id":"d18","revision":1,"summary":"仅适用于单次付款。"}]
+~~~
+
+~~~sh
+ww export-bundle --scope orders --selection selection.json --out orders.json
+ww verify-bundle orders.json
+ww verify-bundle orders.json --expected "$DIGEST"
+~~~
+
+导出核对当前已签主线、选定版本、依赖和相关审批证据。使用普通文件和真实目录，选择文件与输出都放在库外。输出要求文件系统支持硬链接，权限为 0600，目标已存在时拒绝覆盖。选择文件和知识包分别限制在 64 KiB。
+
+正文、附件和来源不会随包传递。`summary` 是本人专门撰写的可选摘要，最多 240 个 UTF-8 字节。它未作为原卡正文签署。分享前请人工复核范围名、ID 和摘要，敏感信息过滤无法保证匿名。验证无需记忆库或签名权限。只确认文件内部一致时，`self_consistent` 为 true，`matched` 为空。通过独立可信渠道取得导出时的摘要并传入 `--expected`，匹配后 `matched` 才为 true。摘要不符则命令失败。离线检查无法确定作者、原文真实性或后续撤回状态，也不会挂载、导入或执行包内内容。
 
 ## 本机记忆目录
 

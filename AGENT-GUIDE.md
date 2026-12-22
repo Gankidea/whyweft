@@ -53,6 +53,47 @@ python3 -m whyweft client --credential "$RUN/workbuddy/demo.key" search '{"text"
 
 另一工具应看见「未核实」。可用 read 传 id、revision 和可选的 offset，按 next 继续读取。精确检索用 search 的 symbol 字段。标记有用时向 mark 传 id、revision、task。stage 支持 decision、test、delivery。重复提交同一阶段时可附稳定 event_key，修订内容应换新键。身份建议只用 suggest 的 text 字段。命令行传入私人片段时用 - 读标准输入，避免进入命令历史。
 
+### 验证项目范围和自动提交
+
+在支持此功能的源码版中，客户端可运行 `python3 -m whyweft client --credential "$RUN/codex/demo.key" check --expect-scope demo`。请在已登记的项目目录使用当前工具自己的入口和预期项目名。范围不符时命令失败。匹配后会从有限的搜索结果中抽取一条已审核项目记录核对版本和正文，输出只含状态和统计。检查 `project_read` 与 `global_read` 两项。若返回 `no_project_sample`，说明本次没有抽到项目样本，可按项目关键词再查。项目范围为 `global` 时只验证共享读取。
+
+新版代理和客户端均就绪后，给项目 `submit` 附上 `"expected_scope":"demo"`。值取任务原定的项目名。代理在入队前核对当前范围，不匹配就拒绝。该字段不能改变授权或切换项目，也不参与去重。旧版或未传该字段时，务必先核对 `open` 的 `project_scope`。发现回退到 `global` 时停止提交项目内容，勿去掉校验重试。
+
+验收自动化时，在原生宿主新会话中观察首轮是否已有简报，再用一次实际测试或交付观察是否自动发起 `submit`。记录返回的候选 ID，另一个同项目宿主可按 ID 和版本核对「未核实」。`queued` 表示已本地入队，`duplicate` 表示已有相同事件。定时同步只处理已投递的记录，无法替代宿主触发，也不会自动审批。单独的 `check` 不测试提交。
+
+### 统一检索和命名
+
+1. 先核对 `open` 的项目范围和冲突。简报仅含少量条目。按任务关键词 `search`，必要时用 `category` 缩小范围。没有命中时先去掉分组，查共享结论时用 `global_only`。
+2. 对关键依据按 `id` 和整数 `revision` 调用 `read`，按需从 `next` 继续。核对范围、审核状态和适用条件，实际引用后才 `mark`。待审进展单列。
+3. 同一主题沿用 `subject`，如 `orders/payment-dedup`。更新已审核结论时先核对原版本，再指定 `target` 和 `base`。标题写对象和结论，如「分批付款按支付事件去重」。系统显示为「【demo·决策】分批付款按支付事件去重」。不要手写前缀，检索使用标题正文或分组字段。
+4. 正文写依据、结论和适用边界。确认决策用 `decision` 和 `03`，测试完成用 `test` 和 `21`，阶段交付用 `delivery` 和 `40`。同一事件重试保持 `task`、`stage` 和 `event_key` 一致。不同事件使用不同的事件标识。
+
+| 检索分组 | 可用于写入的原分类编号 |
+|---|---|
+| 决策 | 03 |
+| 计划 | 04、10 |
+| 方法 | 05、22 |
+| 知识 | 20、21、60 |
+| 记录 | 02、30、40、50、70、80 |
+
+分组只影响检索与展示，保留原目录、签名和版本。可在新会话先提出一个需要历史依据的真实问题，观察有没有自动简报、检索和定版读取。再用以下提示独立复核，区分主动调用与提示触发。
+
+> 仅用当前宿主授权核对目标项目。报告自动开场证据及项目范围，按主题查一条已审核记录并核对版本，另查一条共享结论。范围不符或授权失败就停止项目操作。若原生 MCP 支持且可写，登记此次测试的 task 和 expect_stage，完成后带 expected_scope 提交一条脱敏测试结果并读回。报告证据和未验证项，勿复用凭证、输出原文或自行审批。
+
+### 核对返回版本与依赖
+
+在支持此功能的源码版中，`open`、`search`、`read` 可传 `"receipt":true`。例如下列请求读取一页并列出必要依赖，示例 ID 请替换为实际命中。
+
+~~~json
+{"id":"d17","revision":1,"receipt":true,"evidence":true}
+~~~
+
+`receipt.digest` 绑定本次作用域、UTC 日期、分支状态及有序结果，包含返回的页内容和所选依赖视图。查询原文、画像、路由、同步时间和临时编号不参与摘要。回执不另存正文。完整响应仍含原始片段，请留在授权环境内。可将原始结果 JSON 通过标准输入交给 `ww verify-retrieval`。内部一致返回 `consistent`，加 `--expected "$DIGEST"` 可与独立保存的摘要比对，成功返回 `matched`。这只能核对返回内容，无法重放旧排名、认证来源或证明回答正确。
+
+确认已审摘要或正文确实有用后，可在同一授权和项目下给 `mark` 附上 `"receipt_id"`，值取自本地代理返回的 `receipt.id`。编号最长有效 15 分钟，代理保留最近 512 份可引用记录，重启清空。目录项、空页和待审项不签发对应引用。引用会重新检查版本有效性，失效编号需重新读取。同一任务和版本只计一次，保留首次提供的有效回执摘要。旧调用可省略编号，之后可补录，补录时 `counted` 仍为 false。
+
+`read` 的 `evidence` 清单只列出已审版本依赖，按 ID 去重排序。`complete` 表示已列全，`gap` 表示 4096 字节预算只能展示部分，`blocked` 表示待审或超出展示规模（256 个依赖、1024 条边）。`covered` 为已展示数，`required` 为总数，受阻时总数未知。原有依赖有效性检查始终完整执行，失效版本不可读。清单不推断语义支持或反对。
+
 ## 六款宿主的起点
 
 具体界面和触发能力以已安装版本为准。MCP stdio 的 [初始化](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle)、[消息传输](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) 与 [工具调用](https://modelcontextprotocol.io/specification/2025-11-25/server/tools) 已通过本地协议测试，不能据此判断任何一款宿主能自动开场。

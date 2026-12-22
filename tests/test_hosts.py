@@ -65,8 +65,8 @@ class HostWiring(unittest.TestCase):
     def test_mcp_ensure_idempotent_and_preserves(self):
         m = self.d / "mcp.json"
         m.write_text('{"mcpServers":{"other":{}}}')
-        m.write_text(hosts._mcp_update(m, "codex"))
-        self.assertIsNone(hosts._mcp_update(m, "codex"))
+        m.write_text(hosts._inspect_json_mcp(m, "codex")[0])
+        self.assertIsNone(hosts._inspect_json_mcp(m, "codex")[0])
         servers = json.loads(m.read_text())["mcpServers"]
         self.assertIn("whyweft", servers)
         self.assertIn("other", servers)
@@ -76,6 +76,29 @@ class HostWiring(unittest.TestCase):
         self.assertIn("open({})", self.block)
         self.assertIn("codex", self.block)
         self.assertNotIn("codex/whyweft", self.block)
+
+    def test_project_milestones_require_matching_writable_mcp(self):
+        for tool in hosts.wiring():
+            with self.subTest(tool=tool):
+                block = hosts.managed_block(tool)
+                for phrase in (
+                    f"v{hosts.layout.PROTOCOL_VERSION}", "核对简报 project_scope",
+                    "禁止向 global 投递项目内容", "明确里程碑", "命中目标项目、可写且支持相应参数",
+                    "open 附 task 和 expect_stage（decision/test/delivery）",
+                    "submit 提交脱敏摘要", "同一 task", "stage 取原 expect_stage",
+                    "expected_scope 填目标项目", "queued 或 duplicate 为 true", "禁止借用其他工具凭证",
+                ):
+                    self.assertIn(phrase, block)
+
+    def test_desktop_global_verification_is_host_local_and_read_only(self):
+        block = hosts.managed_block("deepseek-harness")
+        self.assertIn("DeepSeek Desktop 处理项目任务时，若 project_scope 为 global", block)
+        self.assertIn("自动从项目目录用本宿主已授权入口", block)
+        self.assertIn("$HOME/.whyweft-run/deepseek-harness/whyweft", block)
+        self.assertIn("只读验证。仅限 check/open/search/read", block)
+        self.assertIn("check 成功后 open 核对范围", block)
+        self.assertIn("写入交由项目专用 Web MCP", block)
+        self.assertNotIn("deepseek-harness", self.block)
 
     def test_bad_config_leaves_instructions_untouched(self):
         instr = self.d / ".claude/CLAUDE.md"
@@ -405,6 +428,7 @@ class HostWiring(unittest.TestCase):
         self.assertEqual(r5["diagnostics"]["codex"]["mcp"]["detail"], "symlink")
 
     def test_legacy_antigravity_block_upgrades_cleanly_for_gemini_and_unknown_host(self):
+        self.assertEqual(hosts.managed_block("gemini"), hosts.managed_block("antigravity"))
         (self.d / ".gemini").mkdir()
         gemini_md = self.d / ".gemini/GEMINI.md"
         legacy_ag = (

@@ -44,6 +44,32 @@ class WorkflowCase(unittest.TestCase):
 
 
 class Workflow(WorkflowCase):
+    def test_memory_groups_preserve_signed_titles_and_version_lookup(self):
+        self.create()
+        self.create('tech', category='21', title='回调验证')
+        self.create('ref', category='60', scope='global', title='【global·知识】回调资料')
+        self.create('other', category='21', scope='other', title='回调隔离')
+        before = vcs.head(self.home)
+        result = self.call('search', text='回调', category='知识')
+        titles = {r['id']: r['title'] for r in result['approved']}
+        self.assertEqual(titles, {'tech': '【orders·知识】回调验证', 'ref': '【global·知识】回调资料'})
+        self.assertEqual(self.call('read', id='tech', revision=1)['title'], titles['tech'])
+        self.assertEqual(self.call('open')['global_index'][0]['title'], titles['ref'])
+        self.assertEqual([r['id'] for r in self.call('search', category='21')['approved']], ['tech'])
+        self.assertEqual(self.call('search', category='知识', global_only=True)['approved'][0]['id'], 'ref')
+        self.assertEqual(self.cli('show', 'tech')['title'], '回调验证')
+        self.assertEqual(vcs.head(self.home), before)
+        with self.assertRaises(ValueError):
+            self.call('search', category='身份')
+
+    def test_grouped_title_preserves_proposal_retry_and_scope(self):
+        pid = self.call('submit', **self.work)['id']
+        row, = self.call('search', category='记录')['pending']
+        self.assertEqual(row['title'], '【orders·记录】分批回调测试')
+        self.assertEqual(self.call('submit', **self.work), dict(id=pid, duplicate=True))
+        self.assertEqual(self.call('search', category='记录', global_only=True)['pending'], [])
+        self.assertEqual(self.call('read', id=pid, revision=1)['title'], row['title'])
+
     def test_milestone_cli_and_new_revision(self):
         self.create()
         data = self.work | dict(target='d17', base=1)

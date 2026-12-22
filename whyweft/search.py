@@ -13,7 +13,8 @@ import tempfile
 import unicodedata
 from urllib.parse import quote
 
-from .common import fsync_dir
+from .common import dump, fsync_dir
+from .layout import GROUPS
 
 
 _HALF_LIFE = {"short": 3, "medium": 21, "long": 120}
@@ -382,7 +383,7 @@ def _valid(conn, doc, day, memo, refs=None, stats=None):
                 if stats is not None:
                     stats["dep_lookups"] = stats.get("dep_lookups", 0) + 1
                 row = conn.execute("""
-                    SELECT data FROM cards WHERE id=? AND rev=? AND pending=0
+                    SELECT data FROM cards WHERE id=? AND rev=? AND pending=0 AND category!='01'
                     AND scope IN (?, 'global') AND expires>?
                 """, (parent, version, node["scope"], day)).fetchone()
                 parent_doc = json.loads(row[0]) if row else None
@@ -398,17 +399,40 @@ def _usage_path(db):
     return Path(str(db) + ".usage")
 
 
-def get(db, scope, id, revision, *, today=None, conn=None):
+def _evidence(doc, refs):
+    """Project the validated dependency closure without additional lookups."""
+    blocked = dict(status="blocked", references=[], covered=0, required=None)
+    if doc.get("pending") or len(refs) > 1024:
+        return blocked
+    parents = {p["id"]: p for p in refs.values()}
+    if len(parents) > 256 or sum(len(p.get("depends_on", ())) for p in [doc, *parents.values()]) > 1024:
+        return blocked
+    result = dict(status="complete", references=[], covered=len(parents), required=len(parents))
+    remaining = 4096 - len(dump(result).encode())
+    for key in sorted(parents):
+        ref = {k: parents[key][k] for k in ("id", "revision", "scope")}
+        remaining -= len(dump(ref).encode()) + bool(result["references"])
+        if remaining < 0:
+            result.update(status="gap", covered=len(result["references"]))
+            break
+        result["references"].append(ref)
+    return result
+
+
+def get(db, scope, id, revision, *, today=None, conn=None, include_evidence=False):
     """Read exactly one visible version, never silently returning its replacement."""
     day = _day(today).isoformat()
     def _lookup(c):
         row = c.execute("""
-            SELECT data FROM cards WHERE id=? AND rev=? AND expires>?
+            SELECT data FROM cards WHERE id=? AND rev=? AND expires>? AND category!='01'
               AND (scope=? OR (pending=0 AND scope='global'))
         """, (id, revision, day, scope)).fetchone()
         if row:
             doc = json.loads(row[0])
-            if _valid(c, doc, day, {}, {}):
+            refs = {}
+            if _valid(c, doc, day, {}, refs):
+                if include_evidence:
+                    doc["evidence"] = _evidence(doc, refs)
                 return doc
         return None
     if conn is not None:
@@ -417,7 +441,7 @@ def get(db, scope, id, revision, *, today=None, conn=None):
         return _lookup(c)
 
 
-def mark(db, scope, id, revision, task, today=None):
+def mark(db, scope, id, revision, task, today=None, *, receipt_digest=None):
     """Accept a useful citation at most once per task and official version."""
     day = _day(today).isoformat()
     if not task or not task.strip():
@@ -430,8 +454,14 @@ def mark(db, scope, id, revision, task, today=None):
         conn.execute("""CREATE TABLE IF NOT EXISTS uses (
             id TEXT, rev INTEGER, task TEXT, day TEXT, PRIMARY KEY(id,rev,task)
         ) WITHOUT ROWID""")
-        return conn.execute("INSERT OR IGNORE INTO uses VALUES (?,?,?,?)",
-                            (id, revision, hashlib.sha256(task.encode()).digest(), day)).rowcount == 1
+        key = (id, revision, hashlib.sha256(task.encode()).digest())
+        counted = conn.execute("INSERT OR IGNORE INTO uses VALUES (?,?,?,?)", (*key, day)).rowcount == 1
+        if receipt_digest:
+            conn.execute("""CREATE TABLE IF NOT EXISTS citations (
+                id TEXT, rev INTEGER, task TEXT, digest TEXT, PRIMARY KEY(id,rev,task)
+            ) WITHOUT ROWID""")
+            conn.execute("INSERT OR IGNORE INTO citations VALUES (?,?,?,?)", (*key, receipt_digest))
+        return counted
 
 
 def _counts(conn, db, today, keys=None):
@@ -480,10 +510,11 @@ def _candidates(conn, scopes, pending, day, units, subject, bound, exact, catego
 
     # Limit each ordered stream after dependency checks so stale hits cost no slots.
     base = "cards.scope=? AND cards.pending=? AND cards.expires>?"
-    if category:
-        base += " AND cards.category=?"
+    categories = GROUPS.get(category, (category,)) if category else ()
+    if categories:
+        base += " AND cards.category IN (" + ",".join("?" for _ in categories) + ")"
     for scope in scopes:
-        params = (scope, pending, day) + ((category,) if category else ())
+        params = (scope, pending, day, *categories)
         if not units:
             rows = conn.execute(
                 f"SELECT data FROM cards WHERE {base} ORDER BY conflict DESC,created DESC,id", params)

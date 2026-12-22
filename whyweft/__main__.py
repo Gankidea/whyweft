@@ -7,8 +7,8 @@ import sqlite3
 import subprocess
 import sys
 
-from . import __version__, api, bridge, doctor, hosts, layout, maintenance, receipts, store, vcs, weave
-from .common import dump, locked, slug
+from . import __version__, api, bridge, bundle, doctor, hosts, layout, maintenance, receipts, retrieval, store, vcs, weave
+from .common import artifact_loads, dump, locked, slug
 
 
 def cli():
@@ -23,6 +23,9 @@ def cli():
     for cmd in ('status', 'sync', 'reindex'):
         sub.add_parser(cmd)
     sub.add_parser('review-queue', help='Owner-only compact list of pending proposals')
+    vr = sub.add_parser('verify-retrieval', help='Check a receipt-bearing response from stdin offline')
+    vr.add_argument('--expected', help='Independently retained retrieval digest')
+    vr.set_defaults(unlocked=True)
     uh = sub.add_parser('upgrade-hosts', help='Refresh host instructions and supported MCP registrations')
     uh.add_argument('--tools', nargs='+')
     uh.add_argument('--dry-run', action='store_true', help='Inspect planned changes and MCP path drift without writing files')
@@ -53,6 +56,7 @@ def cli():
     a.add_argument('--file', type=Path)
     a.add_argument('--profile', action='append', default=[])
     vcs.commands(sub)
+    bundle.commands(sub)
     weave.commands(sub)
     bridge.commands(sub)
     maintenance.commands(sub)
@@ -63,12 +67,23 @@ def cli():
 
 def run(h, a):
     cmd = a.command
+    if cmd == 'verify-retrieval':
+        raw = sys.stdin.buffer.read(bridge.LIMIT + 1)
+        try:
+            if len(raw) <= bridge.LIMIT:
+                result = artifact_loads(raw.decode())
+                digest = result['receipt']['digest']
+                if retrieval.verify(result) and (a.expected is None or a.expected == digest):
+                    return dict(status='matched' if a.expected is not None else 'consistent', digest=digest)
+        except (KeyError, AttributeError, TypeError, ValueError, RecursionError):
+            pass
+        raise ValueError('Invalid retrieval receipt or digest mismatch')
     if cmd == 'init':
         key = os.environ.get('WHYWEFT_OWNER_KEY')
         if not key:
             raise ValueError('Specify WHYWEFT_OWNER_KEY (OpenSSH Ed25519)')
         return layout.initialize(h, Path(key).expanduser().resolve(), a.device)
-    if cmd not in ('discover', 'device-key', 'join', 'client', 'mcp', 'doctor', 'verify-backup'):
+    if cmd not in ('discover', 'device-key', 'join', 'client', 'mcp', 'doctor', 'verify-backup', 'verify-bundle'):
         if not (h / 'Workspace/vcs/state.json').is_file():
             raise ValueError('Initialize a vault first')
     if hasattr(a, 'handler'):
