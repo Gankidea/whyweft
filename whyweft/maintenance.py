@@ -13,7 +13,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from . import store, vcs, weave
-from .layout import CATS
+from .layout import display_title
 from .common import atomic, dump, fsync_dir, read, slug
 
 SHANGHAI = ZoneInfo('Asia/Shanghai')
@@ -108,12 +108,12 @@ def _catalog(home, day, cards, paths):
         if card['status'] != 'active' or card['category'] == '01':
             continue
         scope = card['scope']
-        title = card['title'].replace('\\', '＼').replace('[', '［').replace(']', '］')
+        title = display_title(card).replace('\\', '＼').replace('[', '［').replace(']', '］')
         title = title.replace('<', '＜').replace('>', '＞').replace('!', '！')
         target = paths[cid].relative_to(home).as_posix()
         due = card['review_due']
         groups.setdefault(scope, []).append(
-            f"- {CATS[card['category']]} · [{title}]({target}) · v{card['revision']} · {due} 复核")
+            f"- [{title}]({target}) · v{card['revision']} · {due} 复核")
     lines = [marker, '# 我的记忆目录', '',
              f'{day} 日结生成，手动修改会被下次日结覆盖。只列正式卡片，不含身份与待审内容。'
              '到期或依赖失效时，以接口实时可用性为准。']

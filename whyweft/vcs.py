@@ -10,7 +10,7 @@ import threading
 import unicodedata
 from pathlib import Path
 
-from .common import atomic, dump, read, read_cache, safe, slug
+from .common import artifact_digest, atomic, dump, read, read_cache, safe, slug
 from .layout import TOPICS, ensure_private_dir, local
 
 TRUST = '99_系统/设备授权/devices.json'
@@ -190,7 +190,7 @@ def _base_check(h, s):
 def verify(h, *, state=None):
     s = _state(h) if state is None else state
     raw = _git(h, 'status', '--porcelain=v2', '--branch', '--ignored', '--no-renames',
-               '-z', '--untracked-files=all')
+               '-z', '--untracked-files=all', env={'GIT_OPTIONAL_LOCKS': '0'})
     oid = branch = None
     dirty = False
     for entry in raw.split('\0'):
@@ -728,6 +728,88 @@ def _sync_agent(h, s, trust, tool, local, remote):
     _save(h, s)
 
 
+def sync_plan(home: Path):
+    """Compare local Git objects only. Even an equal tip is not authenticated."""
+    state = _state(home)
+
+    def git(*args, check=True):
+        return _git(home, '--git-dir=.git', *args, check=check,
+                    env={'GIT_NO_LAZY_FETCH': '1', 'GIT_OPTIONAL_LOCKS': '0', 'GIT_ALLOW_PROTOCOL': ''})
+
+    local, snapshot = {}, {}
+    prefixes = {'refs/heads/': local, 'refs/whyweft/in/': snapshot}
+    for row in git('for-each-ref', '--format=%(refname) %(objectname)', *prefixes).splitlines():
+        ref, oid = row.split(' ')
+        for prefix, tips in prefixes.items():
+            name = ref.removeprefix(prefix)
+            if name == 'main' or BRANCH.fullmatch(name):
+                tips[name] = oid
+    main = local.get('main')
+    if not main or not _OID40.fullmatch(main) or main != state['main']:
+        raise ValueError('Local main does not match trusted state')
+    # Read generation metadata without populating the trust cache.
+    trust = json.loads(git('cat-file', 'blob', main + ':' + TRUST))
+    seen = {k: v for k, v in state['seen'].items() if k == 'main' or BRANCH.fullmatch(k)}
+
+    def rollback(name):
+        old, tip = seen.get(name), snapshot.get(name)
+        if not old or old == tip:
+            return False
+        return (not tip or not _OID40.fullmatch(old) or
+                git('merge-base', '--is-ancestor', old, tip, check=False) is None)
+
+    def relation(name):
+        here, other = local.get(name), snapshot.get(name)
+        if not other:
+            return 'missing_snapshot'
+        if not here:
+            return 'missing_local'
+        if here == other:
+            return 'equal'
+        base = git('merge-base', here, other, check=False)
+        if not base:
+            return 'unknown_ancestry'
+        return {here: 'snapshot_ahead', other: 'local_ahead'}.get(
+            base.strip(), 'diverged_blocked' if name == 'main' else 'diverged')
+
+    def proposals(tip):
+        blobs = {}
+        if not tip:
+            return blobs
+        for row in git('ls-tree', '-rz', tip, '--', 'proposals').split('\0'):
+            if not row:
+                continue
+            meta, path = row.split('\t', 1)
+            mode, kind, oid = meta.split()
+            if (mode == '100644' and kind == 'blob' and
+                    re.fullmatch(r'proposals/[a-zA-Z0-9_-]{1,80}\.json', path)):
+                blobs[path] = oid
+        return blobs
+
+    tools = {}
+    names = local.keys() | snapshot.keys()
+    old_tools = set()
+    for branch in names:
+        match = BRANCH.fullmatch(branch)
+        if match and int(branch.split('/')[0][7:] or 1) < trust['generations'].get(match[1], 1):
+            old_tools.add(match[1])
+    for tool in sorted({m[1] for n in names | seen.keys() if (m := BRANCH.fullmatch(n))}):
+        name = _branch(trust, tool)
+        left, right = proposals(local.get(name)), proposals(snapshot.get(name))
+        shared = left.keys() & right.keys()
+        duplicate = sum(left[k] == right[k] for k in shared)
+        tools[tool] = dict(relation=relation(name), missing_snapshot=name not in snapshot,
+                           old_generation=tool in old_tools,
+                           suspected_rollback=rollback(name),
+                           proposals=dict(duplicate=duplicate, conflict=len(shared) - duplicate,
+                                          local_only=len(left) - len(shared),
+                                          snapshot_only=len(right) - len(shared)))
+    inputs = artifact_digest('sync-inputs', dict(local=local, snapshot=snapshot, seen=seen))
+    plan = dict(version=1, verification='topology_only', snapshot_may_be_stale=True,
+                main=relation('main'), suspected_rollback=rollback('main'), tools=tools, inputs=inputs)
+    return dict(plan, digest=artifact_digest('sync-plan', plan))
+
+
 def sync(home: Path):
     verify(home)
     s = _state(home)
@@ -891,6 +973,8 @@ def _remote(h, args):
 
 
 def commands(subparsers):
+    p = subparsers.add_parser('sync-plan', help='Preview topology only from possibly stale local refs')
+    p.set_defaults(handler=lambda h, args: sync_plan(h), unlocked=True)
     p = subparsers.add_parser('device-key', help='Prepare a separate local device identity')
     p.add_argument('name')
     p.set_defaults(handler=lambda h, args: _device_key(h, args.name))

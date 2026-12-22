@@ -2,9 +2,9 @@
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import sqlite3
-from . import search, store, vcs
+from . import retrieval, search, store, vcs
 from .common import dump, slug, read, read_cache, safe, atomic
-from .layout import CATS
+from .layout import CATS, GROUPS, display_title
 
 
 STALE_SYNC_ERROR = 'Sync the vault to refresh expired authorization'
@@ -42,7 +42,7 @@ def check_read_access(home):
     return _check_access(home, require_fresh=True)
 
 
-def call(home, tool, scope, action, data, profile=(), *, db=None, ctx=None):
+def call(home, tool, scope, action, data, profile=(), *, db=None, ctx=None, grant_id=None, expiring=False):
     slug(scope)
     slug(tool)
     home_resolved = Path(home).resolve()
@@ -67,20 +67,37 @@ def call(home, tool, scope, action, data, profile=(), *, db=None, ctx=None):
 
     def _execute(active_db, req_ctx):
         if action == 'mark':
-            return {'counted': search.mark(active_db, scope, slug(data['id']), int(data['revision']),
-                                           slug(data['task']))}
+            cid, rev = slug(data['id']), int(data['revision'])
+            digest = None
+            if 'receipt_id' in data:
+                digest = retrieval.citation(slug(data['receipt_id']), grant_id, scope, cid, rev)
+            return {'counted': search.mark(active_db, scope, cid, rev, slug(data['task']),
+                                           receipt_digest=digest)}
+        day = datetime.now(timezone.utc).date().isoformat()
+
+        def finish(result):
+            if data.get('receipt') is not True:
+                return result
+            return retrieval.attach(result, action, data, scope, req_ctx.get('head') or vcs.head(home),
+                                    req_ctx.get('vcs_stamp') or vcs.stamp(home), day, grant_id)
+
         if action == 'read':
-            item = search.get(active_db, scope, slug(data['id']), int(data['revision']))
+            item = search.get(active_db, scope, slug(data['id']), int(data['revision']), today=day,
+                              include_evidence=data.get('evidence') is True)
             if not item:
                 raise ValueError('No available version')
             start = int(data.get('offset', 0))
             if start < 0:
                 raise ValueError('Invalid offset')
             piece = clip(item['body'][start:], 2048)
-            return dict(id=item['id'], scope=item['scope'], revision=item['revision'], body=piece,
-                        status='未核实' if item.get('pending') else '已审核',
-                        tool=item.get('tool'), sources=item.get('sources', [])[:2],
-                        next=start+len(piece) if start+len(piece)<len(item['body']) else None)
+            result = dict(id=item['id'], scope=item['scope'], revision=item['revision'], body=piece,
+                          title=display_title(item),
+                          status='未核实' if item.get('pending') else '已审核',
+                          tool=item.get('tool'), sources=item.get('sources', [])[:2],
+                          next=start+len(piece) if start+len(piece)<len(item['body']) else None)
+            if data.get('evidence') is True:
+                result['evidence'] = item['evidence']
+            return finish(result)
         if action not in ('open', 'search'):
             raise ValueError('Unsupported action')
         text = data.get('text', '')
@@ -89,6 +106,8 @@ def call(home, tool, scope, action, data, profile=(), *, db=None, ctx=None):
         result = {'head': head_oid, 'approved': [], 'pending': [],
                   'last_sync': req_ctx['last'].get('at'), 'watermark': watermark}
         if action == 'open':
+            if expiring:
+                result['grant_warning'] = 'expires_within_24h'
             route = (home / 'Brain/agent.md').read_text()
             if len(route.encode()) > 1024:
                 raise ValueError('Oversize route')
@@ -104,7 +123,7 @@ def call(home, tool, scope, action, data, profile=(), *, db=None, ctx=None):
                             del result['profile'][i]
                             break
         category = data.get('category')
-        if category and (category not in CATS or category in ('01','99')):
+        if category and category not in GROUPS and (category not in CATS or category in ('01','99')):
             raise ValueError('Invalid category')
         shared_only = data.get('global_only') is True
         with search.open_reader(active_db) as reader_conn:
@@ -114,13 +133,14 @@ def call(home, tool, scope, action, data, profile=(), *, db=None, ctx=None):
                     continue
                 seen = set()
                 for c in search.query(active_db, 'global' if shared_only else scope, text, pending=pending,
-                                      limit=24, briefing=action == 'open',
+                                      limit=24, briefing=action == 'open', today=day,
                                       symbol=data.get('symbol'), category=category, conn=reader_conn):
                     group = (c.get('task'), c['subject']) if pending else c['id']
                     if group in seen:
                         continue
                     seen.add(group)
-                    row = {k: c[k] for k in ('id', 'scope', 'category', 'revision', 'title', 'reason', 'created_at')}
+                    row = {k: c[k] for k in ('id', 'scope', 'category', 'revision', 'reason', 'created_at')}
+                    row['title'] = display_title(c)
                     row['summary'] = clip(c['body'], 180)
                     row['sources'] = c.get('sources', [])[:1]
                     if pending:
@@ -145,14 +165,14 @@ def call(home, tool, scope, action, data, profile=(), *, db=None, ctx=None):
                 result['global_index'] = []
                 result['global_index_truncated'] = False
                 # Make shared knowledge discoverable without sending full bodies or any drafts.
-                for doc in search.query(active_db, 'global', '', limit=25, conn=reader_conn):
-                    entry = {k: doc[k] for k in ('id', 'title', 'revision')}
+                for doc in search.query(active_db, 'global', '', limit=25, conn=reader_conn, today=day):
+                    entry = dict(id=doc['id'], title=display_title(doc), revision=doc['revision'])
                     result['global_index'].append(entry)
                     if len(result['global_index']) > 24 or len(dump(result).encode()) > 6144:
                         result['global_index'].pop()
                         result['global_index_truncated'] = True
                         break
-        return result
+        return finish(result)
 
     try:
         return _execute(db, active_ctx)

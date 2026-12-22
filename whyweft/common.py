@@ -2,6 +2,7 @@
 import errno
 import json
 import fcntl
+import hashlib
 from contextlib import contextmanager
 import os
 import re
@@ -15,15 +16,6 @@ def slug(value: str) -> str:
     if not isinstance(value, str) or not _SLUG.fullmatch(value):
         raise ValueError("Expected a stable ASCII identifier (1–80 letters, digits, _ or -)")
     return value
-
-
-_SECRET = re.compile(
-    r"-----BEGIN [^\n]*PRIVATE KEY|\b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-)[A-Za-z0-9_-]{8,}"
-    r"|\bAKIA[A-Z0-9]{16}|\bBearer\s+[\w.\-]{6,}"
-    r"|(?:password|passwd|api[_ -]?key|access[_ -]?token|token|secret|密码|验证码|密钥)"
-    r"""["']?\s*[:=：]\s*\S+|(?:https?://)[^/\s]+:[^/\s]+@"""
-    r"|(?:/Users/|/home/|/private/|/var/folders/|/tmp/|~/|(?<!\w)[A-Z]:[\\/]|file://)"
-    r"|(?<![a-z0-9])(?:1[3-9]\d{9}|\d{15,19}|\d{17}X)(?![a-z0-9])", re.I)
 
 
 _SECRET_MAIN = re.compile(
@@ -99,6 +91,35 @@ def atomic(path: Path, text: str):
 
 def dump(value) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+
+
+def artifact_digest(domain: str, value) -> str:
+    """Domain-separated v1 JSON for new artifacts only. Keep signed data unchanged."""
+    def check(item):
+        if type(item) is dict and all(isinstance(k, str) for k in item):
+            for child in item.values():
+                check(child)
+        elif type(item) is list:
+            for child in item:
+                check(child)
+        elif item is not None and type(item) not in (str, int, bool):
+            raise ValueError('Invalid artifact value')
+
+    check(value)
+    return hashlib.sha256((f'whyweft:{slug(domain)}:v1\0' + dump(value)).encode()).hexdigest()
+
+
+def artifact_loads(text: str):
+    def unique(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError('Duplicate artifact field')
+        return obj
+
+    def invalid(_):
+        raise ValueError('Expected integer')
+
+    return json.loads(text, object_pairs_hook=unique, parse_constant=invalid, parse_float=invalid)
 
 
 def read(path, default=None):

@@ -111,6 +111,117 @@ class UniversalAccess(unittest.TestCase):
         self.assertTrue(report['global_read'])
         self.assertEqual(self.call('muse.key','check',cwd=self.project)['project_scope'],'alpha')
 
+    def test_check_expected_scope_and_project_read(self):
+        args = ('client', '--credential', self.root/'muse.key', 'check', '--expect-scope')
+        report = self.cli(*args, 'alpha', cwd=self.project)
+        self.assertEqual(report, dict(status='ok', project_scope='alpha', global_index_size=1,
+                                      truncated=False, global_read=True, project_read=True))
+        self.assertIn('scope mismatch', self.cli(*args, 'alpha', cwd=self.other, fail=True))
+        self.assertTrue(self.cli(*args, 'global', cwd=self.other)['global_read'])
+        self.cli('project', 'add', 'beta', self.other, owner=True)
+        self.cli('grant-policy', self.grant['id'], '--scopes', 'beta', owner=True)
+        empty = self.cli(*args, 'beta', cwd=self.other)
+        self.assertFalse(empty['project_read'])
+        self.assertEqual(empty['status'], 'no_project_sample')
+
+    def test_submit_expected_scope_never_routes_or_changes_identity(self):
+        event = dict(task='guard', stage='test', title='测试', body='仅限项目')
+        guarded = dict(event, expected_scope='alpha')
+        err = self.cli('client', '--credential', self.root/'muse.key', 'submit', dump(event),
+                       '--expect-scope', 'alpha', cwd=self.other, fail=True)
+        self.assertIn('only for check', err)
+        self.call('muse.key', 'submit', guarded, cwd=self.other, fail=True)
+        self.call('muse.key', 'submit', dict(event, expected_scope='global'), cwd=self.project, fail=True)
+        self.assertFalse(self.cli('review-queue', owner=True)['pending'])
+        pid = self.call('muse.key', 'submit', guarded, cwd=self.project)['id']
+        self.assertEqual(self.call('muse.key', 'submit', event, cwd=self.project),
+                         dict(id=pid, duplicate=True))
+
+    def test_six_independent_mcp_clients_relay_unverified_milestones(self):
+        def session(config, *calls):
+            messages = [('initialize', {'protocolVersion': '2025-11-25'}),
+                        ('notifications/initialized', {}), ('tools/list', {})]
+            messages.extend(('tools/call', dict(name=name, arguments=data)) for name, data in calls)
+            stream = ''.join(dump(dict(jsonrpc='2.0', method=method, params=params,
+                                       **({} if i == 1 else {'id': i}))) + '\n'
+                             for i, (method, params) in enumerate(messages))
+            proc = subprocess.run([config['command'], *config['args']], cwd=self.project,
+                                  env=self.clean | config['env'], input=stream,
+                                  text=True, capture_output=True, timeout=30)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            results = [json.loads(line)['result'] for line in proc.stdout.splitlines()]
+            self.assertIn('submit', results[0]['instructions'])
+            tools = {t['name']: t for t in results[1]['tools']}
+            self.assertEqual(set(tools), {'open', 'search', 'read', 'submit', 'mark', 'suggest'})
+            self.assertIn('expected_scope', tools['submit']['inputSchema']['properties'])
+            return [json.loads(r['content'][0]['text']) for r in results[2:]]
+
+        hosts = ('codex', 'claude', 'gemini', 'antigravity', 'deepseek-harness', 'workbuddy')
+        clients, proposals = [], []
+        for tool in hosts:
+            grant = self.cli('grant', tool, 'alpha', '--write', '--global',
+                             '--credential', self.root/tool, '--socket', self.sock, owner=True)
+            config = grant['mcpServers']['whyweft']
+            clients.append(config)
+            event = dict(task='relay', stage='test', title='交接 '+tool, body='已验证 '+tool,
+                         event_key='round1', expected_scope='alpha')
+            brief, result, card, first, retry = session(
+                config, ('open', dict(task='relay', expect_stage='test')), ('search', dict(text='项目决策')),
+                ('read', dict(id='card_alpha', revision=1)), ('submit', event), ('submit', event))
+            self.assertEqual(brief['project_scope'], 'alpha')
+            self.assertEqual(brief['grant_warning'], 'expires_within_24h')
+            self.assertEqual(result['approved'][0]['id'], 'card_alpha')
+            self.assertEqual((card['status'], card['body']), ('已审核', '项目决策正文'))
+            self.assertTrue(first['queued'])
+            self.assertEqual(retry, dict(id=first['id'], duplicate=True))
+            proposals.append(first['id'])
+        self.assertEqual(len(set(proposals)), len(hosts))
+        for tool, pid, next_client in zip(hosts, proposals, clients[1:] + clients[:1]):
+            ref = dict(id=pid, revision=1)
+            brief, found, card = session(next_client, ('open', {}), ('search', dict(text=tool)), ('read', ref))
+            self.assertEqual(brief['project_scope'], 'alpha')
+            self.assertIn(pid, [p['id'] for p in found['pending']])
+            self.assertFalse(found['approved'])
+            self.assertEqual((card['tool'], card['status'], card['body']),
+                             (tool, '未核实', '已验证 '+tool))
+            self.call('muse.key', 'read', ref, cwd=self.other, fail=True)
+        health = self.cli('doctor', '--agents')
+        self.assertEqual(len(health['deliveries']), 6)
+        self.assertNotIn('已验证', dump(health))
+        for tool in hosts:
+            row = health['agents'][tool]
+            self.assertEqual(row['outstanding'], 0)
+            # setUp also grants the legacy Codex reader.
+            self.assertEqual(row['expiring_24h'], 2 if tool == 'codex' else 1)
+            self.assertEqual(row['writable'], 1)
+            for action in ('open', 'search', 'read', 'submit'):
+                self.assertGreater(row['last_' + action], 0)
+        receipt, = self.cli('doctor', '--agents', '--proposal', proposals[0])['deliveries']
+        self.assertEqual((receipt['sender'], receipt['reader'], receipt['coverage']),
+                         ('codex', 'claude', 'full'))
+
+    def test_expectation_requires_project_writer_and_matching_stage(self):
+        expect = dict(task='review', expect_stage='delivery')
+        self.call('legacy.key', 'open', expect, cwd=self.project, fail=True)
+        self.call('muse.key', 'open', expect, cwd=self.other, fail=True)
+        self.cli('grant', 'claude', 'alpha', '--write', '--global', '--hours', '48',
+                 '--credential', self.root/'new', '--socket', self.sock)
+        for invalid in (dict(task='alone'), dict(expect_stage='test'), dict(expect, global_only=True),
+                        dict(expect, expect_stage='other')):
+            self.call('new', 'open', invalid, cwd=self.project, fail=True)
+        def row():
+            return self.cli('doctor', '--agents')['agents']['claude']
+        self.assertEqual(row()['outstanding'], 0)
+        self.assertEqual(row()['failed_action'], 'open')
+        brief = self.call('new', 'open', expect, cwd=self.project)
+        self.assertNotIn('grant_warning', brief)
+        self.assertEqual(row()['outstanding'], 1)
+        event = dict(task='review', stage='delivery', title='summary', body='passed')
+        self.call('new', 'submit', dict(event, expected_scope='beta'), cwd=self.project, fail=True)
+        self.assertEqual(row()['outstanding'], 1)
+        self.call('new', 'submit', dict(event, expected_scope='alpha'), cwd=self.project)
+        self.assertEqual(row()['outstanding'], 0)
+
     def test_project_registry_validation(self):
         self.cli('project','add','alpha',str(self.other),owner=True,fail=True)
         nested = self.project/'child'

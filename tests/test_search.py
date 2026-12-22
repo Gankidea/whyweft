@@ -237,6 +237,9 @@ class SearchTests(unittest.TestCase):
         self.assertEqual(self.ids("回滚", scope="global", category="21"), ["g21"])
         self.assertEqual(self.ids("", scope="global", category="05"), ["g05"])
         self.assertEqual(self.ids("", category="21", pending=True), ["a21p"])
+        self.assertEqual(self.ids("回滚", category="知识"), ["a21", "g21"])
+        self.assertEqual(self.ids("回滚", category="知识", pending=True), ["a21p"])
+        self.assertEqual(self.ids("", category="方法"), ["g05"])
 
     def test_legacy_schema_auto_rebuilds_atomically_and_preserves_usage(self):
         docs = [card("old03", category="03"), card("old21", category="21"),

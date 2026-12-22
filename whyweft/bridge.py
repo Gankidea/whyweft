@@ -14,7 +14,7 @@ import sys
 import threading
 import time
 
-from . import __version__, api, layout, store
+from . import __version__, activity, api, layout, store
 from .common import atomic, dump, locked, read, slug
 
 LIMIT = 65536
@@ -52,13 +52,17 @@ READ = ('open', 'search', 'read')
 WRITE = ('submit', 'mark', 'suggest')
 VERSIONS = ('2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05')
 FIELDS = {
-    'open': ('Open a project briefing and global_index. Use read(id,revision) to open a shared entry. Pending items are not decisions.', (), 'text symbol category global_only'),
-    'search': ('Search this project and shared records. Set global_only=true for approved shared records only.', (), 'text symbol category global_only'),
-    'read': ('Read a specific version. Use next as the next character offset.', ('id', 'revision'), 'offset'),
-    'mark': ('Confirm a useful citation once per task.', ('id', 'revision', 'task'), ''),
-    'submit': ('Propose a short redacted milestone. Never submit raw history or credentials.',
+    'open': ('Open a project briefing and global_index. Pending items are not decisions. '
+             'After confirming a writable project, optionally pair task and expect_stage to track a planned submission.',
+             (), 'text symbol category global_only receipt task expect_stage'),
+    'search': ('Search project and shared records. Use a topic, not the display prefix. '
+               'Set global_only=true for approved shared records only.', (), 'text symbol category global_only receipt'),
+    'read': ('Read a specific version. Use next as the next character offset. Set evidence=true for approved dependencies.', ('id', 'revision'), 'offset receipt evidence'),
+    'mark': ('Confirm a useful citation once per task.', ('id', 'revision', 'task'), 'receipt_id'),
+    'submit': ('Propose a short redacted milestone. Never submit raw history or credentials. '
+               'For project work set expected_scope to the intended project. It cannot switch scope.',
                ('task', 'stage', 'title', 'body'),
-               'category subject tier tags sources depends_on derived_from event_key target base valid_until section'),
+               'category subject tier tags sources depends_on derived_from event_key target base valid_until section expected_scope'),
     'suggest': ('Send the owner a private identity suggestion only.', ('text',), ''),
 }
 
@@ -71,10 +75,12 @@ def _schema(name):
             props[key] = {'type': 'integer', 'minimum': 0 if key == 'offset' else 1}
         elif key in ('tags', 'sources', 'depends_on', 'derived_from'):
             props[key] = {'type': 'array', 'items': {'type': 'string'}}
-        elif key == 'global_only':
+        elif key in ('global_only', 'receipt', 'evidence'):
             props[key] = {'type': 'boolean'}
-        elif key == 'stage':
+        elif key in ('stage', 'expect_stage'):
             props[key]['enum'] = list(store.STAGES)
+        elif key == 'category' and name in ('open', 'search'):
+            props[key]['description'] = '原分类编号或' + '、'.join(layout.GROUPS)
     return dict(name=name, description=description,
                 inputSchema=dict(type='object', properties=props,
                                  required=list(required), additionalProperties=False))
@@ -221,44 +227,61 @@ def _resolve_scope(home, rule, cwd):
     return rule['scope']
 
 
-def _authorize(home, gid, token, action, data, cwd):
+def _authorize(home, gid, token, action, data, cwd, observed):
     rule = read(_grants(home) / (gid + '.json'))
-    if (not rule or time.time() >= rule['expires']
-            or not secrets.compare_digest(rule['hash'], hashlib.sha256(token.encode()).hexdigest())
-            or action not in READ + (WRITE if rule['write'] else ())):
+    if not rule or not secrets.compare_digest(rule['hash'], hashlib.sha256(token.encode()).hexdigest()):
+        raise ValueError('Access denied')
+    observed['tool'] = rule['tool']
+    if time.time() >= rule['expires'] or action not in READ + (WRITE if rule['write'] else ()):
         raise ValueError('Access denied')
     _validate(action, data)
     scope = _resolve_scope(home, rule, cwd)
+    observed['scope'] = scope
+    if action == 'open' and ('task' in data or 'expect_stage' in data):
+        if (not rule['write'] or scope == 'global' or data.get('global_only')
+                or 'expect_stage' not in data or 'task' not in data):
+            raise ValueError('Expected a writable project, task and milestone')
+        slug(data['task'])
     return rule, scope
 
 
-def _dispatch(home, req, rebuild_lock=None):
+def _dispatch(home, req, rebuild_lock=None, *, observed=None):
+    if observed is None:
+        observed = {}
     gid, token, action = slug(req['id']), req['token'], req['action']
     cwd = req.get('cwd', '')
     if not isinstance(cwd, str) or len(cwd) > 4096:
         raise ValueError('Invalid working directory')
     data = req['data']
-    with locked(home):
-        rule, scope = _authorize(home, gid, token, action, data, cwd)
+
+    def attempt(*, force=False):
+        rule, scope = _authorize(home, gid, token, action, data, cwd, observed)
+        payload = data
+        if action == 'submit' and 'expected_scope' in data:
+            # Check under the same lock as routing. Keep the guard out of the event ID.
+            payload = data.copy()
+            if payload.pop('expected_scope') != scope:
+                raise ValueError('Project scope mismatch')
         if action in ('submit', 'suggest'):
-            return api.call(home, rule['tool'], scope, action, data, rule['profile'])
+            return api.call(home, rule['tool'], scope, action, payload, rule['profile'])
         ctx = api.check_read_access(home)
-        db = store.database_if_ready(home, ctx=ctx, sync_queue=True)
+        db = store.database(home, ctx=ctx) if force else store.database_if_ready(home, ctx=ctx, sync_queue=True)
         if db is not None:
-            return api.call(home, rule['tool'], scope, action, data, rule['profile'], db=db, ctx=ctx)
+            return api.call(home, rule['tool'], scope, action, data, rule['profile'], db=db, ctx=ctx,
+                            grant_id=gid, expiring=rule['expires'] <= time.time() + 86400)
+
+    with locked(home):
+        ready = attempt()
+        if ready is not None:
+            return ready
     with rebuild_lock or nullcontext():
         with locked(home):
-            rule, scope = _authorize(home, gid, token, action, data, cwd)
-            ctx = api.check_read_access(home)
-            db = store.database_if_ready(home, ctx=ctx, sync_queue=True)
-            if db is not None:
-                return api.call(home, rule['tool'], scope, action, data, rule['profile'], db=db, ctx=ctx)
+            ready = attempt()
+            if ready is not None:
+                return ready
         store.refresh_database_unlocked(home)
     with locked(home):
-        rule, scope = _authorize(home, gid, token, action, data, cwd)
-        ctx = api.check_read_access(home)
-        db = store.database(home, ctx=ctx)
-        return api.call(home, rule['tool'], scope, action, data, rule['profile'], db=db, ctx=ctx)
+        return attempt(force=True)
 
 
 def _line(conn, timeout=None):
@@ -289,12 +312,13 @@ def _line(conn, timeout=None):
 
 
 def _handle_conn(home, conn, sem, rebuild_lock, active=None, active_lock=None):
+    observed = {}
     try:
         with conn:
             timed_out = False
             try:
                 req = _line(conn, timeout=_REQUEST_TIMEOUT)
-                result = {'result': _dispatch(home, req, rebuild_lock)}
+                result = {'result': _dispatch(home, req, rebuild_lock, observed=observed)}
             except TimeoutError:
                 timed_out = True
                 result = {'error': 'Request denied, invalid, or unavailable'}
@@ -305,7 +329,10 @@ def _handle_conn(home, conn, sem, rebuild_lock, active=None, active_lock=None):
                 conn.settimeout(min(0.5, _REQUEST_TIMEOUT) if timed_out else _REQUEST_TIMEOUT)
                 conn.sendall((dump(result) + '\n').encode())
             except OSError:
-                pass
+                result = {}
+        if 'tool' in observed:
+            activity.record(home, observed['tool'], observed.get('scope'),
+                            req['action'], req['data'], result.get('result'))
     finally:
         if active is not None and active_lock is not None:
             with active_lock:
@@ -466,12 +493,22 @@ def _request(args, action, data, cwd=None):
 
 def _check(args):
     """Exercise the real read path without printing record contents or secrets."""
+    def verify(row, scope):
+        ref = {k: row[k] for k in ('id', 'revision')}
+        card = _request(args, 'read', ref)
+        if (card['scope'] != scope or card['status'] != '已审核' or not card['body']
+                or any(card[k] != v for k, v in ref.items())):
+            raise ValueError('Could not verify approved revision')
+
     if not args.credential.expanduser().is_file():
         raise ValueError('Missing client credential')
     try:
         brief = _request(args, 'open', {'global_only': True})
         if 'global_index' not in brief:
             raise ValueError('Restart the updated broker to load global_index')
+        expected = args.expect_scope
+        if expected is not None and slug(expected) != brief['project_scope']:
+            raise ValueError('Project scope mismatch. Check the working directory and grant')
         report = dict(status='no_visible_global', project_scope=brief['project_scope'],
                       global_index_size=len(brief['global_index']),
                       truncated=brief['global_index_truncated'], global_read=False)
@@ -479,15 +516,18 @@ def _check(args):
         if result['pending'] or any(c['scope'] != 'global' for c in result['approved']):
             raise ValueError('Unexpected scope in shared search')
         if result['approved']:
-            row = result['approved'][0]
-            ref = {k: row[k] for k in ('id', 'revision')}
-            card = _request(args, 'read', ref)
-            if (card['scope'] != 'global' or card['status'] != '已审核' or not card['body']
-                    or any(card[k] != v for k, v in ref.items())):
-                raise ValueError('Could not verify global revision')
+            verify(result['approved'][0], 'global')
             report.update(status='ok', global_read=True)
         elif brief['global_index']:
             raise ValueError('Global index and search disagree. Retry after sync')
+        if expected and expected != 'global':
+            rows = _request(args, 'search', {})['approved']
+            sample = next((r for r in rows if r['scope'] == expected), None)
+            report['project_read'] = sample is not None
+            if sample:
+                verify(sample, expected)
+            else:
+                report['status'] = 'no_project_sample'
         return report
     except (FileNotFoundError, ConnectionError, TimeoutError) as exc:
         raise ValueError('Local broker unavailable. Check service and socket') from exc
@@ -496,6 +536,8 @@ def _check(args):
 def _client(home, args):
     if args.action == 'check':
         return _check(args)
+    if args.expect_scope is not None:
+        raise ValueError('--expect-scope is only for check')
     raw = sys.stdin.buffer.read(LIMIT + 1) if args.data == '-' else args.data
     return _request(args, args.action, json.loads(raw))
 
@@ -513,6 +555,8 @@ def _claude_brief(args):
     # Inject a bounded, read-only view. Omit profile, source references and draft bodies.
     brief = _request(args, 'open', {})
     view = {k: brief[k] for k in ('project_scope', 'global_index', 'global_index_truncated', 'conflicts')}
+    if 'grant_warning' in brief:
+        view['grant_warning'] = brief['grant_warning']
     view['approved'] = [{k: row[k] for k in ('scope', 'id', 'revision', 'title', 'summary')}
                         for row in brief['approved']]
     view['pending'] = [{k: row[k] for k in ('status', 'id', 'revision', 'title')}
@@ -649,5 +693,6 @@ def commands(subparsers):
         p.add_argument('--credential', required=True, type=Path)
         if name == 'client':
             p.add_argument('action', choices=READ + WRITE + ('check',))
+            p.add_argument('--expect-scope', help='check only: require this scope and sample an approved revision')
             p.add_argument('data', nargs='?', default='{}', help='JSON string or - for stdin')
         p.set_defaults(handler=handler, unlocked=True)

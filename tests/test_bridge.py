@@ -93,6 +93,25 @@ class BridgeTest(unittest.TestCase):
         self.assertIn('denied', call(w, 'check', fail=True))
         call(w, 'open', fail=True)
 
+    def test_broker_citation_requires_original_grant_and_live_version(self):
+        card = self.writer.parent / 'card.json'
+        atomic(card, dump(dict(title='Sample', category='05', scope='global', body='Shared')))
+        self.cli('create', 'shared', '--file', card, owner=True)
+        other = self.writer.parent / 'other'
+        self.cli('grant', 'codex', 'a', '--write', '--credential', other, '--socket', self.sock)
+
+        def call(key, name, data, fail=False):
+            return self.cli('client', '--credential', key, name, '-', data=dump(data), fail=fail)
+
+        page = dict(id='shared', revision=1)
+        receipt = call(self.writer, 'read', dict(page, receipt=True))['receipt']
+        mark = dict(page, task='citation', receipt_id=receipt['id'])
+        call(other, 'mark', mark, fail=True)
+        self.assertTrue(call(self.writer, 'mark', mark)['counted'])
+        self.assertFalse(call(self.writer, 'mark', mark)['counted'])
+        self.cli('revoke-grant', self.grant['id'])
+        call(self.writer, 'mark', dict(mark, task='another'), fail=True)
+
     def test_mcp_stdio(self):
         messages = [('initialize', {'protocolVersion': '2025-11-25'}),
                     ('notifications/initialized', {}), ('tools/list', {}),
@@ -580,10 +599,10 @@ class BridgeConcurrencyTest(unittest.TestCase):
         release = threading.Event()
         real_dispatch = bridge._dispatch
 
-        def slow_dispatch(home, req, rebuild_lock=None):
+        def slow_dispatch(home, req, rebuild_lock=None, **kwargs):
             entered.set()
             self.assertTrue(release.wait(timeout=5))
-            return real_dispatch(home, req, rebuild_lock)
+            return real_dispatch(home, req, rebuild_lock, **kwargs)
 
         srv_errors = []
 

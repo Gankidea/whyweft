@@ -9,7 +9,7 @@ import re
 import unicodedata
 
 from .common import atomic, safe, slug
-from .layout import CATS
+from .layout import GROUP_BY_CODE
 
 
 # Presence is only a discovery signal. Never open an app's private database.
@@ -22,7 +22,6 @@ MARKERS = {
     'workbuddy': ('.workbuddy/MEMORY.md', '.workbuddy/USER.md', '.workbuddy/memory',
                   '.workbuddy/projects'),
 }
-CATEGORIES = CATS.keys() - {'01', '90', '99', 'asset'}
 UNKNOWN = {'unknown', 'mixed', 'unassigned', 'private'}
 IDENTITY = re.compile(r'个人画像|真实姓名|身份信息|身份证|联系方式|用户画像|家庭住址|'
                       r'\b(?:profile|identity|passport|social security)\b', re.I)
@@ -112,7 +111,7 @@ def _check(card):
     if set(card) - {'id', 'tool', 'scope', 'title', 'body', 'category', 'tier', 'subject',
                     'created_at', 'sources'}:
         raise ValueError('Unexpected field')
-    if card['category'] not in CATEGORIES or card['tier'] not in {'short', 'medium', 'long'}:
+    if card['category'] not in GROUP_BY_CODE or card['tier'] not in {'short', 'medium', 'long'}:
         raise ValueError('classification')
     slug(card['tool'])
     if slug(card['scope']).casefold() in UNKNOWN:

@@ -15,8 +15,8 @@ import sys
 import time
 from urllib.parse import quote
 
-from . import __version__, hosts, layout, search, vcs
-from .common import read_cache
+from . import __version__, activity, hosts, layout, search, vcs
+from .common import artifact_digest, read_cache
 
 _STATUS_RANK = {'ok': 0, 'warn': 1, 'error': 2}
 _SYNC_WINDOW = timedelta(hours=24)
@@ -549,7 +549,7 @@ def _check_index(home: Path) -> dict:
     return _item('index', status, summary, details, suggestions)
 
 
-def _check_grants(home: Path, *, now_ts: float | None = None) -> dict:
+def _check_grants(home: Path, *, now_ts: float | None = None, agents=None) -> dict:
     """Count active/expired grants without exposing credentials, hashes, or paths."""
     grants_dir = home / 'Workspace' / 'grants'
     now_val = time.time() if now_ts is None else now_ts
@@ -586,7 +586,7 @@ def _check_grants(home: Path, *, now_ts: float | None = None) -> dict:
         status = _worst(status, 'error')
         suggestions.append('收紧 Workspace/grants 目录权限至 700')
 
-    total = active = expired = invalid = write_active = 0
+    total = active = expired = invalid = write_active = expiring = 0
     try:
         entries = sorted(os.scandir(grants_dir), key=lambda e: e.name)
     except OSError:
@@ -609,14 +609,23 @@ def _check_grants(home: Path, *, now_ts: float | None = None) -> dict:
         try:
             rule = json.loads(path.read_text(encoding='utf-8'))
             exp = rule.get('expires') if isinstance(rule, dict) else None
-            if not isinstance(rule, dict) or not isinstance(exp, (int, float)) or isinstance(exp, bool):
+            if type(exp) not in (int, float) or not 0 <= exp < 2**63:
                 invalid += 1
-            elif exp > now_val:
+                continue
+            row = agents.get(rule['tool']) if agents and isinstance(rule.get('tool'), str) else None
+            if exp > now_val:
                 active += 1
+                expiring += exp <= now_val + 86400
                 if rule.get('write') is True:
                     write_active += 1
+                if row is not None:
+                    row['active'] = row.get('active', 0) + 1
+                    row['writable'] = row.get('writable', 0) + int(rule.get('write') is True)
+                    row['expiring_24h'] = row.get('expiring_24h', 0) + int(exp <= now_val + 86400)
             else:
                 expired += 1
+                if row is not None:
+                    row['expired'] = row.get('expired', 0) + 1
         except (OSError, json.JSONDecodeError, UnicodeDecodeError):
             invalid += 1
 
@@ -626,6 +635,8 @@ def _check_grants(home: Path, *, now_ts: float | None = None) -> dict:
     elif expired:
         status = _worst(status, 'warn')
         suggestions.append('清理已过期的本地授权（ww revoke-grant <id>）')
+    if expiring:
+        suggestions.append(f'有 {expiring} 份授权将在 24 小时内到期，请本人核对使用计划')
 
     details = {
         'exists': True,
@@ -635,6 +646,7 @@ def _check_grants(home: Path, *, now_ts: float | None = None) -> dict:
         'expired': expired,
         'invalid': invalid,
         'write_enabled_active': write_active,
+        'expiring_24h': expiring,
     }
     summary = f'授权统计：活跃 {active}，已过期 {expired}，异常 {invalid}'
     return _item('grants', status, summary, details, suggestions)
@@ -925,8 +937,55 @@ def run(home: Path, *, socket_path: Path | None = None, now_utc: datetime | None
     }
 
 
+_SNAPSHOT_COUNTS = {
+    'git': ('unflushed_queue',),
+    'grants': ('total', 'active', 'expired', 'invalid', 'write_enabled_active', 'expiring_24h'),
+    'projects': ('total', 'existing', 'missing'),
+    'hosts': ('ok', 'drifted', 'needs_update', 'manual', 'skipped', 'invalid'),
+}
+
+
+def snapshot(report: dict) -> dict:
+    """Project a doctor report onto stable fields before hashing or sharing it."""
+    checks = []
+    for check in report['checks']:
+        name = check['name']
+        item = {'name': name, 'status': check['status']}
+        if name in _SNAPSHOT_COUNTS:
+            details = check['details']
+            source = details['counts'] if name == 'hosts' else details
+            counts = {key: source[key] for key in _SNAPSHOT_COUNTS[name] if key in source}
+            if name == 'git':
+                counts['lock_files'] = len(details['lock_files'])
+            item['counts'] = counts
+        checks.append(item)
+
+    result = {key: report[key] for key in ('version', 'protocol_version', 'read_only', 'status')}
+    result['counts'] = {level: report['counts'][level] for level in _STATUS_RANK}
+    result['checks'] = checks
+    result['digest'] = artifact_digest('diagnostics', result)
+    return result
+
+
+def _command(home, args):
+    if args.agents:
+        if home.is_symlink() or (home / 'Workspace').is_symlink():
+            raise ValueError('Unexpected local link')
+        report = activity.report(home, args.proposal)
+        report['grants'] = _check_grants(home, agents=report['agents'])
+        return report
+    if args.proposal:
+        raise ValueError('Use --proposal with --agents')
+    report = run(home, socket_path=args.socket)
+    return snapshot(report) if args.snapshot else report
+
+
 def commands(subparsers):
     p = subparsers.add_parser('doctor', help='Read-only vault, toolchain, index, broker, and host diagnostics')
     p.add_argument('--socket', type=Path, help='Optional broker Unix socket path to probe')
     p.add_argument('--json', action='store_true', help='Output structured JSON (default)')
-    p.set_defaults(handler=lambda h, a: run(h, socket_path=a.socket), unlocked=True)
+    modes = p.add_mutually_exclusive_group()
+    modes.add_argument('--snapshot', action='store_true', help='Output stable redacted JSON with a diagnostics digest')
+    modes.add_argument('--agents', action='store_true', help='Only local agent activity and grant counts')
+    p.add_argument('--proposal', help='Filter cross-agent reads by proposal ID with --agents')
+    p.set_defaults(handler=_command, unlocked=True)
