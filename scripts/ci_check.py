@@ -28,6 +28,7 @@ FORBIDDEN_NAMES = frozenset({
 ALLOWED_TOP_DIRS = frozenset({'whyweft', 'tests', 'scripts', '.github'})
 ALLOWED_ROOT_PATTERNS = (
     re.compile(r'^\.gitignore$'),
+    re.compile(r'^LICENSE$'),
     re.compile(r'^[A-Z0-9_-]+\.md$'),
     re.compile(r'^(?:demo|benchmark)\.py$'),
     re.compile(r'^Whyweft\.command$'),

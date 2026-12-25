@@ -4,7 +4,7 @@
 
 Whyweft 把跨 AI 助手共享的工程决策与依据保存为本机 Markdown 文件，由 Git 保留完整版本历史。AI 只能通过本机 Unix 套接字或 MCP 提交待审提案，必须经本人 SSH 密钥签署后才会更新正式记录。零 Python 第三方依赖，当前发布版为 `v1.6.0`（记忆协议 `1.4.1`）。
 
-[运行演示](#运行演示) · [建库与审核](GETTING-STARTED.md) · [接入助手](AGENT-GUIDE.md) · [首次导入](IMPORT.md) · [远端同步](SYNC.md) · [维护与体检](MAINTENANCE.md) · [验收记录](VERIFICATION.md) · [v1.6.0](CHANGELOG.md)
+[运行演示](#运行演示) · [建库与审核](GETTING-STARTED.md) · [接入助手](AGENT-GUIDE.md) · [首次导入](IMPORT.md) · [远端同步](SYNC.md) · [维护与体检](MAINTENANCE.md) · [验收记录](VERIFICATION.md) · [安全策略](SECURITY.md) · [参与贡献](CONTRIBUTING.md) · [v1.6.0](CHANGELOG.md)
 
 ## 运行演示
 
@@ -90,7 +90,7 @@ PYTHONPATH="$PWD" PYTHONNOUSERSITE=1 python3 -B -m unittest -v
 
 确认结尾输出 `OK` 且检查是否有跳过项（`v1.6.0` 发布基线为 135 项全通过、0 跳过；若运行环境禁止本机 Unix 套接字，代理与跨目录用例可能跳过）。详细测试范围、合成性能对比与十万条检索基准见 [验收记录](VERIFICATION.md)。
 
-**当前未覆盖与限制**：尚未完成真实手机端与私有通知/传输/解锁签名服务的端到端联调；尚未完成全部 6 款宿主实机新会话自动开场、真实多设备并发竞争与十万级真实签名卡片全链路端到端实测；当前未配置自动化 CI，仓库尚未指定开源许可证。
+**当前未覆盖与限制**：尚未完成真实手机端与私有通知/传输/解锁签名服务的端到端联调；尚未完成全部 6 款宿主实机新会话自动开场、真实多设备并发竞争与十万级真实签名卡片全链路端到端实测。
 
 ### 常见排错
 
@@ -99,4 +99,4 @@ PYTHONPATH="$PWD" PYTHONNOUSERSITE=1 python3 -B -m unittest -v
 - **签名前提示同步或读取暂停**　远端模式审核前后各运行一次 `ww sync`；超过 24 小时未同步时先恢复同步。若直接修改了 `Brain/` 内受管 Markdown，先将草稿另存库外、恢复受管文件后再用 `ww edit` 提交。
 - **源码移动或升级后宿主失联**　先运行 `ww upgrade-hosts --dry-run` 查看路径漂移，按需用 `--refresh-mcp` 刷新 JSON 宿主或手动核对 Codex/DeepSeek 配置，再重启 `ww serve` 并重连客户端。
 
-反馈问题请附带版本（`python3 -m whyweft --version`）、复现命令与脱敏合成输入，勿包含真实记忆或凭证。仓库尚未指定开源许可证。
+反馈问题请附带版本（`python3 -B -m whyweft --version`）、复现命令与脱敏合成输入，勿包含真实记忆或凭证。安全漏洞披露见 [安全策略](SECURITY.md)，贡献规范与本地门禁见 [参与贡献](CONTRIBUTING.md)。本项目采用 [Apache-2.0 许可证](LICENSE) 开源。
