@@ -56,7 +56,9 @@ FIELDS = {
              'After confirming a writable project, optionally pair task and expect_stage to track a planned submission.',
              (), 'text symbol category global_only receipt task expect_stage'),
     'search': ('Search project and shared records. Use a topic, not the display prefix. '
-               'Set global_only=true for approved shared records only.', (), 'text symbol category global_only receipt'),
+               'Set global_only=true for approved shared records only. '
+               'Set include_demoted=true to include demoted/superseded history (never revoked).',
+               (), 'text symbol category global_only include_demoted receipt'),
     'read': ('Read a specific version. Use next as the next character offset. Set evidence=true for approved dependencies.', ('id', 'revision'), 'offset receipt evidence'),
     'mark': ('Confirm a useful citation once per task.', ('id', 'revision', 'task'), 'receipt_id'),
     'submit': ('Propose a short redacted milestone. Never submit raw history or credentials. '
@@ -77,7 +79,7 @@ def _schema(name):
             props[key] = {'type': 'integer', 'minimum': 0 if key == 'offset' else 1}
         elif key in ('tags', 'sources', 'depends_on', 'derived_from'):
             props[key] = {'type': 'array', 'items': {'type': 'string'}}
-        elif key in ('global_only', 'receipt', 'evidence'):
+        elif key in ('global_only', 'include_demoted', 'receipt', 'evidence'):
             props[key] = {'type': 'boolean'}
         elif key in ('stage', 'expect_stage'):
             props[key]['enum'] = list(store.STAGES)

@@ -46,7 +46,7 @@ def attach(result, action, data, scope, head, watermark, day, grant_id):
         receipt['offset'] = int(data.get('offset', 0))
         rows = [result] if result['status'] == '已审核' and result['body'] else []
     else:
-        rows = result['approved']
+        rows = [row for row in result['approved'] if row.get('status', '已审核') == '已审核']
     refs = frozenset((row['id'], row['revision']) for row in rows)
     if grant_id and refs:
         receipt['id'] = secrets.token_hex(16)

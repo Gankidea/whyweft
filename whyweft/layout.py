@@ -317,7 +317,7 @@ def group_path(card):
     if cat == '01' or (cat not in GROUP_BY_CODE and cat != '90'):
         raise ValueError('Unsupported category for grouped path')
     scope, cid = slug(card['scope']), slug(card['id'])
-    inactive = card.get('status') in ('archived', 'revoked') or cat == '90'
+    inactive = card.get('status', 'active') != 'active' or cat == '90'
     group = GROUP_BY_CODE.get(cat, '其他')
     subfolder = ARCHIVE_DIR if inactive else FOLDERS[group]
     prefix = Path('global') if scope == 'global' else Path('projects') / scope

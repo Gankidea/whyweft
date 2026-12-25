@@ -221,14 +221,15 @@ class SearchTests(unittest.TestCase):
         with closing(sqlite3.connect(self.db)) as conn:
             self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], search.SCHEMA_VERSION)
             cols = {row[1] for row in conn.execute("PRAGMA table_info(cards)")}
-            self.assertIn("category", cols)
+            self.assertTrue({"category", "status"} <= cols)
             idxs = {row[1] for row in conn.execute("PRAGMA index_list(cards)")}
             self.assertTrue({"recent", "recent_category", "subjects"} <= idxs)
             plan = " ".join(
                 row[3] for row in conn.execute(
                     "EXPLAIN QUERY PLAN SELECT data FROM cards "
-                    "WHERE cards.scope=? AND cards.pending=? AND cards.expires>? "
-                    "AND cards.category=? ORDER BY conflict DESC,created DESC,id",
+                    "WHERE cards.scope=? AND cards.pending=? AND cards.status='active' "
+                    "AND cards.expires>? AND cards.category=? "
+                    "ORDER BY conflict DESC,created DESC,id",
                     ("alpha", 0, TODAY, "21")))
             self.assertIn("recent_category", plan)
             self.assertNotIn("TEMP B-TREE", plan)

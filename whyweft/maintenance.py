@@ -10,6 +10,8 @@ import tempfile
 from contextlib import closing
 from datetime import date, datetime, timedelta
 from pathlib import Path
+import stat
+from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 from . import library, store, vcs, weave
@@ -69,7 +71,7 @@ def _review(cards, pending, held, day, uses, single, idle):
         unavailable.update(new)
         stack.extend(new)
     for cid, card in sorted(cards.items()):
-        if card['category'] == '01' or card['status'] in ('revoked', 'archived'):
+        if card['category'] == '01' or card['status'] in ('revoked', 'archived', 'demoted', 'superseded'):
             continue
         revision, tier = card['revision'], card['tier']
         count, days = uses.get((cid, revision), (0, 0))
@@ -507,11 +509,266 @@ def _schedule(home, args):
     return {'plist': str(path), 'installed': False}
 
 
+_AUDIT_MAX_FILE_BYTES = 4 * 1024 * 1024
+_AUDIT_MAX_LIST = 50
+_AUDIT_REMEDIATION_STEPS = (
+    '1. 立即止损：使用 ww revoke-grant 吊销受影响工具授权，并轮换任何可能泄露的密钥或令牌。',
+    '2. 离线清洗：在库外隔离目录克隆 Brain，由本人手工运行 git filter-repo 剥离涉密 blob、对应审核记录及 agent/* 分支引用（切勿由 Agent 执行）。',
+    '3. 重签与清理缓存：用本人 WHYWEFT_OWNER_KEY 重签清洗后的主线并更新 Workspace/vcs/state.json，清除本机 Workspace/search.*、queue、receipts、记忆/ 阅读副本及涉密期间的 Backups/*.bundle.cms 加密备份。',
+    '4. 远端与多端重置：强推或重建私有远端仓库，并在所有同步设备重新执行 ww join 验证新信任根。',
+)
+
+
+def _git_ro(home: Path, *args: str) -> tuple[int, bytes]:
+    brain = home / 'Brain'
+    if brain.is_symlink() or (brain / '.git').is_symlink() or not (brain / '.git').exists():
+        return 128, b''
+    env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+    env.update(
+        GIT_NO_REPLACE_OBJECTS='1',
+        GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_CONFIG_NOSYSTEM='1',
+        GIT_TERMINAL_PROMPT='0',
+        GIT_OPTIONAL_LOCKS='0',
+        LC_ALL='C',
+    )
+    try:
+        proc = subprocess.run(
+            ['git', '-C', str(brain), '-c', 'core.hooksPath=/dev/null', *args],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            timeout=90,
+        )
+        return proc.returncode, proc.stdout
+    except (subprocess.TimeoutExpired, OSError):
+        return 128, b''
+
+
+def _file_contains_target(path: Path, target: str, target_folded: str) -> bool:
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    if not stat.S_ISREG(info.st_mode) or info.st_size > _AUDIT_MAX_FILE_BYTES:
+        return False
+    try:
+        text = path.read_bytes().decode('utf-8', errors='replace')
+    except OSError:
+        return False
+    return target in text or target_folded in text.casefold()
+
+
+def audit_purge(home: Path, target: str) -> dict:
+    """Strictly read-only exposure audit across Brain, review logs, Git refs, and Workspace.
+
+    Never modifies files, never rewrites Git history, never decrypts backups, and never
+    emits private keys, card bodies, or matched content snippets.
+    """
+    home = Path(home)
+    if not isinstance(target, str):
+        raise ValueError('Target must be a non-empty string')
+    needle = target.strip()
+    if not needle or len(needle.encode('utf-8')) > 240 or any(ch in needle for ch in ('\x00', '\n', '\r')):
+        raise ValueError('Invalid audit target')
+    needle_folded = needle.casefold()
+
+    def _matches(text: str) -> bool:
+        return needle in text or needle_folded in text.casefold()
+
+    brain = home / 'Brain'
+    reviews_prefix = store.REVIEWS + '/'
+    brain_paths: list[str] = []
+    review_logs: list[str] = []
+    if brain.is_dir() and not brain.is_symlink():
+        for walk_root, dirnames, filenames in os.walk(brain, topdown=True, followlinks=False):
+            wp = Path(walk_root)
+            dirnames[:] = sorted(
+                d for d in dirnames
+                if d != '.git' and not (wp / d).is_symlink()
+            )
+            for fname in sorted(filenames):
+                fp = wp / fname
+                if fp.is_symlink():
+                    continue
+                rel = fp.relative_to(brain).as_posix()
+                if _matches(rel) or _file_contains_target(fp, needle, needle_folded):
+                    if rel.startswith(reviews_prefix):
+                        review_logs.append(rel)
+                    else:
+                        brain_paths.append(rel)
+
+    # Git main history (strictly read-only with GIT_OPTIONAL_LOCKS=0).
+    main_commits: list[str] = []
+    rc_main, out_main = _git_ro(home, 'rev-list', 'refs/heads/main')
+    if rc_main == 0:
+        ordered_main = [line for line in out_main.decode('utf-8', 'replace').splitlines() if line]
+        matched_set: set[str] = set()
+        rc_s, out_s = _git_ro(home, 'log', '--format=%H', '-i', '-S' + needle, 'refs/heads/main')
+        if rc_s == 0:
+            matched_set.update(line for line in out_s.decode('utf-8', 'replace').splitlines() if line)
+        rc_g, out_g = _git_ro(home, 'log', '--format=%H', '--fixed-strings', '-i', '--grep=' + needle, 'refs/heads/main')
+        if rc_g == 0:
+            matched_set.update(line for line in out_g.decode('utf-8', 'replace').splitlines() if line)
+        rc_n, out_n = _git_ro(home, 'log', '--format=%x00%H', '--name-only', 'refs/heads/main')
+        if rc_n == 0:
+            for block in out_n.decode('utf-8', 'replace').split('\x00'):
+                lines = [ln for ln in block.splitlines() if ln]
+                if len(lines) >= 2 and any(_matches(p) for p in lines[1:]):
+                    matched_set.add(lines[0])
+        main_commits = [oid for oid in ordered_main if oid in matched_set]
+
+    git_main = {
+        'commit_count': len(main_commits),
+        'oldest_commit': main_commits[-1] if main_commits else None,
+        'newest_commit': main_commits[0] if main_commits else None,
+        'commits': main_commits[:_AUDIT_MAX_LIST],
+        'truncated': len(main_commits) > _AUDIT_MAX_LIST,
+    }
+
+    # Agent branches (refs/heads/agent* matching vcs.BRANCH).
+    agent_branches: list[dict] = []
+    rc_refs, out_refs = _git_ro(home, 'for-each-ref', '--format=%(refname:short)', 'refs/heads/')
+    if rc_refs == 0:
+        for branch in sorted(line for line in out_refs.decode('utf-8', 'replace').splitlines() if line):
+            if not vcs.BRANCH.fullmatch(branch):
+                continue
+            matched_paths: set[str] = set()
+            rc_bg, out_bg = _git_ro(home, 'grep', '-l', '-z', '-F', '-i', '-e', needle, branch)
+            if rc_bg == 0:
+                prefix = branch + ':'
+                for entry in out_bg.decode('utf-8', 'replace').split('\x00'):
+                    if entry.startswith(prefix):
+                        matched_paths.add(entry[len(prefix):])
+            rc_bt, out_bt = _git_ro(home, 'ls-tree', '-r', '-z', '--name-only', branch)
+            if rc_bt == 0:
+                for entry in out_bt.decode('utf-8', 'replace').split('\x00'):
+                    if entry and _matches(entry):
+                        matched_paths.add(entry)
+            rc_bl, out_bl = _git_ro(home, 'log', '--format=%H', '-i', '-S' + needle, branch)
+            b_commits = [line for line in out_bl.decode('utf-8', 'replace').splitlines() if line] if rc_bl == 0 else []
+            if matched_paths or b_commits:
+                agent_branches.append({
+                    'branch': branch,
+                    'commit_count': len(b_commits),
+                    'matched_paths': sorted(matched_paths),
+                })
+
+    # Workspace temporary artifacts (strictly read-only).
+    def _scan_flat_dir(folder: Path) -> list[str]:
+        hits: list[str] = []
+        if not folder.is_dir() or folder.is_symlink():
+            return hits
+        for entry in sorted(folder.iterdir(), key=lambda p: p.name):
+            if entry.is_symlink():
+                continue
+            if _matches(entry.name) or _file_contains_target(entry, needle, needle_folded):
+                hits.append(entry.name)
+        return hits
+
+    queue_hits = _scan_flat_dir(home / 'Workspace/queue')
+    receipt_hits = _scan_flat_dir(home / 'Workspace/receipts')
+
+    # Read-only SQLite scan (never triggers schema rebuild or writes).
+    db_path = home / 'Workspace/search.sqlite'
+    sqlite_matched_ids: list[str] = []
+    usage_matches = 0
+    db_exists = db_path.is_file() and not db_path.is_symlink()
+    if db_exists:
+        uri = 'file:' + quote(str(db_path.absolute()), safe='/:') + '?mode=ro'
+        try:
+            with closing(sqlite3.connect(uri, uri=True, timeout=5.0)) as conn:
+                cols = {row[1] for row in conn.execute('PRAGMA table_info(cards)')}
+                if {'id', 'data'} <= cols:
+                    for cid, raw in conn.execute('SELECT id, data FROM cards ORDER BY id'):
+                        if _matches(str(cid)) or (isinstance(raw, str) and _matches(raw)):
+                            sqlite_matched_ids.append(str(cid))
+        except sqlite3.DatabaseError:
+            pass
+    usage_path = Path(str(db_path) + '.usage')
+    if usage_path.is_file() and not usage_path.is_symlink():
+        uri = 'file:' + quote(str(usage_path.absolute()), safe='/:') + '?mode=ro'
+        try:
+            with closing(sqlite3.connect(uri, uri=True, timeout=5.0)) as conn:
+                if conn.execute("SELECT 1 FROM sqlite_master WHERE name='uses'").fetchone():
+                    usage_matches = int(
+                        conn.execute('SELECT COUNT(*) FROM uses WHERE id=?', (needle,)).fetchone()[0]
+                    )
+        except sqlite3.DatabaseError:
+            pass
+
+    reading_hits: list[str] = []
+    reading_root = home / '记忆'
+    if reading_root.is_dir() and not reading_root.is_symlink():
+        for walk_root, dirnames, filenames in os.walk(reading_root, topdown=True, followlinks=False):
+            wp = Path(walk_root)
+            dirnames[:] = sorted(d for d in dirnames if not (wp / d).is_symlink())
+            for fname in sorted(filenames):
+                fp = wp / fname
+                if fp.is_symlink():
+                    continue
+                rel = fp.relative_to(reading_root).as_posix()
+                if _matches(rel) or _file_contains_target(fp, needle, needle_folded):
+                    reading_hits.append(rel)
+
+    backup_files: list[str] = []
+    backups_dir = home / 'Backups'
+    if backups_dir.is_dir() and not backups_dir.is_symlink():
+        for entry in sorted(backups_dir.iterdir(), key=lambda p: p.name):
+            if not entry.is_symlink() and entry.is_file():
+                backup_files.append(entry.name)
+
+    any_match = bool(
+        brain_paths
+        or review_logs
+        or git_main['commit_count']
+        or agent_branches
+        or queue_hits
+        or receipt_hits
+        or sqlite_matched_ids
+        or usage_matches
+        or reading_hits
+    )
+    return {
+        'read_only': True,
+        'target_digest': hashlib.sha256(needle.encode('utf-8')).hexdigest()[:16],
+        'any_match': any_match,
+        'brain_paths': brain_paths,
+        'review_logs': review_logs,
+        'git_main': git_main,
+        'agent_branches': agent_branches,
+        'workspace': {
+            'queue': queue_hits,
+            'receipts': receipt_hits,
+            'search_sqlite': {
+                'exists': db_exists,
+                'matched_count': len(sqlite_matched_ids),
+                'matched_ids': sqlite_matched_ids[:_AUDIT_MAX_LIST],
+                'truncated': len(sqlite_matched_ids) > _AUDIT_MAX_LIST,
+                'usage_matches': usage_matches,
+            },
+            'reading_copies': reading_hits,
+            'backups': backup_files,
+            'backups_note': (
+                '加密备份未解密；若涉密发生在备份之前，请由本人离线核对并移除或轮换对应备份文件'
+                if backup_files else None
+            ),
+        },
+        'remediation_steps': list(_AUDIT_REMEDIATION_STEPS),
+    }
+
+
 def commands(subparsers):
     p = subparsers.add_parser('library', help='Build local reading copies and a migration preview without signing')
     p.set_defaults(handler=lambda h, a: library.refresh(h))
     p = subparsers.add_parser('daily', help='Reconcile locally without approving proposals')
     p.set_defaults(handler=lambda h, a: _daily(h, datetime.now(SHANGHAI).date()))
+    p = subparsers.add_parser(
+        'audit-purge',
+        help='Strictly read-only exposure audit for a card ID or sensitive keyword (never rewrites history)',
+    )
+    p.add_argument('target', help='Card ID, proposal ID, or keyword to locate across Brain, Git, and Workspace')
+    p.set_defaults(handler=lambda h, a: audit_purge(h, a.target), unlocked=True)
     for name, func in [('schedule', _schedule), ('tick', _tick)]:
         p = subparsers.add_parser(name, help='Generate a launchd plist' if name == 'schedule'
                                   else 'Synchronize and catch up due work')

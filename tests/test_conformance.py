@@ -22,7 +22,7 @@ class ContractVectors(unittest.TestCase):
         expected = '---\nrevision: 2\ntags: ["甲"]\n---\n一\n二\n'
         self.assertEqual(store.card_text(card), expected)
         self.assertEqual(store.parse(expected), card)
-        self.assertEqual((search.SCHEMA_VERSION, layout.PROTOCOL_VERSION), (2, '1.4.1'))
+        self.assertEqual((search.SCHEMA_VERSION, layout.PROTOCOL_VERSION), (3, '1.4.1'))
         self.assertEqual(bridge.READ + bridge.WRITE, ('open', 'search', 'read', 'submit', 'mark', 'suggest'))
         self.assertEqual(bridge._schema('read')['inputSchema']['required'], ['id', 'revision'])
 

@@ -116,6 +116,16 @@ def _result(home, pid, snapshot, synced, attempted_action=None, *, db=None):
         return result('unverified', None, '已批准，正式记录暂不可核验')
     if card['status'] == 'revoked':
         return result('revoked', False, '已批准，后被撤回')
+    if card['status'] == 'demoted':
+        if card.get('demote_reason'):
+            row['demote_reason'] = card['demote_reason']
+        return result('demoted', False, '已降级，不再参与常规检索')
+    if card['status'] == 'superseded':
+        if card.get('superseded_by'):
+            row['superseded_by'] = card['superseded_by']
+        detail = (f"已被新卡 {card['superseded_by']} 替代"
+                  if card.get('superseded_by') else '已被其他卡片替代')
+        return result('superseded', False, detail)
     if card['status'] == 'archived':
         return result('archived', False, '已归档，不参与检索')
     if card['revision'] != revision or card.get('source_event') != pid:

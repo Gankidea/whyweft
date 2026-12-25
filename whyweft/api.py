@@ -8,6 +8,12 @@ from .layout import CATS, GROUPS, display_title, ensure_private_sub
 
 
 STALE_SYNC_ERROR = 'Sync the vault to refresh expired authorization'
+_STATUS_LABELS = {
+    'active': '已审核',
+    'demoted': '已降级',
+    'superseded': '已被替代',
+    'archived': '已归档',
+}
 
 
 def clip(value, size):
@@ -91,11 +97,17 @@ def call(home, tool, scope, action, data, profile=(), *, db=None, ctx=None, gran
             if start < 0:
                 raise ValueError('Invalid offset')
             piece = clip(item['body'][start:], 2048)
+            status_label = ('未核实' if item.get('pending')
+                            else _STATUS_LABELS.get(item.get('status', 'active'), '已审核'))
             result = dict(id=item['id'], scope=item['scope'], revision=item['revision'], body=piece,
                           title=display_title(item), subject=item['subject'],
-                          status='未核实' if item.get('pending') else '已审核',
+                          status=status_label,
                           tool=item.get('tool'), sources=item.get('sources', [])[:2],
                           next=start+len(piece) if start+len(piece)<len(item['body']) else None)
+            if not item.get('pending') and item.get('status', 'active') != 'active':
+                for extra in ('demote_reason', 'demoted_at', 'superseded_by'):
+                    if item.get(extra):
+                        result[extra] = item[extra]
             if data.get('evidence') is True:
                 result['evidence'] = item['evidence']
             return finish(result)
@@ -127,6 +139,7 @@ def call(home, tool, scope, action, data, profile=(), *, db=None, ctx=None, gran
         if category and category not in GROUPS and (category not in CATS or category in ('01','99')):
             raise ValueError('Invalid category')
         shared_only = data.get('global_only') is True
+        include_demoted = action == 'search' and data.get('include_demoted') is True
         with search.open_reader(active_db) as reader_conn:
             for channel, budget in [('pending', 1024), ('approved', 2048)]:
                 pending = channel == 'pending'
@@ -135,7 +148,8 @@ def call(home, tool, scope, action, data, profile=(), *, db=None, ctx=None, gran
                 seen = set()
                 for c in search.query(active_db, 'global' if shared_only else scope, text, pending=pending,
                                       limit=24, briefing=action == 'open', today=day,
-                                      symbol=data.get('symbol'), category=category, conn=reader_conn):
+                                      symbol=data.get('symbol'), category=category,
+                                      include_demoted=(not pending and include_demoted), conn=reader_conn):
                     group = (c.get('task'), c['subject']) if pending else c['id']
                     if group in seen:
                         continue
@@ -147,6 +161,11 @@ def call(home, tool, scope, action, data, profile=(), *, db=None, ctx=None, gran
                     if pending:
                         row.update(status='未核实', tool=c['tool'], conflict=c['conflict'],
                                    target=c.get('target'), base=c.get('base'))
+                    elif c.get('status', 'active') != 'active':
+                        row['status'] = _STATUS_LABELS.get(c['status'], c['status'])
+                        for extra in ('demote_reason', 'demoted_at', 'superseded_by'):
+                            if c.get(extra):
+                                row[extra] = c[extra]
                     if len(dump([row]).encode()) > 1024:
                         row['summary'] = ''
                         row['title'] = clip(row['title'], 96)

@@ -600,6 +600,9 @@ def apply_plan(
     changed: dict[str, dict] = {}
     unchanged: list[str] = []
     change_previews: list[dict] = []
+    preview_by_id: dict[str, dict] = {}
+    pending_supersedes: list[tuple[str, str, object]] = []
+    plan_allowed = store.EDITABLE | {'status', 'demote_reason', 'superseded_by'}
 
     for item in plan['items']:
         cid = slug(item.get('id', ''))
@@ -623,43 +626,80 @@ def apply_plan(
         proposed = item.get('proposed')
         if not isinstance(proposed, dict):
             raise ValueError(f'Missing proposed fields for {cid}')
-        if set(proposed) - store.EDITABLE:
-            raise ValueError(f'Only editable fields are allowed for {cid}')
+        if set(proposed) - plan_allowed:
+            raise ValueError(f'Only editable or lifecycle fields are allowed for {cid}')
         if proposed.get('category') == '01':
             raise ValueError('Identity is owner-only. Invalid category')
 
+        raw_status = proposed.get('status')
+        if raw_status is not None and raw_status not in ('active', 'demoted', 'superseded'):
+            raise ValueError(f'Unsupported status in normalization plan for {cid}')
+        if raw_status != 'superseded' and 'superseded_by' in proposed:
+            raise ValueError(f'superseded_by is only valid when status is superseded for {cid}')
+        if raw_status not in ('demoted', 'superseded') and 'demote_reason' in proposed:
+            raise ValueError(f'demote_reason is only valid for demoted or superseded status for {cid}')
+
         updated = old.copy()
         for key, value in proposed.items():
-            updated[key] = value
+            if key in store.EDITABLE:
+                updated[key] = value
         # Drop inherited section if category changed and section is no longer listed under it.
         if 'category' in proposed and proposed['category'] != old['category'] and 'section' not in proposed:
             updated.pop('section', None)
 
+        if raw_status == 'demoted':
+            target_status = 'demoted'
+        elif raw_status == 'superseded':
+            target_status = 'superseded'
+        elif updated['category'] == '90':
+            if raw_status == 'active':
+                raise ValueError(f'Category 90 card cannot remain active for {cid}')
+            target_status = 'archived'
+        else:
+            target_status = 'active'
+
         changed_fields = sorted(
             key for key in proposed
-            if updated.get(key) != old.get(key)
+            if key in store.EDITABLE and updated.get(key) != old.get(key)
         )
+        if target_status != old['status']:
+            changed_fields = sorted(set(changed_fields) | {'status'})
         if not changed_fields:
             unchanged.append(cid)
             continue
 
-        if isinstance(updated.get('title'), str) and DISPLAY_PREFIX_RE.match(updated['title']):
+        if 'title' in changed_fields and isinstance(updated.get('title'), str) and DISPLAY_PREFIX_RE.match(updated['title']):
+            raise ValueError(f'Remove display prefix from proposed title for {cid}')
+        if target_status == 'active' and isinstance(updated.get('title'), str) and DISPLAY_PREFIX_RE.match(updated['title']):
             raise ValueError(f'Remove display prefix from proposed title for {cid}')
 
         # Validate text safety and card schema invariants.
         for text_key in ('title', 'subject', 'body'):
             safe(updated[text_key])
+        for k in store._LIFECYCLE_FIELDS:
+            updated.pop(k, None)
         updated['revision'] = old['revision'] + 1
         updated['supersedes'] = f"{cid}@{old['revision']}"
         updated['verified_at'] = today
-        if updated['category'] == '90':
-            updated['status'] = 'archived'
-        else:
-            updated['status'] = 'active'
+        updated['status'] = target_status
         updated['review_due'] = (
             date.fromisoformat(today) + timedelta(days=store.PERIOD[updated['tier']])
         ).isoformat()
-        store.check(updated, identity=False)
+
+        if target_status == 'demoted':
+            updated['demoted_at'] = today
+            updated['demote_reason'] = store._validate_reason(
+                proposed.get('demote_reason'), default='规范化批处理降级'
+            )
+            store.check(updated, identity=False)
+        elif target_status == 'superseded':
+            raw_sup_by = proposed.get('superseded_by')
+            if not isinstance(raw_sup_by, str) or not raw_sup_by.strip():
+                raise ValueError(f'superseded_by is required when status is superseded for {cid}')
+            updated['demoted_at'] = today
+            pending_supersedes.append((cid, raw_sup_by.strip(), proposed.get('demote_reason')))
+        else:
+            store.check(updated, identity=False)
 
         changed[cid] = updated
         from_rel = paths[cid].relative_to(brain).as_posix()
@@ -673,8 +713,12 @@ def apply_plan(
             'from_path': from_rel,
             'to_path': to_rel,
             'path_changed': from_rel != to_rel,
-            'remaining_warnings': format_warnings(updated),
+            'remaining_warnings': format_warnings(updated) if target_status == 'active' else [],
         }
+        if target_status != old['status']:
+            preview['status'] = {'from': old['status'], 'to': target_status}
+        if target_status == 'demoted':
+            preview['demote_reason'] = updated['demote_reason']
         if 'title' in changed_fields:
             preview['title'] = {'from': old['title'], 'to': updated['title']}
         if 'subject' in changed_fields:
@@ -687,9 +731,46 @@ def apply_plan(
                 'to': extract_summary(updated['body'], 180),
             }
         change_previews.append(preview)
+        preview_by_id[cid] = preview
+
+    effective_after_plan = {k: changed.get(k, v) for k, v in cards.items()}
+
+    # Pass 2: resolve cross-card superseded_by pointers against post-plan revisions & statuses.
+    for cid, raw_sup_by, raw_reason in pending_supersedes:
+        if '@' in raw_sup_by:
+            rep_id_raw, rep_rev_raw = raw_sup_by.rsplit('@', 1)
+            rep_id = slug(rep_id_raw)
+            if not rep_rev_raw.isdecimal() or int(rep_rev_raw) < 1:
+                raise ValueError(f'Invalid superseded_by reference for {cid}')
+            expected_rev: int | None = int(rep_rev_raw)
+        else:
+            rep_id = slug(raw_sup_by)
+            expected_rev = None
+        if rep_id == cid:
+            raise ValueError(f'Cannot supersede a card with itself: {cid}')
+        rep_card = effective_after_plan.get(rep_id)
+        if not rep_card or rep_card['category'] == '01' or rep_card['status'] != 'active':
+            raise ValueError(f'superseded_by target must be an active card for {cid}: {rep_id}')
+        if rep_card['scope'] != changed[cid]['scope']:
+            raise ValueError(f'Cannot supersede across different scopes for {cid}')
+        if expected_rev is not None and rep_card['revision'] != expected_rev:
+            raise ValueError(f'superseded_by revision mismatch for {cid}: expected {rep_card["revision"]}')
+        resolved_ref = f"{rep_id}@{rep_card['revision']}"
+        changed[cid]['superseded_by'] = resolved_ref
+        changed[cid]['demote_reason'] = store._validate_reason(
+            raw_reason, default=f'已被 {resolved_ref} 替代'
+        )
+        store.check(changed[cid], identity=False)
+        preview_by_id[cid]['superseded_by'] = resolved_ref
+        preview_by_id[cid]['demote_reason'] = changed[cid]['demote_reason']
+        if rep_id in changed:
+            merged = list(dict.fromkeys([
+                *changed[rep_id].get('supersedes_cards', []),
+                f"{cid}@{changed[cid]['revision']}",
+            ]))
+            changed[rep_id]['supersedes_cards'] = merged
 
     # Check same-scope subject uniqueness for all normalized active cards.
-    effective_after_plan = {k: changed.get(k, v) for k, v in cards.items()}
     subjects_by_scope: dict[tuple[str, str], list[str]] = {}
     for cid, card in effective_after_plan.items():
         if card['category'] == '01' or card['status'] != 'active':
