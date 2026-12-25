@@ -2,7 +2,7 @@
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import sqlite3
-from . import retrieval, search, store, vcs
+from . import normalize, retrieval, search, store, vcs
 from .common import dump, slug, read, read_cache, safe, atomic
 from .layout import CATS, GROUPS, display_title, ensure_private_sub
 
@@ -142,7 +142,7 @@ def call(home, tool, scope, action, data, profile=(), *, db=None, ctx=None, gran
                     seen.add(group)
                     row = {k: c[k] for k in ('id', 'scope', 'category', 'revision', 'reason', 'created_at')}
                     row['title'] = display_title(c)
-                    row['summary'] = clip(c['body'], 180)
+                    row['summary'] = normalize.extract_summary(c['body'], 180)
                     row['sources'] = c.get('sources', [])[:1]
                     if pending:
                         row.update(status='未核实', tool=c['tool'], conflict=c['conflict'],

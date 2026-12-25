@@ -10,7 +10,7 @@ from pathlib import Path
 from unicodedata import normalize
 import json
 
-from . import search, vcs, weave
+from . import normalize as card_norm, search, vcs, weave
 from .common import atomic, safe, dump, locked, read, read_cache, slug, fsync_dir
 from .layout import (
     CARD_ROOTS, CATS, GROUP_BY_CODE, GROUP_MARKER, LAYOUT_V2_MARKER, TOPICS,
@@ -193,9 +193,19 @@ def submit(home, tool, scope, data, *, state=None, trust=None, db=None):
         raise ValueError('Supply target and base revision')
     if data.get('category') == '01':
         raise ValueError('Use the private identity suggestion inbox')
-    e = dict(category=STAGE_CATEGORY[stage], subject=data['title'], tier='short', sources=[], tags=[],
+    raw_title = data.get('title')
+    clean_title, stripped_prefix = (
+        card_norm.strip_display_prefix(raw_title) if isinstance(raw_title, str) else (raw_title, False)
+    )
+    if stripped_prefix and not clean_title:
+        raise ValueError('Title is empty after stripping display prefix')
+    e = dict(category=STAGE_CATEGORY[stage], subject=clean_title, tier='short', sources=[], tags=[],
              depends_on=[], derived_from=[])
     e.update(data)
+    if stripped_prefix:
+        e['title'] = clean_title
+        if 'subject' not in data:
+            e['subject'] = clean_title
     e.update(tool=slug(tool), scope=slug(scope), created_at=now(), kind='milestone')
     e['id'] = 'p_' + digest([tool, scope, task, stage, data.get('event_key') or data])[:32]
     # A guarded revision can specify a section before its category is inherited.
@@ -226,7 +236,11 @@ def submit(home, tool, scope, data, *, state=None, trust=None, db=None):
     e['recorded_at'] = datetime.now(timezone.utc).isoformat()
     ensure_private_sub(home, 'Workspace/queue')
     atomic(path, dump(e))
-    return {'id': e['id'], 'queued': True}
+    out: dict[str, object] = {'id': e['id'], 'queued': True}
+    warnings = card_norm.format_warnings(e, scope=scope, stripped_prefix=stripped_prefix)
+    if warnings:
+        out['warnings'] = warnings
+    return out
 
 
 def flush(home):
@@ -597,6 +611,9 @@ def review_items(cards, decisions, events, pending, held, *, scope=None, show=Fa
             k: c[k] for k in ('id', 'tool', 'title', 'scope', 'created_at', 'hold', 'target', 'base', 'conflict')
             if k in c
         }
+        fw = card_norm.format_warnings(c)
+        if fw:
+            row['format_warnings'] = fw
         if explain:
             row['explanation'] = explain_proposal(c, cards, decisions, events, pending=pending, today=today)
         rows.append(row)

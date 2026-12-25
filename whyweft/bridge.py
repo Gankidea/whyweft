@@ -60,6 +60,8 @@ FIELDS = {
     'read': ('Read a specific version. Use next as the next character offset. Set evidence=true for approved dependencies.', ('id', 'revision'), 'offset receipt evidence'),
     'mark': ('Confirm a useful citation once per task.', ('id', 'revision', 'task'), 'receipt_id'),
     'submit': ('Propose a short redacted milestone. Never submit raw history or credentials. '
+               'Prefer domain/topic subject (no scope prefix), object：conclusion title (no 【scope·group】 prefix), '
+               'and ## 结论 / ## 依据 / ## 适用边界 sections. '
                'For project work set expected_scope to the intended project. It cannot switch scope.',
                ('task', 'stage', 'title', 'body'),
                'category subject tier tags sources depends_on derived_from event_key target base valid_until section expected_scope'),

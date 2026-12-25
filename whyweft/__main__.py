@@ -7,7 +7,7 @@ import sqlite3
 import subprocess
 import sys
 
-from . import __version__, api, bridge, bundle, doctor, hosts, layout, maintenance, receipts, retrieval, store, vcs, weave
+from . import __version__, api, bridge, bundle, doctor, hosts, layout, maintenance, normalize, receipts, retrieval, store, vcs, weave
 from .common import artifact_loads, dump, locked, slug
 
 
@@ -46,7 +46,10 @@ def cli():
         a = sub.add_parser(cmd)
         a.add_argument('id')
         if cmd in ('create', 'edit', 'profile', 'approve'):
-            a.add_argument('--file', type=Path, required=cmd != 'approve')
+            a.add_argument('--file', type=Path, required=cmd == 'profile')
+        if cmd in ('create', 'edit'):
+            a.add_argument('--template', nargs='?', const='-',
+                           help='Emit a 3+1 skeleton draft template to stdout or an external path')
         if cmd == 'restore':
             a.add_argument('commit')
     batch = sub.add_parser('publish-import', help='Sign exactly the selected candidate IDs')
@@ -63,6 +66,7 @@ def cli():
     weave.commands(sub)
     bridge.commands(sub)
     maintenance.commands(sub)
+    normalize.commands(sub)
     receipts.commands(sub)
     doctor.commands(sub)
     return p
@@ -116,6 +120,13 @@ def run(h, a):
                                   scope=a.scope, show=a.show, explain=a.explain)
     if cmd == 'publish-import':
         return store.publish(h, a.batch, a.ids)
+    if cmd in ('create', 'edit'):
+        if a.template is not None and a.file is not None:
+            raise ValueError('Choose either --file or --template')
+        if a.template is not None:
+            return normalize.write_draft_template(h, cmd, a.id, a.template)
+        if a.file is None:
+            raise ValueError('Specify --file or --template')
     data = None
     if getattr(a, 'file', None):
         if a.file.resolve().is_relative_to(h):

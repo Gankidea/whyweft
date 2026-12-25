@@ -5,7 +5,7 @@ from pathlib import Path
 import re
 import subprocess
 
-from . import api, store, vcs
+from . import api, normalize, store, vcs
 from .common import atomic, dump, locked, read, read_cache
 
 _MAX_INBOX_BYTES = 1_048_576
@@ -15,7 +15,14 @@ def pending_rows(pending):
     fields = ('id', 'tool', 'scope', 'stage', 'title', 'created_at', 'category', 'tier',
               'subject', 'body', 'sources', 'conflict', 'target', 'base', 'depends_on', 'derived_from')
     rows = sorted(pending.values(), key=lambda e: e['created_at'])
-    return [{'sources': [], 'derived_from': []} | {k: e[k] for k in fields if k in e} for e in rows]
+    out = []
+    for e in rows:
+        row = {'sources': [], 'derived_from': []} | {k: e[k] for k in fields if k in e}
+        fw = normalize.format_warnings(e)
+        if fw:
+            row['format_warnings'] = fw
+        out.append(row)
+    return out
 
 
 def _publish(root, pending):
@@ -23,7 +30,7 @@ def _publish(root, pending):
     for row in pending_rows(pending):
         body = row['body']
         item = {k: row[k] for k in ('id', 'tool', 'scope', 'stage', 'title', 'created_at', 'conflict')}
-        for extra in ('target', 'base'):
+        for extra in ('target', 'base', 'format_warnings'):
             if extra in row:
                 item[extra] = row[extra]
         item['summary'] = body[:200] + ('…' if len(body) > 200 else '')
