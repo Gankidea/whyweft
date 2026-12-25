@@ -54,10 +54,17 @@ def attach(result, action, data, scope, head, watermark, day, grant_id):
     result['receipt'] = receipt
     if action == 'open':
         while len(dump(result).encode()) > 6144:
-            if not result['global_index']:
+            if result.get('project_index'):
+                result['project_index'].pop()
+                result['project_index_truncated'] = True
+            elif result.get('subjects'):
+                result['subjects'].pop()
+                result['subjects_truncated'] = True
+            elif result.get('global_index'):
+                result['global_index'].pop()
+                result['global_index_truncated'] = True
+            else:
                 raise ValueError('Receipt exceeds briefing budget')
-            result['global_index'].pop()
-            result['global_index_truncated'] = True
     receipt['digest'] = _digest(result, receipt)
     if 'id' in receipt:
         with _lock:

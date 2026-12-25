@@ -563,11 +563,40 @@ def _candidates(conn, scopes, pending, day, units, subject, bound, exact, catego
             yield from islice(visible(rows), bound)
 
 
+def scope_active(db, scope, *, today=None, limit=None, conn=None):
+    """Return active, dependency-valid cards for a single scope in recency order."""
+    day = _day(today).isoformat()
+    if limit is not None and not 1 <= limit <= 500:
+        raise ValueError("limit must be between 1 and 500")
+
+    def _run_read(c):
+        memo: dict[str, bool] = {}
+        refs: dict[tuple[str, str, str], dict | None] = {}
+        rows = c.execute(
+            "SELECT data FROM cards WHERE scope=? AND pending=0 AND status='active' AND expires>? "
+            "ORDER BY conflict DESC, created DESC, id",
+            (scope, day),
+        )
+        items = []
+        for (data,) in rows:
+            doc = json.loads(data)
+            if _valid(c, doc, day, memo, refs):
+                items.append(doc)
+                if limit is not None and len(items) >= limit:
+                    break
+        return items
+
+    if conn is not None:
+        return _run_read(conn)
+    with closing(_open_for_read(db)) as c:
+        return _run_read(c)
+
+
 def query(db, scope, text, *, limit=5, pending=False, today=None, symbol=None, category=None,
           briefing=False, include_demoted=False, stats=None, conn=None):
     """Return bounded candidates with authority checked before scoring."""
-    if not 1 <= limit <= 100:
-        raise ValueError("limit must be between 1 and 100")
+    if not 1 <= limit <= 500:
+        raise ValueError("limit must be between 1 and 500")
     if pending and include_demoted:
         raise ValueError("include_demoted is only valid when pending=False")
     if len(text) > 512 or (symbol is not None and not 0 < len(symbol) <= 128):

@@ -573,7 +573,7 @@ def _check_grants(home: Path, *, now_ts: float | None = None, agents=None) -> di
             '授权目录为符号链接',
             {
                 'symlink': True, 'total': 0, 'active': 0, 'expired': 0, 'invalid': 0,
-                'write_enabled_active': 0, 'expiring_24h': 0,
+                'write_enabled_active': 0, 'expiring_24h': 0, 'explicit_project_active': 0,
             },
             ['移除异常的 Workspace/grants 符号链接并核查本地授权'],
         )
@@ -584,7 +584,7 @@ def _check_grants(home: Path, *, now_ts: float | None = None, agents=None) -> di
             '尚无本机工具授权记录',
             {
                 'exists': False, 'total': 0, 'active': 0, 'expired': 0, 'invalid': 0,
-                'write_enabled_active': 0, 'expiring_24h': 0,
+                'write_enabled_active': 0, 'expiring_24h': 0, 'explicit_project_active': 0,
             },
         )
     if not grants_dir.is_dir():
@@ -594,7 +594,7 @@ def _check_grants(home: Path, *, now_ts: float | None = None, agents=None) -> di
             'Workspace/grants 不是目录',
             {
                 'exists': True, 'is_dir': False, 'total': 0, 'active': 0, 'expired': 0, 'invalid': 0,
-                'write_enabled_active': 0, 'expiring_24h': 0,
+                'write_enabled_active': 0, 'expiring_24h': 0, 'explicit_project_active': 0,
             },
             ['修复 Workspace/grants 目录'],
         )
@@ -606,7 +606,7 @@ def _check_grants(home: Path, *, now_ts: float | None = None, agents=None) -> di
         status = _worst(status, 'error')
         suggestions.append('收紧 Workspace/grants 目录权限至 700')
 
-    total = active = expired = invalid = write_active = expiring = 0
+    total = active = expired = invalid = write_active = expiring = explicit_active = 0
     try:
         entries = sorted(os.scandir(grants_dir), key=lambda e: e.name)
     except OSError:
@@ -640,10 +640,15 @@ def _check_grants(home: Path, *, now_ts: float | None = None, agents=None) -> di
             expiring += exp <= now_val + 86400
             if rule.get('write') is True:
                 write_active += 1
+            if rule.get('allow_explicit_project') is True:
+                explicit_active += 1
             if row is not None:
                 row['active'] = row.get('active', 0) + 1
                 row['writable'] = row.get('writable', 0) + int(rule.get('write') is True)
                 row['expiring_24h'] = row.get('expiring_24h', 0) + int(exp <= now_val + 86400)
+                row['explicit_project'] = row.get('explicit_project', 0) + int(
+                    rule.get('allow_explicit_project') is True
+                )
         else:
             expired += 1
             if row is not None:
@@ -667,6 +672,7 @@ def _check_grants(home: Path, *, now_ts: float | None = None, agents=None) -> di
         'invalid': invalid,
         'write_enabled_active': write_active,
         'expiring_24h': expiring,
+        'explicit_project_active': explicit_active,
     }
     if expiring:
         summary = f'授权统计：活跃 {active}（其中 {expiring} 份 24h 内到期），已过期 {expired}，异常 {invalid}'
@@ -985,7 +991,7 @@ def run(home: Path, *, socket_path: Path | None = None, now_utc: datetime | None
 
 _SNAPSHOT_COUNTS = {
     'git': ('unflushed_queue',),
-    'grants': ('total', 'active', 'expired', 'invalid', 'write_enabled_active', 'expiring_24h'),
+    'grants': ('total', 'active', 'expired', 'invalid', 'write_enabled_active', 'expiring_24h', 'explicit_project_active'),
     'projects': ('total', 'existing', 'missing'),
     'hosts': ('ok', 'drifted', 'needs_update', 'manual', 'skipped', 'invalid'),
 }
@@ -1023,7 +1029,7 @@ def agents_report(home: Path, proposal: str | None = None, *, now_ts: float | No
     agents = report['agents']
     for tool in activity.TOOLS:
         row = agents.setdefault(tool, {})
-        for field in ('active', 'writable', 'expiring_24h', 'expired'):
+        for field in ('active', 'writable', 'expiring_24h', 'expired', 'explicit_project'):
             row.setdefault(field, 0)
     report['grants'] = _check_grants(home, now_ts=now_ts, agents=agents)
     activity_valid = report['status'] != 'invalid'
@@ -1041,6 +1047,7 @@ def agents_report(home: Path, proposal: str | None = None, *, now_ts: float | No
         'overdue_tools': overdue_tools,
         'ungranted_tools': [t for t in activity.TOOLS if agents[t]['active'] == 0 and agents[t]['expired'] == 0],
         'active_tools': [t for t in activity.TOOLS if agents[t]['active'] > 0],
+        'explicit_project_tools': [t for t in activity.TOOLS if agents[t]['explicit_project'] > 0],
         'expiring_24h_tools': [t for t in activity.TOOLS if agents[t]['expiring_24h'] > 0],
         'expired_tools': [t for t in activity.TOOLS if agents[t]['expired'] > 0],
         'expired_only_tools': [t for t in activity.TOOLS if agents[t]['active'] == 0 and agents[t]['expired'] > 0],

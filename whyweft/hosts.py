@@ -32,7 +32,7 @@ def managed_block(tool: str) -> str:
     return f"""{START}
 ## Whyweft 长期记忆（系统托管 v{layout.PROTOCOL_VERSION}，勿手改）
 每个新会话首条消息（含问候）回答前调用 whyweft MCP 的 open({{}})。已有「Whyweft 记忆简报」则跳过。
-遵循服务端 instructions，核对简报 project_scope。global 仅用已审核通用结论，禁止向 global 投递项目内容。
+遵循服务端 instructions，核对简报 project_scope、project_index 与 subjects（授权开启白名单切项目时可传 project，写操作须 expected_scope==project）。global 仅用已审核通用结论，禁止向 global 投递项目内容。
 {layout.MEMORY_RULES}
 仅有明确里程碑、已确认当前 MCP 命中目标项目、可写且支持相应参数时，才用 open 附 task 和 expect_stage（decision/test/delivery）登记预期。
 完成后复核上述条件，用 submit 提交脱敏摘要，沿用同一 task，stage 取原 expect_stage，expected_scope 填目标项目。核对 queued 或 duplicate 为 true。skipped 时说明原因并停止，其他失败报告缺口。

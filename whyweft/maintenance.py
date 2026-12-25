@@ -1,5 +1,6 @@
 """Owner-only maintenance. No handler in this module signs main."""
 import hashlib
+import math
 import os
 import plistlib
 import shutil
@@ -7,16 +8,17 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 from contextlib import closing
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 import stat
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
-from . import library, store, vcs, weave
+from . import doctor, library, search, store, vcs, weave
 from .layout import display_title, ensure_private_dir, ensure_private_sub
-from .common import atomic, dump, fsync_dir, read, slug
+from .common import artifact_digest, atomic, dump, fsync_dir, read, slug
 
 SHANGHAI = ZoneInfo('Asia/Shanghai')
 
@@ -486,6 +488,8 @@ def _tick(home, args):
         refreshed = _refresh_library(home)
         if refreshed is not None:
             result['library'] = refreshed
+    if getattr(args, 'notify', False):
+        result['alert'] = alert(home, notify=True)
     return result
 
 
@@ -498,6 +502,8 @@ def _schedule(home, args):
         if not args.leader:
             raise ValueError('Only the designated leader can schedule backups')
         opts.extend(['--recipient', str(args.recipient.expanduser().resolve(strict=True))])
+    if getattr(args, 'notify', False):
+        opts.append('--notify')
     label = 'local.whyweft.' + store.digest(str(home.resolve()))[:12]
     path = home / 'Workspace' / (label + '.plist')
     dirs = sorted({str(Path(executable).parent) for name in ('git', 'openssl', 'ssh-keygen', 'gh')
@@ -758,11 +764,144 @@ def audit_purge(home: Path, target: str) -> dict:
     }
 
 
+def _read_index_alert_counts(home: Path, today_iso: str) -> tuple[int, int]:
+    """Strictly read-only count of pending conflicts and cards due for review."""
+    db = home / 'Workspace/search.sqlite'
+    if db.is_file() and not db.is_symlink() and search.compatible(db):
+        try:
+            with search.open_reader(db) as conn:
+                pending_conflicts = int(conn.execute(
+                    'SELECT COUNT(*) FROM cards WHERE pending=1 AND conflict=1'
+                ).fetchone()[0])
+                cards_due_review = int(conn.execute(
+                    "SELECT COUNT(*) FROM cards WHERE pending=0 AND status='active' AND expires<=?",
+                    (today_iso,),
+                ).fetchone()[0])
+            return pending_conflicts, cards_due_review
+        except (OSError, sqlite3.Error, ValueError):
+            pass
+    try:
+        cards, _, _, _, pending, _ = store.snapshot(home)
+        pending_conflicts = sum(1 for c in pending.values() if c.get('conflict'))
+        cards_due_review = sum(
+            1 for c in cards.values()
+            if c.get('status') == 'active' and min(
+                (x[:10] for x in (c.get('review_due'), c.get('valid_until')) if x),
+                default='9999-12-31',
+            ) <= today_iso
+        )
+        return pending_conflicts, cards_due_review
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        return 0, 0
+
+
+def _format_alert_message(counts: dict[str, int]) -> str:
+    """Build a count-only notification string. Never include titles, bodies, paths, or grant IDs."""
+    parts: list[str] = []
+    if counts['pending_conflicts']:
+        parts.append(f"{counts['pending_conflicts']} 项待审冲突")
+    if counts['grants_expiring_24h']:
+        parts.append(f"{counts['grants_expiring_24h']} 份授权 24h 内到期")
+    if counts['milestones_overdue']:
+        parts.append(f"{counts['milestones_overdue']} 项逾期未提里程碑")
+    if counts['cards_due_review']:
+        parts.append(f"{counts['cards_due_review']} 张卡片待复核")
+    return 'Whyweft 提醒：' + '，'.join(parts) + '，请运行 ww doctor 核对'
+
+
+_OSASCRIPT = Path('/usr/bin/osascript')
+
+
+def _send_macos_notification(message: str) -> bool:
+    """Send a local macOS notification via parameterized osascript argv (zero string interpolation)."""
+    if sys.platform != 'darwin' or not _OSASCRIPT.is_file():
+        return False
+    script = 'on run argv\ndisplay notification (item 1 of argv) with title "Whyweft"\nend run'
+    try:
+        proc = subprocess.run(
+            [str(_OSASCRIPT), '-e', script, message],
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+        return proc.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def alert(home: Path, *, notify: bool = False, cooldown_hours: float = 4.0,
+          now_ts: float | None = None, notifier=None) -> dict:
+    """Read-only count-only local alert detector with cooldown deduplication."""
+    home = Path(home).expanduser().absolute()
+    if home.is_symlink() or (home / 'Workspace').is_symlink():
+        raise ValueError('Unexpected local link')
+    if isinstance(cooldown_hours, bool) or not isinstance(cooldown_hours, (int, float)) or not math.isfinite(cooldown_hours) or cooldown_hours < 0:
+        raise ValueError('Invalid cooldown_hours')
+    now_val = time.time() if now_ts is None else float(now_ts)
+    today_iso = datetime.fromtimestamp(now_val, timezone.utc).date().isoformat()
+
+    agents_rep = doctor.agents_report(home, now_ts=now_val)
+    grants_expiring = int(agents_rep['grants']['details'].get('expiring_24h', 0))
+    raw_overdue = agents_rep['summary'].get('overdue')
+    milestones_overdue = int(raw_overdue) if isinstance(raw_overdue, int) else 0
+    pending_conflicts, cards_due_review = _read_index_alert_counts(home, today_iso)
+
+    counts = {
+        'grants_expiring_24h': grants_expiring,
+        'milestones_overdue': milestones_overdue,
+        'pending_conflicts': pending_conflicts,
+        'cards_due_review': cards_due_review,
+    }
+    state_path = home / 'Workspace/alert-state.json'
+    if state_path.is_symlink():
+        raise ValueError('Unsafe alert state path')
+
+    if sum(counts.values()) == 0:
+        if state_path.exists():
+            atomic(state_path, dump({'fingerprint': None, 'alerted_at': None, 'counts': counts}))
+        return {'alert': False, 'notified': False, 'suppressed': False, 'counts': counts}
+
+    fingerprint = artifact_digest('alert', counts)
+    prev = read(state_path, {})
+    if not isinstance(prev, dict):
+        prev = {}
+    prev_fp = prev.get('fingerprint')
+    prev_at = prev.get('alerted_at')
+    cooldown_sec = float(cooldown_hours) * 3600.0
+    in_cooldown = (
+        prev_fp == fingerprint
+        and isinstance(prev_at, (int, float))
+        and not isinstance(prev_at, bool)
+        and (now_val - float(prev_at)) < cooldown_sec
+    )
+    if in_cooldown:
+        return {'alert': False, 'notified': False, 'suppressed': True, 'counts': counts}
+
+    ensure_private_sub(home, 'Workspace')
+    atomic(state_path, dump({'fingerprint': fingerprint, 'alerted_at': int(now_val), 'counts': counts}))
+    message = _format_alert_message(counts)
+    notified = False
+    if notify:
+        notified = bool(notifier(message)) if notifier is not None else _send_macos_notification(message)
+    return {
+        'alert': True,
+        'notified': notified,
+        'suppressed': False,
+        'counts': counts,
+        'message': message,
+    }
+
+
 def commands(subparsers):
     p = subparsers.add_parser('library', help='Build local reading copies and a migration preview without signing')
     p.set_defaults(handler=lambda h, a: library.refresh(h))
     p = subparsers.add_parser('daily', help='Reconcile locally without approving proposals')
     p.set_defaults(handler=lambda h, a: _daily(h, datetime.now(SHANGHAI).date()))
+    p = subparsers.add_parser(
+        'alert',
+        help='Read-only count-only local alert check with cooldown deduplication and optional macOS notification',
+    )
+    p.add_argument('--notify', action='store_true', help='Send a local macOS count-only notification when alert triggers')
+    p.add_argument('--cooldown-hours', type=float, default=4.0, help='Suppress duplicate alerts within N hours (default 4)')
+    p.set_defaults(handler=lambda h, a: alert(h, notify=a.notify, cooldown_hours=a.cooldown_hours), unlocked=True)
     p = subparsers.add_parser(
         'audit-purge',
         help='Strictly read-only exposure audit for a card ID or sensitive keyword (never rewrites history)',
@@ -774,6 +913,8 @@ def commands(subparsers):
                                   else 'Synchronize and catch up due work')
         p.add_argument('--leader', action='store_true')
         p.add_argument('--recipient', type=Path)
+        p.add_argument('--notify', action='store_true',
+                       help='Run count-only alert check with notification after sync')
         p.set_defaults(handler=func)
     p = subparsers.add_parser('backup', help='Encrypt selected Git refs to a CMS recipient')
     p.add_argument('recipient', type=Path)

@@ -15,6 +15,7 @@ OVERDUE_SECONDS = 900
 OVERDUE_RESERVE = LIMIT // 2
 _ERRORS = (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError, IndexError)
 _FILE = 'agent-activity.json'
+_SCOPE_SOURCES = ('explicit', 'cwd', 'global_fallback', 'default')
 
 
 def _trim_expected(expected, now):
@@ -40,7 +41,7 @@ def _load(workspace):
     return state
 
 
-def _update(state, tool, scope, action, data, result, now):
+def _update(state, tool, scope, action, data, result, now, scope_source=None):
     row = state['agents'].setdefault(tool, {})
     if result is None:
         row.update(last_failure=now, failed_action=action)
@@ -49,6 +50,8 @@ def _update(state, tool, scope, action, data, result, now):
     row['last_skipped' if skipped else 'last_' + action] = now
     if action == 'open':
         row['last_scope'] = 'global' if scope == 'global' else 'project'
+    if scope_source in _SCOPE_SOURCES:
+        row['last_scope_source'] = scope_source
     if action == 'submit' or (action == 'open' and 'expect_stage' in data):
         stage = data['stage'] if action == 'submit' else data['expect_stage']
         key = artifact_digest('milestone', [tool, scope, data['task'], stage])
@@ -72,7 +75,7 @@ def _update(state, tool, scope, action, data, result, now):
         del deliveries[min(deliveries, key=lambda key: (deliveries[key]['at'], key))]
 
 
-def record(home, tool, scope, action, data, result, *, now=None):
+def record(home, tool, scope, action, data, result, *, now=None, scope_source=None):
     """Serialize observers outside the vault lock. Never fail a request on diagnostics."""
     if tool not in TOOLS or action not in ACTIONS:
         return
@@ -83,7 +86,8 @@ def record(home, tool, scope, action, data, result, *, now=None):
             fcntl.flock(fd, fcntl.LOCK_EX)
             state = _load(workspace)
             before = dump(state)
-            _update(state, tool, scope, action, data, result, int(time.time()) if now is None else now)
+            _update(state, tool, scope, action, data, result, int(time.time()) if now is None else now,
+                    scope_source=scope_source)
             after = dump(state)
             if before != after:
                 atomic(workspace / _FILE, after)
@@ -150,6 +154,8 @@ def report(home, proposal=None, *, now=None):
                 values['failed_action'] = row['failed_action']
             if row.get('last_scope') in ('global', 'project'):
                 values['last_scope'] = row['last_scope']
+            if row.get('last_scope_source') in _SCOPE_SOURCES:
+                values['last_scope_source'] = row['last_scope_source']
             times = expected_by_tool[tool]
             agents[tool] = dict(values, outstanding=len(times),
                                 overdue=sum(t <= now - OVERDUE_SECONDS for t in times))
