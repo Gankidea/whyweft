@@ -231,7 +231,7 @@ class TransportTest(unittest.TestCase):
                                                           title='测试', body='正文'))
         card = store.records(self.a)[0]['memo']
         dest = b / layout.group_path(card)
-        dest.parent.mkdir()
+        dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_text('owner notes')
         vcs.commit(self.a, 'custom notes')
         with self.assertRaises(ValueError):
@@ -282,7 +282,7 @@ class TransportTest(unittest.TestCase):
         card = cards['memo']
         dest = b / layout.group_path(card)
         case_conflict_name = dest.stem.swapcase() + dest.suffix
-        dest.parent.mkdir(exist_ok=True)
+        dest.parent.mkdir(parents=True, exist_ok=True)
         conflict_file = dest.parent / case_conflict_name
         revoked_card = dict(card, id='MEMO', status='revoked', body='已撤回')
         conflict_file.write_text(store.card_text(revoked_card))
@@ -291,8 +291,7 @@ class TransportTest(unittest.TestCase):
             layout.compact(self.a, vcs.head(self.a))
         conflict_file.unlink()
         vcs.commit(self.a, 'remove case-only conflicting card')
-        if dest.parent.exists() and not any(dest.parent.iterdir()):
-            dest.parent.rmdir()
+        layout.prune_empty_brain_dirs(b, [conflict_file])
 
         # 4. Clean apply removes legacy folder including nested empty subdirectories.
         clean_head = vcs.head(self.a)
@@ -485,24 +484,30 @@ class TransportTest(unittest.TestCase):
             h1 = self.root / 'wide_local'
             h1.mkdir(mode=0o755)
             (h1 / 'Workspace').mkdir(mode=0o755)
+            (h1 / '00_收件箱').mkdir(mode=0o755)
             layout.local(h1)
             checked = [
                 h1,
                 h1 / '00_收件箱',
-                h1 / 'Backups',
                 h1 / 'Workspace',
+                h1 / 'Private',
+            ]
+            for absent in (
+                h1 / 'Backups',
                 h1 / 'Workspace/First-Weave',
                 h1 / 'Workspace/queue',
                 h1 / 'Workspace/身份建议',
                 h1 / 'Workspace/receipts',
-                h1 / 'Private',
+                h1 / 'Workspace/links',
                 *(h1 / 'Private' / d for d in layout.PRIVATE.split()),
-            ]
-            self.assertFalse((h1 / 'Workspace/links').exists())
+            ):
+                self.assertFalse(absent.exists(), str(absent))
             for d in checked:
                 info = d.lstat()
                 self.assertTrue(stat.S_ISDIR(info.st_mode), str(d))
                 self.assertEqual(stat.S_IMODE(info.st_mode), 0o700, str(d))
+            lazy_q = layout.ensure_private_sub(h1, 'Workspace/queue')
+            self.assertEqual(stat.S_IMODE(lazy_q.lstat().st_mode), 0o700)
 
             # 2. Programmatic initialize() under wide umask passes doctor directories check cleanly.
             h2 = self.root / 'wide_init'

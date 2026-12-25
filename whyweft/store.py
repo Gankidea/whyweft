@@ -12,7 +12,10 @@ import json
 
 from . import search, vcs, weave
 from .common import atomic, safe, dump, locked, read, read_cache, slug, fsync_dir
-from .layout import CARD_ROOTS, CATS, GROUP_BY_CODE, GROUP_MARKER, TOPICS, group_path, matches_category
+from .layout import (
+    CARD_ROOTS, CATS, GROUP_BY_CODE, GROUP_MARKER, LAYOUT_V2_MARKER, TOPICS,
+    ensure_private_sub, group_path, prune_empty_brain_dirs, v16_group_path, validate_card_path,
+)
 
 PERIOD = {'short': 7, 'medium': 45, 'long': 180}
 STAGE_CATEGORY = {'decision': '03', 'test': '21', 'delivery': '40'}
@@ -89,11 +92,16 @@ def check(doc, identity=False):
 
 def path_for(home, c):
     readme = home / 'Brain/README.md'
-    if c['category'] in GROUP_BY_CODE and readme.is_file() and readme.read_text().startswith(GROUP_MARKER):
-        return home / 'Brain' / group_path(c)
+    cat = c['category']
+    if readme.is_file() and (cat in GROUP_BY_CODE or cat == '90'):
+        head = readme.read_text()
+        if head.startswith(LAYOUT_V2_MARKER):
+            return home / 'Brain' / group_path(c)
+        if head.startswith(GROUP_MARKER) and cat in GROUP_BY_CODE:
+            return home / 'Brain' / v16_group_path(c)
     title = _TITLE_SAFE.sub('_', c['title'])[:38]
-    folder = home / 'Brain' / CATS[c['category']]
-    if c['category'] == '40':
+    folder = home / 'Brain' / CATS[cat]
+    if cat == '40':
         folder /= slug(c['scope'])
     if c.get('section'):
         folder /= c['section']
@@ -118,7 +126,7 @@ def records(home):
         elif '__' in path.name:
             card = parse(path.read_text())
             check(card, identity=parts[0] == CATS['01'])
-            if card['id'] in cards or not matches_category(parts[0], card['category']):
+            if card['id'] in cards or not validate_card_path(parts, card):
                 raise ValueError('Duplicate card or mismatched category')
             cards[card['id']] = card
             paths[card['id']] = path
@@ -192,8 +200,12 @@ def submit(home, tool, scope, data, *, state=None, trust=None, db=None):
     e['id'] = 'p_' + digest([tool, scope, task, stage, data.get('event_key') or data])[:32]
     # A guarded revision can specify a section before its category is inherited.
     check(dict(e, section='') if db is not None and target and 'category' not in data else e)
-    path = queue(home) / (e['id'] + '.json')
-    old = read(path) or read(home / 'Workspace/receipts' / path.name)
+    qdir = queue(home)
+    receipts_dir = home / 'Workspace/receipts'
+    if qdir.is_symlink() or receipts_dir.is_symlink():
+        raise ValueError('Unsafe local directory')
+    path = qdir / (e['id'] + '.json')
+    old = read(path) or read(receipts_dir / path.name)
     if old:
         if target:
             _inherit(e, data, old)
@@ -212,18 +224,23 @@ def submit(home, tool, scope, data, *, state=None, trust=None, db=None):
             return {'skipped': reason}
         check(e)
     e['recorded_at'] = datetime.now(timezone.utc).isoformat()
+    ensure_private_sub(home, 'Workspace/queue')
     atomic(path, dump(e))
     return {'id': e['id'], 'queued': True}
 
 
 def flush(home):
-    for path in sorted(queue(home).glob('*.json')):
+    qdir = queue(home)
+    if qdir.is_symlink():
+        raise ValueError('Unsafe local directory')
+    for path in sorted(qdir.glob('*.json')):
         e = read(path)
         check(e)
         if path.stem != e['id'] or e.get('kind') != 'milestone':
             raise ValueError('Invalid local queue record')
         vcs.append(home, e)
-        os.replace(path, home / 'Workspace/receipts' / path.name)
+        receipts_dir = ensure_private_sub(home, 'Workspace/receipts')
+        os.replace(path, receipts_dir / path.name)
 
 
 def pending_view(events, cards, decisions):
@@ -997,9 +1014,9 @@ def _try_main_incremental_sync(home, db, marker, hashes_file, base_file,
         return None, False
 
     review_adds: list[str] = []
-    card_changes: list[tuple[str, str, str]] = []
+    card_changes: list[tuple[str, str, tuple[str, ...]]] = []
     for status, rel in main_diff:
-        parts = rel.split('/')
+        parts = tuple(rel.split('/'))
         if len(parts) < 2 or '.git' in parts or parts[0] not in CARD_ROOTS or not rel.endswith('.md'):
             return None, False
         if len(parts) == 3 and (parts[0] + '/' + parts[1]) == REVIEWS:
@@ -1007,7 +1024,7 @@ def _try_main_incremental_sync(home, db, marker, hashes_file, base_file,
                 return None, False
             review_adds.append(rel)
         elif '__' in parts[-1] and parts[0] != '99_系统':
-            card_changes.append((status, rel, parts[0]))
+            card_changes.append((status, rel, parts))
         else:
             return None, False
 
@@ -1114,7 +1131,7 @@ def _try_main_incremental_sync(home, db, marker, hashes_file, base_file,
 
     updated_decision_ids = decision_ids | set(new_decisions)
     added_cards: dict[str, dict] = {}
-    for st, rel, top_dir in card_changes:
+    for st, rel, parts in card_changes:
         if st not in ('A', 'M'):
             continue
         p = _safe_brain_file(brain, rel)
@@ -1122,10 +1139,10 @@ def _try_main_incremental_sync(home, db, marker, hashes_file, base_file,
             return None, False
         try:
             card = parse(p.read_text())
-            check(card, identity=(top_dir == CATS['01']))
+            check(card, identity=(parts[0] == CATS['01']))
         except (OSError, ValueError, KeyError, TypeError, UnicodeDecodeError):
             return None, False
-        if (not matches_category(top_dir, card['category'])
+        if (not validate_card_path(parts, card)
                 or card['category'] == '01'
                 or card['id'] in added_cards
                 or card['subject'].casefold() != search._norm(card['subject'])):
@@ -1484,6 +1501,7 @@ def _write(home, changes, rows, action, paths, batch=None):
     log = home / 'Brain' / REVIEWS / (now() + '_' + uuid.uuid4().hex + '.md')
     updates[log] = '# ' + action + '\n\n~~~json\n' + dump(record) + '\n~~~\n'
     previous = {p: p.read_text() if p.exists() else None for p in updates}
+    brain = home / 'Brain'
     try:
         for path, content in updates.items():
             if content is None:
@@ -1501,9 +1519,13 @@ def _write(home, changes, rows, action, paths, batch=None):
                         p.unlink(missing_ok=True)
                     else:
                         atomic(p, text)
+                prune_empty_brain_dirs(brain, [p for p, text in previous.items() if text is None])
         except Exception as rb_exc:
             exc.add_note('rollback failed: ' + type(rb_exc).__name__)
         raise
+    removed = [path for path, content in updates.items() if content is None]
+    if removed:
+        prune_empty_brain_dirs(brain, removed)
     return {'commit': oid, 'ids': [c['id'] for c in changes], 'action': action}
 
 

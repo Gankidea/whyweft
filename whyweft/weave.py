@@ -9,7 +9,7 @@ import re
 import unicodedata
 
 from .common import atomic, safe, slug
-from .layout import GROUP_BY_CODE
+from .layout import GROUP_BY_CODE, ensure_private_sub
 
 
 # Presence is only a discovery signal. Never open an app's private database.
@@ -76,6 +76,7 @@ def _load(home, batch):
 
 
 def _save(home, doc):
+    ensure_private_sub(home, Path('Workspace/First-Weave') / slug(doc['batch']))
     atomic(_path(home, doc['batch']), json.dumps(doc, ensure_ascii=False, indent=2, sort_keys=True))
 
 

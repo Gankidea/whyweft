@@ -127,6 +127,7 @@ class Workflow(WorkflowCase):
 
     def test_owner_only_profile_and_no_secret(self):
         private = self.home/'Private/01_真实身份/synthetic.txt'
+        private.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         private.write_text('NEVER_SHARED')
         store.owner_change(self.home,'profile','intro','喜欢短句')
         self.assertEqual(self.call()['profile'],{})

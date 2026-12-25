@@ -9,7 +9,7 @@ from pathlib import Path
 
 from . import api, store, vcs
 from .common import artifact_digest, artifact_loads, dump, safe, slug
-from .layout import CATS, FOLDERS, GROUP_BY_CODE, matches_category
+from .layout import CATS, FOLDERS, GROUP_BY_CODE, SCOPE_ROOTS, validate_card_path
 
 _LIMIT = 65536
 
@@ -99,7 +99,7 @@ def _check_versions(home, body):
     oid = state['main']
     vcs._verify_sig(home, oid, state['owner'])
     heads = vcs._heads(home)
-    folders = [CATS[code] for code in GROUP_BY_CODE] + list(FOLDERS.values())
+    folders = [CATS[code] for code in GROUP_BY_CODE] + list(FOLDERS.values()) + list(SCOPE_ROOTS)
     tree = vcs._git(home, 'ls-tree', '-rz', oid, '--', *folders)
     paths = {}
     for entry in tree.split('\0'):
@@ -125,7 +125,7 @@ def _check_versions(home, body):
             if card is None:
                 raise ValueError('Missing card')
             store.check(card)
-            if (not matches_category(name.split('/')[0], card['category'])
+            if (not validate_card_path(name.split('/'), card)
                     or card['status'] != 'active' or card.get('pending')
                     or type(card['revision']) is not int or not card.get('review_due')
                     or card['review_due'] <= today or (card.get('valid_until') or '9999-12-31') <= today):

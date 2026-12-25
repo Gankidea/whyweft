@@ -192,9 +192,14 @@ def _check_directories(home: Path) -> dict:
         ('vault', home, True, True),
         ('Brain', home / 'Brain', True, True),
         ('Workspace', home / 'Workspace', True, True),
-        ('00_收件箱', home / '00_收件箱', False, False),
-        ('Backups', home / 'Backups', False, False),
+        ('00_收件箱', home / '00_收件箱', False, True),
+        ('Backups', home / 'Backups', False, True),
         ('Private', home / 'Private', False, True),
+        ('Workspace/queue', home / 'Workspace' / 'queue', False, True),
+        ('Workspace/receipts', home / 'Workspace' / 'receipts', False, True),
+        ('Workspace/First-Weave', home / 'Workspace' / 'First-Weave', False, True),
+        ('Workspace/身份建议', home / 'Workspace' / '身份建议', False, True),
+        ('Workspace/links', home / 'Workspace' / 'links', False, True),
     ]
     for label, path, required, strict_perms in targets:
         st, meta, issue = _inspect_dir_entry(path, required=required, strict_perms=strict_perms)

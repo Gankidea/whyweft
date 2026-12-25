@@ -49,6 +49,7 @@ class DoctorTest(unittest.TestCase):
 
     def test_healthy_vault_read_only_and_zero_sensitive_leak(self):
         private_file = self.vault / 'Private/01_真实身份/secret.txt'
+        private_file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         private_file.write_text('PRIVATE_SUPER_SECRET_TOKEN_XYZ')
         profile_draft = self.root / 'profile.txt'
         profile_draft.write_text('OWNER_PROFILE_SECRET_TEXT')

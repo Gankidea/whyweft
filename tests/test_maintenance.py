@@ -167,31 +167,34 @@ class TestMaintenance(unittest.TestCase):
         head = vcs.head(self.h)
         root = self.h / '记忆'
         self.assertEqual(self.call('library')['cards'], 1)
-        self.assertEqual([p.name for p in root.iterdir() if p.is_dir()], ['04_知识'])
-        page, = (root / '04_知识').glob('*__sample.md')
+        self.assertEqual([p.name for p in root.iterdir() if p.is_dir()], ['projects'])
+        page, = (root / 'projects/demo/04_知识').glob('*__sample.md')
         text = page.read_text()
         self.assertIn('# 【demo·知识】回调 / 核验', text)
         self.assertEqual([s for s in text.splitlines() if s.startswith('## ')],
                          ['## 摘要', '## 正文', '## 依据', '## 适用边界'])
         self.assertIn('    ## 旧标题', text)
         self.assertIn('用例 A', text)
+        readme = (root / 'README.md').read_text()
         plan = (root / '原件迁移预览.md').read_text()
+        self.assertIn(page.name, readme)
         self.assertIn(page.name, plan)
         self.assertIn(head, plan)
         for forbidden in ('private profile', 'pending', 'unreviewed'):
-            self.assertNotIn(forbidden, text + plan)
+            self.assertNotIn(forbidden, text + readme + plan)
         self.assertEqual(self.call('library')['written'], 0)
         self.assertEqual(vcs.head(self.h), head)
         vcs.verify(self.h)
         store.owner_change(self.h, 'edit', 'sample', dict(category='03', title='决策'))
         self.call('tick')
         self.assertFalse(page.exists())
-        page, = (root / '01_决策').glob('*__sample.md')
+        page, = (root / 'projects/demo/01_决策').glob('*__sample.md')
         self.assertIn('sample@2', page.read_text())
         store.owner_change(self.h, 'withdraw', 'sample')
         self.call('daily')
         self.assertFalse(page.exists())
         self.assertFalse(page.parent.exists())
+        self.assertFalse((root / 'projects').exists())
 
     def test_library_checks_access_and_preserves_previous_links_on_publish_failure(self):
         store.owner_change(self.h, 'create', 'memo', dict(scope='demo', category='05', title='OLD', body='原稿'))
@@ -201,7 +204,7 @@ class TestMaintenance(unittest.TestCase):
                 self.call('library')
         self.assertFalse(root.exists())
         self.call('library')
-        old, = root.glob('*/*__memo.md')
+        old, = root.rglob('*__memo.md')
         store.owner_change(self.h, 'edit', 'memo', dict(title='NEW'))
         with patch('whyweft.library.atomic', side_effect=OSError('no space')):
             with self.assertRaises(OSError):
@@ -215,7 +218,7 @@ class TestMaintenance(unittest.TestCase):
         from whyweft import library
         store.owner_change(self.h, 'create', 'old', dict(scope='demo', category='21', title='旧', body='旧文'))
         self.call('library')
-        page, = (self.h / '记忆').glob('*/*__old.md')
+        page, = (self.h / '记忆').rglob('*__old.md')
         store.owner_change(self.h, 'withdraw', 'old')
         unlink = Path.unlink
         def fail_once(path, **kwargs):
@@ -233,7 +236,7 @@ class TestMaintenance(unittest.TestCase):
                            dict(scope='global', category='05', title='手记', body='初稿'))
         self.call('library')
         root = self.h / '记忆'
-        page, = root.glob('*/*__note.md')
+        page, = root.rglob('*__note.md')
         page.write_text(page.read_text() + 'owner note')
         with self.assertRaises(ValueError):
             self.call('library')
@@ -251,7 +254,7 @@ class TestMaintenance(unittest.TestCase):
         self.assertEqual(self.call('library')['cards'], 2)
         store.owner_change(self.h, 'edit', 'parent', dict(valid_until='2001-01-01'))
         self.assertEqual(self.call('library')['review'], 2)
-        for page in (self.h / '记忆').glob('*/*__*.md'):
+        for page in (self.h / '记忆').rglob('*__*.md'):
             self.assertIn('待复核', page.read_text())
 
     def test_guarded_revision_inherits_unspecified_metadata_and_retry(self):

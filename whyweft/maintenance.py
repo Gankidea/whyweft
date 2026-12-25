@@ -13,7 +13,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from . import library, store, vcs, weave
-from .layout import display_title, ensure_private_dir
+from .layout import display_title, ensure_private_dir, ensure_private_sub
 from .common import atomic, dump, fsync_dir, read, slug
 
 SHANGHAI = ZoneInfo('Asia/Shanghai')
@@ -117,7 +117,9 @@ def _catalog(home, day, cards, paths):
     lines = [marker, '# 我的记忆目录', '',
              f'{day} 日结生成，手动修改会被下次日结覆盖。只列正式卡片，不含身份与待审内容。'
              '到期或依赖失效时，以接口实时可用性为准。']
-    if (home / '记忆' / library.PLAN).is_file():
+    if (home / '记忆' / library.INDEX).is_file():
+        lines.extend(['', f'[阅读目录与原件迁移预览](记忆/{library.INDEX})'])
+    elif (home / '记忆' / library.PLAN).is_file():
         lines.extend(['', f'[五组阅读文件与待复核清单](记忆/{library.PLAN})'])
     if not groups:
         lines.extend(['', '尚无正式卡片。首次导入候选和日常提案的数量见 00_收件箱 的日结。'])
@@ -189,8 +191,9 @@ def _daily(home, day):
                   '- 使用覆盖仅本机' if single else '- 使用覆盖未知，不按低频降级',
                   f'- 主线 `{ctx["head"]}`', ''])
     text = '\n'.join(lines)
-    if report.is_symlink():
+    if (home / '00_收件箱').is_symlink() or report.is_symlink():
         raise ValueError('Unsafe report location')
+    ensure_private_sub(home, '00_收件箱')
     if not report.exists() or report.read_text() != text:
         atomic(report, text)
     # Report is durable before advancing the checkpoint. A crash only replays an overwrite.
@@ -264,7 +267,7 @@ def _backup(home, recipient):
     folder = home / 'Backups'
     if folder.is_symlink():
         raise ValueError('Invalid backup location')
-    folder.mkdir(mode=0o700, exist_ok=True)
+    ensure_private_dir(folder)
     name = datetime.now(SHANGHAI).strftime('%Y%m%dT%H%M%S%f') + '.bundle.cms'
     env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
     env.update(GIT_NO_REPLACE_OBJECTS='1', GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1')

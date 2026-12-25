@@ -4,7 +4,7 @@ from pathlib import Path
 import sqlite3
 from . import retrieval, search, store, vcs
 from .common import dump, slug, read, read_cache, safe, atomic
-from .layout import CATS, GROUPS, display_title
+from .layout import CATS, GROUPS, display_title, ensure_private_sub
 
 
 STALE_SYNC_ERROR = 'Sync the vault to refresh expired authorization'
@@ -58,7 +58,8 @@ def call(home, tool, scope, action, data, profile=(), *, db=None, ctx=None, gran
         text = safe(data['text'])
         if len(text.encode()) > 2048:
             raise ValueError('Suggestion too large')
-        atomic(home / 'Workspace/身份建议' / (store.digest([tool, text]) + '.md'), text)
+        inbox = ensure_private_sub(home, 'Workspace/身份建议')
+        atomic(inbox / (store.digest([tool, text]) + '.md'), text)
         return {'status': '仅本人可见'}
     if active_ctx['stale']:
         raise ValueError(STALE_SYNC_ERROR)
