@@ -214,6 +214,8 @@ def submit(home, tool, scope, data, *, state=None, trust=None, db=None):
     if data.get('category') == '01':
         raise ValueError('Use the private identity suggestion inbox')
     raw_title = data.get('title')
+    if isinstance(raw_title, str):
+        safe(raw_title)
     clean_title, stripped_prefix = (
         card_norm.strip_display_prefix(raw_title) if isinstance(raw_title, str) else (raw_title, False)
     )
@@ -1660,6 +1662,8 @@ def _build_supersedes_changes(cards, new_card, old_ids, *, reason=None, today=No
     if new_card['category'] == '01' or new_card['status'] != 'active':
         raise ValueError('Replacement card must be an active non-identity card')
     day = today or now()
+    if new_card.get('valid_until') and new_card['valid_until'] <= day:
+        raise ValueError('Replacement card is expired')
     new_ref = f"{new_card['id']}@{new_card['revision']}"
     reason_text = _validate_reason(reason, default=f'已被 {new_ref} 替代')
     superseded = []
@@ -1884,6 +1888,8 @@ def demote(home, cid=None, *, reason=None, preview=False, expired=False, grace_d
         'candidates': candidates,
         'affected_dependents': affected,
     }
+    if preview and apply is not None:
+        raise ValueError('Choose either --preview or --apply')
     if apply is None or preview:
         return report
     if not isinstance(apply, str) or not _OID40.fullmatch(apply) or apply != head:

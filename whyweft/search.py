@@ -573,7 +573,7 @@ def scope_active(db, scope, *, today=None, limit=None, conn=None):
         memo: dict[str, bool] = {}
         refs: dict[tuple[str, str, str], dict | None] = {}
         rows = c.execute(
-            "SELECT data FROM cards WHERE scope=? AND pending=0 AND status='active' AND expires>? "
+            "SELECT data FROM cards WHERE scope=? AND pending=0 AND status='active' AND category!='01' AND expires>? "
             "ORDER BY conflict DESC, created DESC, id",
             (scope, day),
         )

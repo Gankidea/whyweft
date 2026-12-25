@@ -971,6 +971,47 @@ class LifecycleWorkflowTests(unittest.TestCase):
         self.assertNotIn('d_sup', urgent_ids | routine_ids)
         self.assertIn('d_child', urgent_ids)
 
+    def test_supersede_rejects_expired_replacement_demote_mutual_exclusion_and_audit_symlink_guards(self):
+        self._create('act_old', scope='orders')
+        self._create('exp_rep', scope='orders', valid_until='2020-01-01')
+        head = vcs.head(self.home)
+
+        # Direct supersede rejects an already-expired replacement card.
+        with self.assertRaisesRegex(ValueError, 'expired'):
+            store.supersede(self.home, ['act_old'], 'exp_rep', apply=head)
+
+        # normalize-cards plan also rejects superseding by an already-expired replacement card.
+        plan_file = self.root / 'exp_sup.json'
+        plan_file.write_text(dump({
+            'base_head': head,
+            'items': [{
+                'id': 'act_old', 'base_revision': 1, 'scope': 'orders',
+                'proposed': {'status': 'superseded', 'superseded_by': 'exp_rep'},
+            }],
+        }), encoding='utf-8')
+        with self.assertRaisesRegex(ValueError, 'expired'):
+            normalize.apply_plan(self.home, plan_file)
+
+        # demote --expired rejects combining --preview and --apply.
+        with self.assertRaisesRegex(ValueError, 'preview or --apply'):
+            store.demote(self.home, expired=True, preview=True, apply=head)
+
+        # audit_purge rejects symlinked vault root and skips symlinked Workspace without traversing outside.
+        sym_home = self.root / 'sym_vault'
+        sym_home.symlink_to(self.home)
+        with self.assertRaisesRegex(ValueError, 'Unsafe local directory'):
+            maintenance.audit_purge(sym_home, 'act_old')
+
+        ext_ws = self.root / 'ext_ws'
+        (ext_ws / 'queue').mkdir(parents=True)
+        (ext_ws / 'queue/leak.json').write_text('EXT_SYMLINK_LEAK_TOKEN', encoding='utf-8')
+        alt_vault = self.root / 'alt_vault'
+        alt_vault.mkdir(mode=0o700)
+        (alt_vault / 'Workspace').symlink_to(ext_ws)
+        rep = maintenance.audit_purge(alt_vault, 'EXT_SYMLINK_LEAK_TOKEN')
+        self.assertFalse(rep['any_match'])
+        self.assertEqual(rep['workspace']['queue'], [])
+
 
 if __name__ == '__main__':
     unittest.main()

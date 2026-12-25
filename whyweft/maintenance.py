@@ -572,6 +572,8 @@ def audit_purge(home: Path, target: str) -> dict:
     emits private keys, card bodies, or matched content snippets.
     """
     home = Path(home)
+    if home.is_symlink():
+        raise ValueError('Unsafe local directory')
     if not isinstance(target, str):
         raise ValueError('Target must be a non-empty string')
     needle = target.strip()
@@ -640,7 +642,7 @@ def audit_purge(home: Path, target: str) -> dict:
             if not vcs.BRANCH.fullmatch(branch):
                 continue
             matched_paths: set[str] = set()
-            rc_bg, out_bg = _git_ro(home, 'grep', '-l', '-z', '-F', '-i', '-e', needle, branch)
+            rc_bg, out_bg = _git_ro(home, 'grep', '-l', '-z', '-F', '-i', '-e', needle, branch, '--')
             if rc_bg == 0:
                 prefix = branch + ':'
                 for entry in out_bg.decode('utf-8', 'replace').split('\x00'):
@@ -672,14 +674,16 @@ def audit_purge(home: Path, target: str) -> dict:
                 hits.append(entry.name)
         return hits
 
-    queue_hits = _scan_flat_dir(home / 'Workspace/queue')
-    receipt_hits = _scan_flat_dir(home / 'Workspace/receipts')
+    ws_dir = home / 'Workspace'
+    ws_safe = ws_dir.is_dir() and not ws_dir.is_symlink()
+    queue_hits = _scan_flat_dir(ws_dir / 'queue') if ws_safe else []
+    receipt_hits = _scan_flat_dir(ws_dir / 'receipts') if ws_safe else []
 
     # Read-only SQLite scan (never triggers schema rebuild or writes).
-    db_path = home / 'Workspace/search.sqlite'
+    db_path = ws_dir / 'search.sqlite'
     sqlite_matched_ids: list[str] = []
     usage_matches = 0
-    db_exists = db_path.is_file() and not db_path.is_symlink()
+    db_exists = ws_safe and db_path.is_file() and not db_path.is_symlink()
     if db_exists:
         uri = 'file:' + quote(str(db_path.absolute()), safe='/:') + '?mode=ro'
         try:
@@ -692,7 +696,7 @@ def audit_purge(home: Path, target: str) -> dict:
         except sqlite3.DatabaseError:
             pass
     usage_path = Path(str(db_path) + '.usage')
-    if usage_path.is_file() and not usage_path.is_symlink():
+    if ws_safe and usage_path.is_file() and not usage_path.is_symlink():
         uri = 'file:' + quote(str(usage_path.absolute()), safe='/:') + '?mode=ro'
         try:
             with closing(sqlite3.connect(uri, uri=True, timeout=5.0)) as conn:
@@ -769,12 +773,12 @@ def _read_index_alert_counts(home: Path, today_iso: str) -> tuple[int, int]:
     db = home / 'Workspace/search.sqlite'
     if db.is_file() and not db.is_symlink() and search.compatible(db):
         try:
-            with search.open_reader(db) as conn:
+            with closing(search._connect(db, read_only=True)) as conn:
                 pending_conflicts = int(conn.execute(
                     'SELECT COUNT(*) FROM cards WHERE pending=1 AND conflict=1'
                 ).fetchone()[0])
                 cards_due_review = int(conn.execute(
-                    "SELECT COUNT(*) FROM cards WHERE pending=0 AND status='active' AND expires<=?",
+                    "SELECT COUNT(*) FROM cards WHERE pending=0 AND status='active' AND category!='01' AND expires<=?",
                     (today_iso,),
                 ).fetchone()[0])
             return pending_conflicts, cards_due_review
@@ -785,7 +789,7 @@ def _read_index_alert_counts(home: Path, today_iso: str) -> tuple[int, int]:
         pending_conflicts = sum(1 for c in pending.values() if c.get('conflict'))
         cards_due_review = sum(
             1 for c in cards.values()
-            if c.get('status') == 'active' and min(
+            if c.get('category') != '01' and c.get('status') == 'active' and min(
                 (x[:10] for x in (c.get('review_due'), c.get('valid_until')) if x),
                 default='9999-12-31',
             ) <= today_iso
@@ -793,6 +797,28 @@ def _read_index_alert_counts(home: Path, today_iso: str) -> tuple[int, int]:
         return pending_conflicts, cards_due_review
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         return 0, 0
+
+
+_MAX_ALERT_STATE_BYTES = 65536
+
+
+def _read_alert_state(state_path: Path) -> dict:
+    """Safely read bounded alert cooldown state without following symlinks or crashing on corruption."""
+    try:
+        info = state_path.lstat()
+    except FileNotFoundError:
+        return {}
+    except OSError as exc:
+        raise ValueError('Unsafe alert state path') from exc
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        raise ValueError('Unsafe alert state path')
+    if info.st_size > _MAX_ALERT_STATE_BYTES:
+        return {}
+    try:
+        data = read(state_path, {})
+    except (OSError, ValueError, UnicodeDecodeError, RecursionError):
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 def _format_alert_message(counts: dict[str, int]) -> str:
@@ -851,18 +877,14 @@ def alert(home: Path, *, notify: bool = False, cooldown_hours: float = 4.0,
         'cards_due_review': cards_due_review,
     }
     state_path = home / 'Workspace/alert-state.json'
-    if state_path.is_symlink():
-        raise ValueError('Unsafe alert state path')
+    prev = _read_alert_state(state_path)
 
     if sum(counts.values()) == 0:
-        if state_path.exists():
+        if state_path.exists() and (prev.get('fingerprint') is not None or prev.get('alerted_at') is not None):
             atomic(state_path, dump({'fingerprint': None, 'alerted_at': None, 'counts': counts}))
         return {'alert': False, 'notified': False, 'suppressed': False, 'counts': counts}
 
     fingerprint = artifact_digest('alert', counts)
-    prev = read(state_path, {})
-    if not isinstance(prev, dict):
-        prev = {}
     prev_fp = prev.get('fingerprint')
     prev_at = prev.get('alerted_at')
     cooldown_sec = float(cooldown_hours) * 3600.0
@@ -870,7 +892,8 @@ def alert(home: Path, *, notify: bool = False, cooldown_hours: float = 4.0,
         prev_fp == fingerprint
         and isinstance(prev_at, (int, float))
         and not isinstance(prev_at, bool)
-        and (now_val - float(prev_at)) < cooldown_sec
+        and math.isfinite(float(prev_at))
+        and 0.0 <= (now_val - float(prev_at)) < cooldown_sec
     )
     if in_cooldown:
         return {'alert': False, 'notified': False, 'suppressed': True, 'counts': counts}

@@ -478,6 +478,27 @@ class LayoutV2Test(unittest.TestCase):
             library.refresh(self.home)
         self.assertEqual(list(outside.iterdir()), [])
 
+    def test_ensure_private_sub_rejects_traversal_and_library_uses_conclusion_summary(self):
+        # ensure_private_sub rejects absolute paths and '..' traversal before touching parent modes.
+        self.root.chmod(0o755)
+        for bad_rel in ('../escape', '/tmp/escape', 'Workspace/../Private'):
+            with self.subTest(bad_rel=bad_rel):
+                with self.assertRaisesRegex(ValueError, 'Unsafe local directory'):
+                    layout.ensure_private_sub(self.home, bad_rel)
+        self.assertEqual(stat.S_IMODE(self.root.lstat().st_mode), 0o755)
+
+        # library reading copy uses clean ## 结论 summary for V2 structured cards.
+        store.owner_change(self.home, 'create', 'struct_1', dict(
+            scope='alpha', category='03', subject='arch/mirror',
+            title='阅读镜像：优先提取结论摘要',
+            body='## 结论\n通过 **1:1 镜像** 保持目录一致。\n\n## 依据\n- 实测。\n\n## 适用边界\n- 适用条件：V2。',
+        ))
+        library.refresh(self.home)
+        page, = (self.home / '记忆/projects/alpha/01_决策').glob('*__struct_1.md')
+        text = page.read_text(encoding='utf-8')
+        self.assertIn('原文摘录　通过 1:1 镜像 保持目录一致。', text)
+        self.assertNotIn('原文摘录　## 结论', text)
+
 
 if __name__ == '__main__':
     unittest.main()

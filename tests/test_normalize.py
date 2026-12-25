@@ -832,6 +832,50 @@ class NormalizeWorkflowTest(unittest.TestCase):
         self.assertEqual(saved['title'], '桥接规范：软校验测试')
         self.assertNotIn('expected_scope', saved)
 
+    def test_submit_rejects_secret_inside_display_prefix_and_cascade_excludes_unchanged(self):
+        # Secrets or local paths hidden inside a strippable 【...·...】 prefix must still be blocked by safe().
+        for bad_title in (
+            '【sk-1234567890abcdef·决策】对象：正常结论',
+            '【/Users/alice·记录】对象：正常结论',
+        ):
+            with self.subTest(bad_title=bad_title):
+                with self.assertRaisesRegex(ValueError, 'Possible secret'):
+                    store.submit(self.home, 'codex', 'alpha', dict(
+                        task='t_sec', stage='decision',
+                        subject='sec/prefix-bypass',
+                        title=bad_title,
+                        body=CANONICAL_BODY,
+                    ))
+
+        # A plan item with no direct edits that gets cascaded via --cascade-deps must not also appear in unchanged.
+        store.owner_change(self.home, 'create', 'u_up', dict(
+            scope='alpha', category='03', subject='arch/u-up',
+            title='上游旧标题', body='旧上游内容',
+        ))
+        store.owner_change(self.home, 'create', 'u_down', dict(
+            scope='alpha', category='21', subject='arch/u-down',
+            title='下游规范：无直接修改', body=CANONICAL_BODY,
+            depends_on=['u_up@1'],
+        ))
+        head = vcs.head(self.home)
+        plan_path = self.root / 'cascade_unchanged.json'
+        plan_path.write_text(json.dumps({
+            'base_head': head,
+            'items': [
+                {
+                    'id': 'u_up', 'base_revision': 1, 'scope': 'alpha',
+                    'proposed': {'title': '上游规范：已整理', 'body': CANONICAL_BODY},
+                },
+                {
+                    'id': 'u_down', 'base_revision': 1, 'scope': 'alpha',
+                    'proposed': {'title': '下游规范：无直接修改'},
+                },
+            ],
+        }, ensure_ascii=False), encoding='utf-8')
+        prev = normalize.apply_plan(self.home, plan_path, cascade_deps=True)
+        self.assertEqual([c['id'] for c in prev['cascaded']], ['u_down'])
+        self.assertNotIn('u_down', prev['unchanged'])
+
 
 if __name__ == '__main__':
     unittest.main()

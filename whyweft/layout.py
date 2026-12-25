@@ -128,8 +128,11 @@ def ensure_private_sub(home: Path, rel: str | Path) -> Path:
         raise ValueError('Unsafe local directory')
     ensure_private_dir(home)
     home_resolved = home.resolve()
+    rel_path = Path(rel)
+    if rel_path.is_absolute() or any(part in ('', '.', '..') for part in rel_path.parts):
+        raise ValueError('Unsafe local directory')
     cur = home
-    for part in Path(rel).parts:
+    for part in rel_path.parts:
         cur = cur / part
         if cur.is_symlink():
             raise ValueError('Unsafe local directory')

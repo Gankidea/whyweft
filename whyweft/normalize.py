@@ -751,6 +751,8 @@ def apply_plan(
         rep_card = effective_after_plan.get(rep_id)
         if not rep_card or rep_card['category'] == '01' or rep_card['status'] != 'active':
             raise ValueError(f'superseded_by target must be an active card for {cid}: {rep_id}')
+        if rep_card.get('valid_until') and rep_card['valid_until'] <= today:
+            raise ValueError(f'superseded_by target is expired for {cid}: {rep_id}')
         if rep_card['scope'] != changed[cid]['scope']:
             raise ValueError(f'Cannot supersede across different scopes for {cid}')
         if expected_rev is not None and rep_card['revision'] != expected_rev:
@@ -818,7 +820,7 @@ def apply_plan(
         'applied': False,
         'cascade_deps': bool(cascade_deps),
         'changes': change_previews,
-        'unchanged': sorted(unchanged),
+        'unchanged': sorted(u for u in unchanged if u not in cascaded),
         'affected_dependents': affected_dependents,
         'cascaded': cascaded_previews,
         'total_writes': len(all_writes),

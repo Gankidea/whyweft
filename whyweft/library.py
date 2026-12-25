@@ -6,7 +6,7 @@ import stat
 from pathlib import Path
 from unicodedata import normalize
 
-from . import api, layout, search, store, vcs
+from . import api, layout, normalize as card_norm, search, store, vcs
 from .common import atomic
 from .layout import FOLDERS, SCOPE_ROOTS
 
@@ -24,9 +24,12 @@ def _page(card, usable):
     scope, cid = card['scope'], card['id']
     rel_path = layout.group_path(card)
     body = card['body'].strip()
-    excerpt = ' '.join(body.split())
-    if len(excerpt) > 100:
-        excerpt = excerpt[:100] + '…'
+    if card_norm.extract_sections(body).get('结论', '').strip():
+        excerpt = card_norm.extract_summary(body, 180)
+    else:
+        excerpt = ' '.join(body.split())
+        if len(excerpt) > 100:
+            excerpt = excerpt[:100] + '…'
     status = '检索有效' if usable else '待复核，勿作当前依据'
     lines = [f'# {_plain(title)}', '', f"**{status}** · `{cid}@{card['revision']}` · {card['created_at']}",
              '', '## 摘要', '', '原文摘录　' + _plain(excerpt), '', '## 正文', '']

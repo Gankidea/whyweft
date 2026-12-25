@@ -90,6 +90,33 @@ class OpenOverviewAndIndexOnlyTests(WorkflowCase):
         self.assertLessEqual(len(dump(with_receipt).encode()), 6144)
         self.assertTrue(retrieval.verify(with_receipt))
 
+    def test_open_extreme_pressure_chinese_approved_pending_profile_warning_and_receipt_within_6144(self):
+        # Maximize every slot simultaneously: route + profile + 5 Chinese approved + 3 Chinese pending
+        # + 24 global_index + 48 long subjects + 32 project_index + grant_warning + receipt.
+        store.owner_change(self.home, 'profile', 'intro', '本人身份简介：' + '偏好说明' * 40)
+        for i in range(24):
+            self.create(f'gx{i:02d}', scope='global', subject=f'shared/rule-{i:02d}',
+                        title=f'全局规则{i:02d}：' + '多字节中文共享规则描述' * 4, category='05',
+                        body='## 结论\n' + '共享规则核心结论多字节中文描述。' * 5 + '\n\n## 适用边界\n- 长期。')
+        for i in range(50):
+            self.create(f'px{i:02d}', subject=f'domain-{i:02d}/topic-long-name-{i:02d}-abcd',
+                        title=f'项目决策{i:02d}：' + '多字节中文项目标题说明' * 4, category='21',
+                        body='## 结论\n' + '项目核心结论多字节中文摘要内容。' * 5 + '\n\n## 适用边界\n- 当前。')
+        for i in range(4):
+            self.call('submit', task=f'tp{i}', stage='delivery',
+                      subject=f'pending/topic-{i:02d}',
+                      title=f'待审进展{i:02d}：' + '多字节中文待审摘要说明' * 3,
+                      body='## 结论\n' + '待审提案核心多字节中文正文。' * 5 + '\n\n## 适用边界\n- 待审。')
+
+        res = api.call(
+            self.home, 'codex', 'orders', 'open', {'receipt': True},
+            profile=['intro'], grant_id='g_extreme', expiring=True, scope_source='explicit',
+        )
+        self.assertLessEqual(len(dump(res).encode()), 6144)
+        self.assertTrue(retrieval.verify(res))
+        self.assertEqual(res['grant_warning'], 'expires_within_24h')
+        self.assertEqual(res['scope_source'], 'explicit')
+
     def test_open_subjects_capped_at_48_and_project_index_capped_at_32(self):
         for i in range(52):
             self.create(f'c{i:02d}', subject=f's/{i:02d}', title=f'卡{i:02d}', body='短')
@@ -582,6 +609,61 @@ class LocalAlertTests(WorkflowCase):
         plist_res = self.cli('schedule', '--notify')
         plist_text = Path(plist_res['plist']).read_text(encoding='utf-8')
         self.assertIn('<string>--notify</string>', plist_text)
+
+    def test_alert_cli_readonly_sqlite_corrupt_oversize_future_clock_and_symlink_guards(self):
+        # 1. End-to-end CLI invocation of `ww alert --cooldown-hours 4` on clean vault.
+        cli_clean = self.cli('alert', '--cooldown-hours', '4')
+        self.assertFalse(cli_clean['alert'])
+        self.assertFalse(cli_clean['suppressed'])
+
+        # 2. Strict read-only SQLite access: 0o400 search.sqlite is read without error or mtime mutation.
+        self.create('due_ro', subject='sec/due-ro', title='到期卡片：只读核验', valid_until='2020-01-01')
+        db = store.database(self.home, force=True)
+        before_mtime = db.lstat().st_mtime_ns
+        os.chmod(db, 0o400)
+        try:
+            cli_hit = self.cli('alert', '--cooldown-hours', '4')
+            self.assertTrue(cli_hit['alert'])
+            self.assertEqual(cli_hit['counts']['cards_due_review'], 1)
+            self.assertEqual(db.lstat().st_mtime_ns, before_mtime)
+        finally:
+            os.chmod(db, 0o600)
+
+        # 3. Corrupted, oversized, and future-timestamp alert-state.json never crash or permanently suppress.
+        state_path = self.home / 'Workspace/alert-state.json'
+        state_path.write_text('{corrupt-json', encoding='utf-8')
+        recovered = maintenance.alert(self.home, cooldown_hours=4, now_ts=1_800_000_000)
+        self.assertTrue(recovered['alert'])
+
+        state_path.write_text(' ' * 70000, encoding='utf-8')
+        recovered_big = maintenance.alert(self.home, cooldown_hours=4, now_ts=1_800_000_010)
+        self.assertTrue(recovered_big['alert'])
+
+        # Future alerted_at (clock rollback) must not suppress forever.
+        prev = read(state_path)
+        prev['alerted_at'] = 1_900_000_000
+        atomic(state_path, dump(prev))
+        not_sup = maintenance.alert(self.home, cooldown_hours=4, now_ts=1_800_000_020)
+        self.assertTrue(not_sup['alert'])
+        self.assertFalse(not_sup['suppressed'])
+
+        # 4. Symlinked or directory alert-state.json is strictly rejected.
+        outside = self.root / 'outside_alert.json'
+        outside.write_text('{}', encoding='utf-8')
+        state_path.unlink()
+        state_path.symlink_to(outside)
+        try:
+            with self.assertRaisesRegex(ValueError, 'Unsafe alert state path'):
+                maintenance.alert(self.home, now_ts=1_800_000_030)
+        finally:
+            state_path.unlink()
+
+        state_path.mkdir(mode=0o700)
+        try:
+            with self.assertRaisesRegex(ValueError, 'Unsafe alert state path'):
+                maintenance.alert(self.home, now_ts=1_800_000_040)
+        finally:
+            state_path.rmdir()
 
 
 class ProtocolV150Tests(unittest.TestCase):
