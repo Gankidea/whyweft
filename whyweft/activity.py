@@ -11,8 +11,19 @@ from .common import artifact_digest, atomic, dump, read
 TOOLS = ('codex', 'claude', 'gemini', 'antigravity', 'deepseek-harness', 'workbuddy')
 ACTIONS = ('open', 'search', 'read', 'submit')
 LIMIT = 128
+OVERDUE_SECONDS = 900
+OVERDUE_RESERVE = LIMIT // 2
 _ERRORS = (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError, IndexError)
 _FILE = 'agent-activity.json'
+
+
+def _trim_expected(expected, now):
+    while len(expected) > LIMIT:
+        cutoff = now - OVERDUE_SECONDS
+        overdue = [k for k, v in expected.items() if v['at'] <= cutoff]
+        fresh = [k for k, v in expected.items() if v['at'] > cutoff]
+        pool = fresh if fresh and len(overdue) <= OVERDUE_RESERVE else (overdue or expected)
+        del expected[min(pool, key=lambda key: (expected[key]['at'], key))]
 
 
 def _load(workspace):
@@ -55,9 +66,10 @@ def _update(state, tool, scope, action, data, result, now):
             deliveries[key] = dict(proposal=digest, revision=result['revision'],
                                    sender=result['tool'], reader=tool, at=now,
                                    coverage='full' if full else 'partial')
-    for group in (state['expected'], state['deliveries']):
-        if len(group) > LIMIT:
-            del group[min(group, key=lambda key: group[key]['at'])]
+    _trim_expected(state['expected'], now)
+    deliveries = state['deliveries']
+    while len(deliveries) > LIMIT:
+        del deliveries[min(deliveries, key=lambda key: (deliveries[key]['at'], key))]
 
 
 def record(home, tool, scope, action, data, result, *, now=None):
@@ -101,7 +113,8 @@ def report(home, proposal=None, *, now=None):
             if row.get('last_scope') in ('global', 'project'):
                 values['last_scope'] = row['last_scope']
             times = [v['at'] for v in state['expected'].values() if v['tool'] == tool]
-            agents[tool] = dict(values, outstanding=len(times), overdue=sum(t <= now - 900 for t in times))
+            agents[tool] = dict(values, outstanding=len(times),
+                                overdue=sum(t <= now - OVERDUE_SECONDS for t in times))
         deliveries = []
         for item in state['deliveries'].values():
             if proposal and item['proposal'] != artifact_digest('proposal', proposal):

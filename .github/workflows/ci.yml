@@ -1,0 +1,98 @@
+name: Synthetic CI
+
+on:
+  push:
+    branches:
+      - main
+      - handoff
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Verify (${{ matrix.os }}, Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      PYTHONNOUSERSITE: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python-version: "3.11"
+          - os: ubuntu-latest
+            python-version: "3.13"
+          - os: macos-latest
+            python-version: "3.13"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Ensure OpenSSL 3+ on macOS (for zero-skip CMS backup tests)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! openssl version | grep -q '^OpenSSL '; then
+            prefix="$(brew --prefix openssl@3 2>/dev/null || true)"
+            if [ -z "$prefix" ] || [ ! -x "$prefix/bin/openssl" ]; then
+              brew install openssl@3
+              prefix="$(brew --prefix openssl@3)"
+            fi
+            echo "$prefix/bin" >> "$GITHUB_PATH"
+          fi
+
+      - name: Check system toolchain (git, ssh-keygen, openssl)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 --version
+          git --version
+          command -v ssh-keygen
+          ssh -V
+          openssl version | grep -E '^OpenSSL [3-9]\.'
+
+      - name: "Gate 1 & 2: Python 3.11+, zero-third-party deps & whitelist/privacy guard"
+        shell: bash
+        run: |
+          set -euo pipefail
+          PYTHONPATH="$PWD" PYTHONNOUSERSITE=1 python3 -B scripts/ci_check.py --static
+
+      - name: "Gate 3: Version check"
+        shell: bash
+        run: |
+          set -euo pipefail
+          ver="$(PYTHONPATH="$PWD" PYTHONNOUSERSITE=1 python3 -B -m whyweft --version)"
+          echo "$ver"
+          PYTHONPATH="$PWD" PYTHONNOUSERSITE=1 python3 -B scripts/ci_check.py --check-version "$ver"
+
+      - name: "Gate 4: Synthetic end-to-end demo"
+        shell: bash
+        run: |
+          set -euo pipefail
+          PYTHONPATH="$PWD" PYTHONNOUSERSITE=1 python3 -B demo.py
+
+      - name: "Gate 5: Full isolated unittest suite (zero skips)"
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/unittest.log"
+          PYTHONPATH="$PWD" PYTHONNOUSERSITE=1 python3 -B -m unittest -v 2>&1 | tee "$log"
+          PYTHONPATH="$PWD" PYTHONNOUSERSITE=1 python3 -B scripts/ci_check.py --check-unittest-log "$log"

@@ -109,6 +109,44 @@ class ActivityTests(unittest.TestCase):
         self.assertEqual(self.report()['agents']['codex']['outstanding'], activity.LIMIT)
         self.assertEqual(self.file.stat().st_mode & 0o077, 0)
 
+    def test_serial_closed_tasks_do_not_evict_early_open_expectations(self):
+        for i in range(5):
+            self.record('open', dict(task=f'early-{i}', expect_stage='delivery'), {}, at=10 + i)
+        for i in range(activity.LIMIT + 22):
+            t = 100 + i * 2
+            self.record('open', dict(task=f'closed-{i}', expect_stage='test'), {}, at=t)
+            self.record('submit', dict(task=f'closed-{i}', stage='test'), dict(id=self.pid), at=t + 1)
+        row = self.report(1000)['agents']['codex']
+        self.assertEqual((row['outstanding'], row['overdue']), (5, 5))
+
+    def test_burst_fresh_tasks_do_not_evict_overdue_expectations(self):
+        for i in range(5):
+            self.record('open', dict(task=f'early-{i}', expect_stage='delivery'), {}, at=10 + i)
+        for i in range(activity.LIMIT + 2):
+            tool = 'claude' if i % 2 else 'codex'
+            self.record('open', dict(task=f'burst-{i}', expect_stage='test'), {}, at=1000 + i, tool=tool)
+        peak = self.report(1200)['agents']
+        self.assertEqual(sum(row['outstanding'] for row in peak.values()), activity.LIMIT)
+        self.assertEqual(peak['codex']['overdue'], 5)
+        for i in range(activity.LIMIT + 2):
+            tool = 'claude' if i % 2 else 'codex'
+            self.record('submit', dict(task=f'burst-{i}', stage='test'), dict(id=self.pid),
+                        at=1300 + i, tool=tool)
+        after = self.report(1500)['agents']
+        self.assertEqual((after['codex']['outstanding'], after['codex']['overdue']), (5, 5))
+        self.assertEqual(after['claude']['outstanding'], 0)
+
+    def test_overdue_reserve_prevents_zombie_starvation_of_fresh_tasks(self):
+        for i in range(activity.LIMIT):
+            self.record('open', dict(task=f'zombie-{i}', expect_stage='test'), {}, at=10 + i)
+        self.record('open', dict(task='fresh-now', expect_stage='delivery'), {}, at=2000)
+        row = self.report(2000)['agents']['codex']
+        self.assertEqual(row['outstanding'], activity.LIMIT)
+        self.assertEqual(row['overdue'], activity.LIMIT - 1)
+        self.record('submit', dict(task='fresh-now', stage='delivery'), dict(id=self.pid), at=2001)
+        after = self.report(2001)['agents']['codex']
+        self.assertEqual((after['outstanding'], after['overdue']), (activity.LIMIT - 1, activity.LIMIT - 1))
+
     def test_grant_warnings_and_no_raw_details(self):
         grants = self.workspace / 'grants'
         grants.mkdir(mode=0o700)
