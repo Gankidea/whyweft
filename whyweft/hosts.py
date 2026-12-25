@@ -64,10 +64,15 @@ def _render_instruction(old: str, block: str) -> str:
 
 def _read_text_checked(path: Path) -> str:
     if path.is_symlink():
-        raise ValueError("Unexpected symlink")
+        raise ValueError("Invalid host instruction symlink")
     if path.exists() and not path.is_file():
         raise ValueError("Invalid host instruction file")
-    return path.read_text(encoding="utf-8") if path.exists() else ""
+    if not path.exists():
+        return ""
+    try:
+        return path.read_text(encoding="utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError("Invalid host instruction encoding") from exc
 
 
 def _apply_instruction(path: Path, block: str, backup: Path, *, simulated=None) -> bool:
@@ -94,12 +99,20 @@ def _has_whyweft_mcp_args(args: object) -> bool:
 def _extract_credential(args: object) -> str | None:
     if not isinstance(args, list):
         return None
-    for idx, item in enumerate(args):
-        if item == "--credential" and idx + 1 < len(args) and isinstance(args[idx + 1], str):
-            return args[idx + 1]
+    found: list[str] = []
+    idx = 0
+    while idx < len(args):
+        item = args[idx]
+        if item == "--credential":
+            if idx + 1 >= len(args) or not isinstance(args[idx + 1], str):
+                return None
+            found.append(args[idx + 1])
+            idx += 2
+            continue
         if isinstance(item, str) and item.startswith("--credential="):
-            return item.split("=", 1)[1]
-    return None
+            found.append(item.split("=", 1)[1])
+        idx += 1
+    return found[0] if len(found) == 1 else None
 
 
 def _mcp_drift(entry: dict, expected: dict) -> dict[str, dict[str, object]]:
@@ -209,7 +222,7 @@ def _inspect_claude_hook() -> dict[str, object]:
         return {"path": str(path), "status": "invalid-config", "detail": "not-a-file"}
     try:
         data = read(path)
-    except (ValueError, OSError, UnicodeDecodeError):
+    except (ValueError, OSError, UnicodeDecodeError, RecursionError):
         return {"path": str(path), "status": "invalid-config"}
     if not isinstance(data, dict):
         return {"path": str(path), "status": "invalid-config"}
@@ -243,7 +256,8 @@ def _inspect_dsh_cli() -> dict[str, object]:
     if not os.access(path, os.X_OK):
         return {"path": str(path), "status": "not-executable"}
     try:
-        raw = path.read_bytes()[:16384].decode("utf-8", errors="ignore")
+        with path.open("rb") as fh:
+            raw = fh.read(16384).decode("utf-8", errors="ignore")
     except OSError:
         return {"path": str(path), "status": "invalid-cli", "detail": "unreadable"}
     expected_py = bridge.mcp_server(RUN / "deepseek-harness" / "whyweft.key")["env"]["PYTHONPATH"]
@@ -281,7 +295,7 @@ def _check_host_paths_safe(tool: str, instr: Path | None, mcp: Path | None) -> N
         raise ValueError("Unexpected symlink")
     if instr is not None:
         if instr.parent.is_symlink() or instr.is_symlink():
-            raise ValueError("Unexpected symlink")
+            raise ValueError("Invalid host instruction symlink")
         if instr.exists() and not instr.is_file():
             raise ValueError("Invalid host instruction file")
     if mcp is not None:
@@ -365,6 +379,8 @@ def upgrade_hosts(home, tools=None, dry_run: bool = False, refresh_mcp: bool = F
 
         hook_diag = _inspect_claude_hook() if tool == "claude" else None
         cli_diag = _inspect_dsh_cli() if tool == "deepseek-harness" else None
+        if cli_diag is not None and cli_diag.get("status") == "drift" and isinstance(cli_diag.get("drift"), dict):
+            tool_drift = {**tool_drift, **cli_diag["drift"]}
 
         if tool_drift:
             drift_report[tool] = tool_drift
@@ -381,7 +397,7 @@ def upgrade_hosts(home, tools=None, dry_run: bool = False, refresh_mcp: bool = F
 
         if (mcp_diag.get("status") in ("invalid-config", "invalid-entry")
                 or (hook_diag is not None and hook_diag.get("status") == "invalid-config")
-                or (cli_diag is not None and cli_diag.get("status") == "invalid-cli")):
+                or (cli_diag is not None and cli_diag.get("status") in ("invalid-cli", "not-executable"))):
             host_status = "invalid-config"
         elif changed:
             host_status = "would-change" if dry_run else "changed"

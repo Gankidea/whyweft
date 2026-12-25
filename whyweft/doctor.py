@@ -16,9 +16,21 @@ import time
 from urllib.parse import quote
 
 from . import __version__, activity, hosts, layout, search, vcs
-from .common import artifact_digest, read_cache
+from .common import artifact_digest
 
 _STATUS_RANK = {'ok': 0, 'warn': 1, 'error': 2}
+_MAX_DIAG_JSON_BYTES = 1_048_576
+
+
+def _read_json_bounded(path: Path, max_bytes: int = _MAX_DIAG_JSON_BYTES) -> tuple[object, bool]:
+    """Read a regular UTF-8 JSON file up to max_bytes without following symlinks."""
+    try:
+        info = path.lstat()
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode) or info.st_size > max_bytes:
+            return None, False
+        return json.loads(path.read_text(encoding='utf-8')), True
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError, RecursionError):
+        return None, False
 _SYNC_WINDOW = timedelta(hours=24)
 _SYNC_WARN_THRESHOLD = timedelta(hours=4)
 _OPENSSL_VER = re.compile(r'OpenSSL\s+(\d+)\.(\d+)')
@@ -262,14 +274,11 @@ def _check_git(home: Path) -> tuple[dict, dict | None]:
     if vcs_dir.is_symlink() or state_path.is_symlink():
         status = _worst(status, 'error')
         suggestions.append('Workspace/vcs 与 state.json 不允许为符号链接')
-    elif state_path.is_file():
-        try:
-            loaded = json.loads(state_path.read_text(encoding='utf-8'))
-            if isinstance(loaded, dict) and isinstance(loaded.get('main'), str) and isinstance(loaded.get('device'), str):
-                state = loaded
-                state_ok = True
-        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
-            state_ok = False
+    elif state_path.exists():
+        loaded, ok = _read_json_bounded(state_path)
+        if ok and isinstance(loaded, dict) and isinstance(loaded.get('main'), str) and isinstance(loaded.get('device'), str):
+            state = loaded
+            state_ok = True
     if not state_ok:
         status = _worst(status, 'error')
         suggestions.append('检查 Workspace/vcs/state.json 是否存在且未损坏')
@@ -368,13 +377,10 @@ def _check_sync(home: Path, state: dict | None, *, now_utc: datetime | None = No
             ['移除异常的 last-sync.json 符号链接并重新同步'],
         )
     if sync_file.exists():
-        try:
-            loaded = json.loads(sync_file.read_text(encoding='utf-8'))
-            if isinstance(loaded, dict):
-                last = loaded
-            else:
-                last_invalid = True
-        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        loaded, ok = _read_json_bounded(sync_file)
+        if ok and isinstance(loaded, dict):
+            last = loaded
+        else:
             last_invalid = True
 
     at = last.get('at') if isinstance(last.get('at'), str) else None
@@ -519,8 +525,8 @@ def _check_index(home: Path) -> dict:
     marker_present = marker.exists() and not marker_symlink
     marker_valid = False
     if marker_present:
-        loaded = read_cache(marker, None)
-        marker_valid = isinstance(loaded, dict) and isinstance(loaded.get('stamp'), str)
+        loaded, ok = _read_json_bounded(marker)
+        marker_valid = ok and isinstance(loaded, dict) and isinstance(loaded.get('stamp'), str)
 
     status = 'ok'
     if read_err or not schema_match or not ok_integrity or marker_symlink:
@@ -615,28 +621,28 @@ def _check_grants(home: Path, *, now_ts: float | None = None, agents=None) -> di
         if path.is_symlink():
             invalid += 1
             continue
-        try:
-            rule = json.loads(path.read_text(encoding='utf-8'))
-            exp = rule.get('expires') if isinstance(rule, dict) else None
-            if type(exp) not in (int, float) or not 0 <= exp < 2**63:
-                invalid += 1
-                continue
-            row = agents.get(rule['tool']) if agents and isinstance(rule.get('tool'), str) else None
-            if exp > now_val:
-                active += 1
-                expiring += exp <= now_val + 86400
-                if rule.get('write') is True:
-                    write_active += 1
-                if row is not None:
-                    row['active'] = row.get('active', 0) + 1
-                    row['writable'] = row.get('writable', 0) + int(rule.get('write') is True)
-                    row['expiring_24h'] = row.get('expiring_24h', 0) + int(exp <= now_val + 86400)
-            else:
-                expired += 1
-                if row is not None:
-                    row['expired'] = row.get('expired', 0) + 1
-        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        rule, ok = _read_json_bounded(path)
+        if not ok or not isinstance(rule, dict):
             invalid += 1
+            continue
+        exp = rule.get('expires')
+        if type(exp) not in (int, float) or not 0 <= exp < 2**63:
+            invalid += 1
+            continue
+        row = agents.get(rule['tool']) if agents and isinstance(rule.get('tool'), str) else None
+        if exp > now_val:
+            active += 1
+            expiring += exp <= now_val + 86400
+            if rule.get('write') is True:
+                write_active += 1
+            if row is not None:
+                row['active'] = row.get('active', 0) + 1
+                row['writable'] = row.get('writable', 0) + int(rule.get('write') is True)
+                row['expiring_24h'] = row.get('expiring_24h', 0) + int(exp <= now_val + 86400)
+        else:
+            expired += 1
+            if row is not None:
+                row['expired'] = row.get('expired', 0) + 1
 
     if invalid:
         status = _worst(status, 'error')
@@ -684,9 +690,8 @@ def _check_projects(home: Path) -> dict:
             '尚未登记项目目录',
             {'exists': False, 'total': 0, 'existing': 0, 'missing': 0},
         )
-    try:
-        data = json.loads(proj_file.read_text(encoding='utf-8'))
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+    data, ok = _read_json_bounded(proj_file)
+    if not ok:
         return _item(
             'projects',
             'error',
@@ -880,7 +885,7 @@ def _check_hosts(home: Path) -> dict:
     raw_report = None
     try:
         raw_report = hosts.upgrade_hosts(home, dry_run=True, refresh_mcp=False)
-    except (ValueError, OSError):
+    except (ValueError, OSError, RecursionError):
         raw_report = None
 
     if raw_report is not None:
@@ -895,7 +900,7 @@ def _check_hosts(home: Path) -> dict:
                 diag = single.get('diagnostics', {}).get(tool, {})
                 tool_drift = single.get('drift', {}).get(tool, {})
                 by_host[tool] = _project_host_diag(diag, tool_drift)
-            except (ValueError, OSError) as exc:
+            except (ValueError, OSError, RecursionError) as exc:
                 by_host[tool] = _classify_host_error(exc)
 
     counts = {'ok': 0, 'drifted': 0, 'needs_update': 0, 'manual': 0, 'skipped': 0, 'invalid': 0}
@@ -905,7 +910,7 @@ def _check_hosts(home: Path) -> dict:
         hook_st = info.get('hook')
         cli_st = info.get('cli')
         if (st == 'invalid-config' or mcp_st in ('invalid-config', 'invalid-entry')
-                or hook_st == 'invalid-config' or cli_st == 'invalid-cli'):
+                or hook_st == 'invalid-config' or cli_st in ('invalid-cli', 'not-executable')):
             counts['invalid'] += 1
         elif info['drift_fields'] or st == 'drift' or mcp_st == 'drift' or cli_st == 'drift':
             counts['drifted'] += 1

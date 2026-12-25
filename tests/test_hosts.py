@@ -575,12 +575,34 @@ class HostWiring(unittest.TestCase):
         dsh_drift = hosts.upgrade_hosts(self.d, ["deepseek-harness"], dry_run=True)
         self.assertEqual(dsh_drift["diagnostics"]["deepseek-harness"]["cli"]["status"], "drift")
         self.assertEqual(dsh_drift["diagnostics"]["deepseek-harness"]["status"], "drift")
+        self.assertIn("PYTHONPATH", dsh_drift["drift"]["deepseek-harness"])
+
+        dsh_cli.chmod(0o600)
+        dsh_noexec = hosts.upgrade_hosts(self.d, ["deepseek-harness"], dry_run=True)
+        self.assertEqual(dsh_noexec["diagnostics"]["deepseek-harness"]["cli"]["status"], "not-executable")
+        self.assertEqual(dsh_noexec["diagnostics"]["deepseek-harness"]["status"], "invalid-config")
 
         dsh_cli.unlink()
         dsh_cli.symlink_to(self.d / "outside_cli")
         dsh_link = hosts.upgrade_hosts(self.d, ["deepseek-harness"], dry_run=True)
         self.assertEqual(dsh_link["diagnostics"]["deepseek-harness"]["cli"]["status"], "invalid-cli")
         self.assertEqual(dsh_link["diagnostics"]["deepseek-harness"]["status"], "invalid-config")
+
+        # Duplicate --credential flag in MCP args must trigger credential drift (argparse uses last).
+        (self.d / ".claude/settings.json").unlink()
+        claude_cred = str(self.run / "claude" / "whyweft.key")
+        (self.d / ".claude.json").write_text(json.dumps({
+            "mcpServers": {
+                "whyweft": {
+                    **bridge.mcp_server(self.run / "claude" / "whyweft.key"),
+                    "args": ["-P", "-m", "whyweft", "mcp", "--credential", claude_cred,
+                             "--credential", str(self.run / "codex" / "whyweft.key")],
+                }
+            }
+        }))
+        dup_cred = hosts.upgrade_hosts(self.d, ["claude"], dry_run=True)
+        self.assertIn("credential", dup_cred["drift"]["claude"])
+        self.assertEqual(dup_cred["diagnostics"]["claude"]["mcp"]["status"], "drift")
 
         # 5. WorkBuddy: symlinked .workbuddy or directory mcp.json never silently passes as ok.
         wb_target = self.d / "wb_real"

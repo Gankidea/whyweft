@@ -476,6 +476,47 @@ class DoctorTest(unittest.TestCase):
         self.assertEqual(claude_host['hook'], 'invalid-config')
         self.assertEqual(claude_host['status'], 'invalid-config')
 
+        # Non-UTF-8 CLAUDE.md classifies as invalid-instruction rather than MCP error.
+        (self.fake_home / '.claude/settings.json').unlink()
+        (self.fake_home / '.claude/CLAUDE.md').write_bytes(b'\xff\xfeinvalid')
+        report3 = doctor.run(self.vault)
+        claude_bad_enc = self._by_name(report3)['hosts']['details']['hosts']['claude']
+        self.assertEqual(claude_bad_enc['instruction'], 'invalid-config')
+        self.assertEqual(claude_bad_enc['reason'], 'invalid-instruction')
+
+        # DeepSeek Harness non-executable CLI is flagged invalid (never ok); drifted CLI reports drift_fields.
+        (self.fake_home / '.dsh').mkdir(mode=0o700)
+        (self.fake_home / '.dsh/AGENTS.md').write_text(hosts.managed_block('deepseek-harness') + '\n')
+        dsh_dir = self.fake_run / 'deepseek-harness'
+        dsh_dir.mkdir(parents=True, mode=0o700)
+        (dsh_dir / 'whyweft.key').write_text('{}')
+        dsh_cli = dsh_dir / 'whyweft'
+        dsh_cli.write_text('#!/bin/sh\nPYTHONPATH="/stale/path" exec python3 -m whyweft "$@"\n')
+        dsh_cli.chmod(0o600)
+        report4 = doctor.run(self.vault)
+        dsh_noexec = self._by_name(report4)['hosts']['details']['hosts']['deepseek-harness']
+        self.assertEqual(dsh_noexec['cli'], 'not-executable')
+        self.assertEqual(dsh_noexec['status'], 'invalid-config')
+        dsh_cli.chmod(0o700)
+        report5 = doctor.run(self.vault)
+        dsh_drifted = self._by_name(report5)['hosts']['details']['hosts']['deepseek-harness']
+        self.assertEqual(dsh_drifted['cli'], 'drift')
+        self.assertEqual(dsh_drifted['status'], 'drift')
+        self.assertEqual(dsh_drifted['drift_fields'], ['PYTHONPATH'])
+
+        # Non-regular search.json directory and oversized projects.json never crash doctor.run().
+        marker = self.vault / 'Workspace/search.json'
+        if marker.exists():
+            marker.unlink()
+        marker.mkdir()
+        (self.vault / 'Workspace/projects.json').write_text('{"' + 'a' * (doctor._MAX_DIAG_JSON_BYTES + 16) + '":"x"}')
+        report6 = doctor.run(self.vault)
+        checks6 = self._by_name(report6)
+        self.assertEqual(checks6['index']['status'], 'warn')
+        self.assertFalse(checks6['index']['details']['marker_valid'])
+        self.assertEqual(checks6['projects']['status'], 'error')
+        self.assertFalse(checks6['projects']['details']['valid'])
+
 
 if __name__ == '__main__':
     unittest.main()
