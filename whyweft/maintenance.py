@@ -245,7 +245,13 @@ def _brief_stderr(raw):
 def _backup(home, recipient):
     """Stream a verified bundle into CMS. No plaintext backup on disk."""
     vcs.verify(home)
-    cert = recipient.expanduser().resolve(strict=True)
+    raw_cert = recipient.expanduser()
+    if raw_cert.is_symlink():
+        raise ValueError('Recipient certificate cannot be a symbolic link')
+    try:
+        cert = raw_cert.resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise ValueError('Expected an external public recipient certificate') from exc
     if not cert.is_file() or cert.is_relative_to(home.resolve()):
         raise ValueError('Expected an external public recipient certificate')
     trust = vcs._trust(home)
@@ -307,17 +313,20 @@ def verify_backup(bundle_path, key_path, *, cert_path=None, home=None):
         raise ValueError('Backup bundle cannot be a symbolic link')
     try:
         bundle = raw_bundle.resolve(strict=True)
-    except FileNotFoundError as exc:
+    except (OSError, RuntimeError) as exc:
         raise ValueError('Expected an existing encrypted backup file') from exc
     if not bundle.is_file():
         raise ValueError('Expected an existing encrypted backup file')
+    encrypted_bytes = bundle.stat().st_size
+    if encrypted_bytes == 0:
+        raise ValueError('Backup verification failed: encrypted backup file is empty')
 
     raw_key = Path(key_path).expanduser()
     if raw_key.is_symlink():
         raise ValueError('Private key cannot be a symbolic link')
     try:
         key = raw_key.resolve(strict=True)
-    except FileNotFoundError as exc:
+    except (OSError, RuntimeError) as exc:
         raise ValueError('Expected an existing external private key') from exc
     if not key.is_file():
         raise ValueError('Expected an existing external private key')
@@ -333,7 +342,7 @@ def verify_backup(bundle_path, key_path, *, cert_path=None, home=None):
             raise ValueError('Recipient certificate cannot be a symbolic link')
         try:
             cert = raw_cert.resolve(strict=True)
-        except FileNotFoundError as exc:
+        except (OSError, RuntimeError) as exc:
             raise ValueError('Expected an existing external recipient certificate') from exc
         if not cert.is_file() or (home_resolved is not None and cert.is_relative_to(home_resolved)):
             raise ValueError('Expected an existing external recipient certificate')
@@ -353,6 +362,9 @@ def verify_backup(bundle_path, key_path, *, cert_path=None, home=None):
         decrypted = tmp / 'verified.bundle'
         bare = tmp / 'probe.git'
         try:
+            # Pre-create with 0600 before decrypting so plaintext is never world/group-readable.
+            dec_fd = os.open(decrypted, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            os.close(dec_fd)
             openssl_cmd = [
                 'openssl', 'cms', '-decrypt', '-binary', '-inform', 'DER',
                 '-in', str(bundle), '-inkey', str(key),
@@ -389,6 +401,18 @@ def verify_backup(bundle_path, key_path, *, cert_path=None, home=None):
                 suffix = f': {detail}' if detail else ''
                 raise ValueError(f'Backup verification failed: git bundle verify exited {ver_res.returncode}{suffix}')
 
+            # `git bundle verify` only checks headers/prerequisites; unbundle with fsckObjects
+            # verifies the full pack stream checksum and every commit/tree/blob object.
+            unbundle_res = subprocess.run(
+                ['git', '-C', str(bare), '-c', 'core.hooksPath=/dev/null',
+                 '-c', 'transfer.fsckObjects=true', 'bundle', 'unbundle', str(decrypted)],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=300,
+            )
+            if unbundle_res.returncode:
+                detail = _brief_stderr(unbundle_res.stderr or unbundle_res.stdout)
+                suffix = f': {detail}' if detail else ''
+                raise ValueError(f'Backup verification failed: git bundle unbundle exited {unbundle_res.returncode}{suffix}')
+
             heads_res = subprocess.run(
                 ['git', '-C', str(bare), '-c', 'core.hooksPath=/dev/null',
                  'bundle', 'list-heads', str(decrypted)],
@@ -410,7 +434,7 @@ def verify_backup(bundle_path, key_path, *, cert_path=None, home=None):
                 'verified': True,
                 'recoverable': has_main,
                 'backup': bundle.name,
-                'encrypted_bytes': bundle.stat().st_size,
+                'encrypted_bytes': encrypted_bytes,
                 'bundle_bytes': bundle_bytes,
                 'main': refs.get('refs/heads/main'),
                 'ref_count': len(refs),

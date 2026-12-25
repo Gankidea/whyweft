@@ -560,7 +560,10 @@ def _check_grants(home: Path, *, now_ts: float | None = None, agents=None) -> di
             'grants',
             'error',
             '授权目录为符号链接',
-            {'symlink': True, 'total': 0, 'active': 0, 'expired': 0, 'invalid': 0},
+            {
+                'symlink': True, 'total': 0, 'active': 0, 'expired': 0, 'invalid': 0,
+                'write_enabled_active': 0, 'expiring_24h': 0,
+            },
             ['移除异常的 Workspace/grants 符号链接并核查本地授权'],
         )
     if not grants_dir.exists():
@@ -568,14 +571,20 @@ def _check_grants(home: Path, *, now_ts: float | None = None, agents=None) -> di
             'grants',
             'ok',
             '尚无本机工具授权记录',
-            {'exists': False, 'total': 0, 'active': 0, 'expired': 0, 'invalid': 0, 'write_enabled_active': 0},
+            {
+                'exists': False, 'total': 0, 'active': 0, 'expired': 0, 'invalid': 0,
+                'write_enabled_active': 0, 'expiring_24h': 0,
+            },
         )
     if not grants_dir.is_dir():
         return _item(
             'grants',
             'error',
             'Workspace/grants 不是目录',
-            {'exists': True, 'is_dir': False, 'total': 0, 'active': 0, 'expired': 0, 'invalid': 0},
+            {
+                'exists': True, 'is_dir': False, 'total': 0, 'active': 0, 'expired': 0, 'invalid': 0,
+                'write_enabled_active': 0, 'expiring_24h': 0,
+            },
             ['修复 Workspace/grants 目录'],
         )
 
@@ -632,7 +641,7 @@ def _check_grants(home: Path, *, now_ts: float | None = None, agents=None) -> di
     if invalid:
         status = _worst(status, 'error')
         suggestions.append('检查并清理损坏或异常的授权记录文件')
-    elif expired:
+    if expired:
         status = _worst(status, 'warn')
         suggestions.append('清理已过期的本地授权（ww revoke-grant <id>）')
     if expiring:
@@ -648,7 +657,10 @@ def _check_grants(home: Path, *, now_ts: float | None = None, agents=None) -> di
         'write_enabled_active': write_active,
         'expiring_24h': expiring,
     }
-    summary = f'授权统计：活跃 {active}，已过期 {expired}，异常 {invalid}'
+    if expiring:
+        summary = f'授权统计：活跃 {active}（其中 {expiring} 份 24h 内到期），已过期 {expired}，异常 {invalid}'
+    else:
+        summary = f'授权统计：活跃 {active}，已过期 {expired}，异常 {invalid}'
     return _item('grants', status, summary, details, suggestions)
 
 
@@ -820,6 +832,47 @@ def _check_broker(home: Path, socket_path: Path | None = None) -> dict:
     return _item('broker', status, summary, details, suggestions)
 
 
+def _project_host_diag(diag: dict, tool_drift: dict) -> dict:
+    entry: dict[str, object] = {
+        'status': diag.get('status', 'unknown'),
+        'reason': diag.get('reason'),
+        'instruction': (diag.get('instruction') or {}).get('status'),
+        'mcp': (diag.get('mcp') or {}).get('status'),
+        'drift_fields': sorted(tool_drift.keys()) if isinstance(tool_drift, dict) else [],
+    }
+    if isinstance(diag.get('hook'), dict):
+        entry['hook'] = diag['hook'].get('status')
+    if isinstance(diag.get('cli'), dict):
+        entry['cli'] = diag['cli'].get('status')
+    return entry
+
+
+def _classify_host_error(exc: Exception) -> dict:
+    msg = str(exc)
+    instr_st = 'unknown'
+    mcp_st = 'unknown'
+    reason = 'invalid-config'
+    if 'instruction' in msg or 'markers' in msg:
+        instr_st = 'invalid-config'
+        reason = 'invalid-instruction'
+    elif 'credential' in msg:
+        reason = 'invalid-credential'
+    elif 'MCP' in msg:
+        mcp_st = 'invalid-config'
+    elif 'symlink' in msg:
+        reason = 'symlink'
+        mcp_st = 'invalid-config'
+    else:
+        mcp_st = 'invalid-config'
+    return {
+        'status': 'invalid-config',
+        'reason': reason,
+        'instruction': instr_st,
+        'mcp': mcp_st,
+        'drift_fields': [],
+    }
+
+
 def _check_hosts(home: Path) -> dict:
     """Read-only host drift summary reusing hosts.upgrade_hosts(..., dry_run=True)."""
     table = hosts.wiring()
@@ -834,44 +887,27 @@ def _check_hosts(home: Path) -> dict:
         diags = raw_report.get('diagnostics', {})
         drifts = raw_report.get('drift', {})
         for tool in table:
-            diag = diags.get(tool, {})
-            tool_drift = drifts.get(tool, {})
-            by_host[tool] = {
-                'status': diag.get('status', 'unknown'),
-                'reason': diag.get('reason'),
-                'instruction': (diag.get('instruction') or {}).get('status'),
-                'mcp': (diag.get('mcp') or {}).get('status'),
-                'drift_fields': sorted(tool_drift.keys()) if isinstance(tool_drift, dict) else [],
-            }
+            by_host[tool] = _project_host_diag(diags.get(tool, {}), drifts.get(tool, {}))
     else:
         for tool in table:
             try:
                 single = hosts.upgrade_hosts(home, [tool], dry_run=True, refresh_mcp=False)
                 diag = single.get('diagnostics', {}).get(tool, {})
                 tool_drift = single.get('drift', {}).get(tool, {})
-                by_host[tool] = {
-                    'status': diag.get('status', 'unknown'),
-                    'reason': diag.get('reason'),
-                    'instruction': (diag.get('instruction') or {}).get('status'),
-                    'mcp': (diag.get('mcp') or {}).get('status'),
-                    'drift_fields': sorted(tool_drift.keys()) if isinstance(tool_drift, dict) else [],
-                }
-            except (ValueError, OSError):
-                by_host[tool] = {
-                    'status': 'invalid-config',
-                    'reason': 'invalid-config',
-                    'instruction': 'unknown',
-                    'mcp': 'invalid-config',
-                    'drift_fields': [],
-                }
+                by_host[tool] = _project_host_diag(diag, tool_drift)
+            except (ValueError, OSError) as exc:
+                by_host[tool] = _classify_host_error(exc)
 
     counts = {'ok': 0, 'drifted': 0, 'needs_update': 0, 'manual': 0, 'skipped': 0, 'invalid': 0}
     for info in by_host.values():
         st = info['status']
         mcp_st = info['mcp']
-        if st == 'invalid-config' or mcp_st in ('invalid-config', 'invalid-entry'):
+        hook_st = info.get('hook')
+        cli_st = info.get('cli')
+        if (st == 'invalid-config' or mcp_st in ('invalid-config', 'invalid-entry')
+                or hook_st == 'invalid-config' or cli_st == 'invalid-cli'):
             counts['invalid'] += 1
-        elif info['drift_fields'] or st == 'drift' or mcp_st == 'drift':
+        elif info['drift_fields'] or st == 'drift' or mcp_st == 'drift' or cli_st == 'drift':
             counts['drifted'] += 1
         elif st == 'would-change' or mcp_st in ('would-add', 'missing-entry', 'missing-config'):
             counts['needs_update'] += 1
@@ -967,13 +1003,45 @@ def snapshot(report: dict) -> dict:
     return result
 
 
+def agents_report(home: Path, proposal: str | None = None, *, now_ts: float | None = None) -> dict:
+    """Strictly read-only cross-agent activity, delivery, and grant summary."""
+    home = Path(home).expanduser().absolute()
+    if home.is_symlink() or (home / 'Workspace').is_symlink():
+        raise ValueError('Unexpected local link')
+    now_int = int(time.time()) if now_ts is None else int(now_ts)
+    report = activity.report(home, proposal, now=now_int)
+    agents = report['agents']
+    for tool in activity.TOOLS:
+        row = agents.setdefault(tool, {})
+        for field in ('active', 'writable', 'expiring_24h', 'expired'):
+            row.setdefault(field, 0)
+    report['grants'] = _check_grants(home, now_ts=now_ts, agents=agents)
+    activity_valid = report['status'] != 'invalid'
+    if activity_valid:
+        total_outstanding = sum(agents[t].get('outstanding', 0) for t in activity.TOOLS)
+        total_overdue = sum(agents[t].get('overdue', 0) for t in activity.TOOLS)
+        overdue_tools = [t for t in activity.TOOLS if agents[t].get('overdue', 0) > 0]
+    else:
+        total_outstanding = None
+        total_overdue = None
+        overdue_tools = []
+    report['summary'] = {
+        'outstanding': total_outstanding,
+        'overdue': total_overdue,
+        'overdue_tools': overdue_tools,
+        'ungranted_tools': [t for t in activity.TOOLS if agents[t]['active'] == 0 and agents[t]['expired'] == 0],
+        'active_tools': [t for t in activity.TOOLS if agents[t]['active'] > 0],
+        'expiring_24h_tools': [t for t in activity.TOOLS if agents[t]['expiring_24h'] > 0],
+        'expired_tools': [t for t in activity.TOOLS if agents[t]['expired'] > 0],
+        'expired_only_tools': [t for t in activity.TOOLS if agents[t]['active'] == 0 and agents[t]['expired'] > 0],
+        'deliveries': len(report['deliveries']),
+    }
+    return report
+
+
 def _command(home, args):
     if args.agents:
-        if home.is_symlink() or (home / 'Workspace').is_symlink():
-            raise ValueError('Unexpected local link')
-        report = activity.report(home, args.proposal)
-        report['grants'] = _check_grants(home, agents=report['agents'])
-        return report
+        return agents_report(home, args.proposal)
     if args.proposal:
         raise ValueError('Use --proposal with --agents')
     report = run(home, socket_path=args.socket)

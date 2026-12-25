@@ -463,3 +463,68 @@ class MobileReview(test_end_to_end.WorkflowCase):
         retry_reject.assert_called_once_with([r2])
         self.assertEqual([(r['status'], r['already_rejected']) for r in self.result('r_retry')['results']],
                          [('rejected', True), ('rejected', False)])
+
+    def test_conflict_revision_queue_export_held_reason_reject_and_corrupt_last_sync(self):
+        remote = self.root / 'remote-conflict-rev.git'
+        subprocess.run(['git', 'init', '-q', '--bare', str(remote)], check=True)
+        self.create()
+        self.cli('remote', str(remote))
+        self.cli('sync')
+
+        # Two competing conflict=true revision proposals targeting d17@1 plus one to reject.
+        p_rev1 = self.call('submit', **dict(self.work, task='rev1', subject='rev/conflict', target='d17', base=1))['id']
+        p_rev2 = self.call('submit', **dict(self.work, task='rev2', subject='rev/conflict', target='d17', base=1))['id']
+        p_rej = self.call('submit', **dict(self.work, task='rev3', subject='rev/reject', target='d17', base=1))['id']
+        self.cli('sync')
+
+        bridge = self.root / 'bridge-conflict'
+        # A stray directory named *.json inside proposals/ must not crash cleanup.
+        (bridge / 'proposals/stray.json').mkdir(parents=True)
+
+        # Read-only preview exports target/base/conflict in queue.json consistently with proposals/*.json.
+        ro = self.cli('review-bridge', str(bridge))
+        self.assertEqual(ro['mode'], 'read-only')
+        queue = read(bridge / 'queue.json')['pending']
+        by_id = {item['id']: item for item in queue}
+        self.assertEqual(set(by_id), {p_rev1, p_rev2, p_rej})
+        for pid in (p_rev1, p_rev2, p_rej):
+            self.assertTrue(by_id[pid]['conflict'])
+            self.assertEqual(by_id[pid]['target'], 'd17')
+            self.assertEqual(by_id[pid]['base'], 1)
+            prop = read(bridge / 'proposals' / (pid + '.json'))
+            self.assertEqual((prop['conflict'], prop['target'], prop['base']), (True, 'd17', 1))
+
+        # Reject one conflict revision cleanly and verify status receipt.
+        self.request('rej_rev', 'reject', [p_rej], root=bridge)
+        self.cli('review-bridge', str(bridge), '--apply', 'reject')
+        rej_row, = self.result('rej_rev', root=bridge)['results']
+        self.assertEqual((rej_row['status'], rej_row['effective'], rej_row['decision']),
+                         ('rejected', False, 'reject'))
+
+        # Competing approval batch: first succeeds (v2), second becomes held with explicit stale target metadata.
+        self.request('comp_rev', 'approve', [p_rev1, p_rev2], root=bridge)
+        self.cli('review-bridge', str(bridge), '--apply', 'approve')
+        comp_res = self.result('comp_rev', root=bridge)
+        self.assertEqual(comp_res['status'], 'partial')
+        first, second = comp_res['results']
+        self.assertEqual((first['status'], first['effective'], first['card_id'], first['revision']),
+                         ('approved', True, 'd17', 2))
+        self.assertEqual((second['status'], second['effective'], second['hold'], second['target'], second['base']),
+                         ('held', False, 'stale target', 'd17', 1))
+        self.assertIn('基线过期', second['detail'])
+
+        # Corrupted Workspace/last-sync.json must never crash finalize; reports sync_pending until re-synced.
+        (self.home / 'Workspace/last-sync.json').write_text('{corrupt')
+        self.request('status_corrupt_sync', 'status', [p_rev1, p_rev2, p_rej], root=bridge)
+        self.cli('review-bridge', str(bridge))
+        rows = self.result('status_corrupt_sync', root=bridge)['results']
+        self.assertEqual([(r['status'], r['effective']) for r in rows],
+                         [('sync_pending', None), ('held', False), ('sync_pending', None)])
+
+        # After re-syncing, status reports exact final states across all three proposals.
+        self.cli('sync')
+        self.request('status_after_sync', 'status', [p_rev1, p_rev2, p_rej], root=bridge)
+        self.cli('review-bridge', str(bridge))
+        rows_after = self.result('status_after_sync', root=bridge)['results']
+        self.assertEqual([(r['status'], r['effective']) for r in rows_after],
+                         [('approved', True), ('held', False), ('rejected', False)])

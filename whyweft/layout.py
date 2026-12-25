@@ -211,11 +211,12 @@ def compact(home, apply=None):
         raise ValueError('Preserve customized navigation')
     moves = {}
     destinations = set()
+    dir_entries_cache: dict[Path, list[tuple[str, Path]]] = {}
     for cid, card in cards.items():
         if card['status'] != 'active' or card['category'] not in GROUP_BY_CODE:
             continue
         src, dst = paths[cid], brain / group_path(card)
-        key = str(dst).casefold()
+        key = normalize('NFC', str(dst)).casefold()
         if key in destinations or dst.parent.is_symlink():
             raise ValueError('Grouped destination collision')
         destinations.add(key)
@@ -223,6 +224,17 @@ def compact(home, apply=None):
             continue
         if src.stat().st_nlink != 1 or dst.exists() or dst.is_symlink():
             raise ValueError('Unsafe grouped destination')
+        if dst.parent.exists() and dst.parent.is_dir():
+            cached = dir_entries_cache.get(dst.parent)
+            if cached is None:
+                cached = [
+                    (normalize('NFC', entry.name).casefold(), Path(entry.path))
+                    for entry in os.scandir(dst.parent)
+                ]
+                dir_entries_cache[dst.parent] = cached
+            target_folded = normalize('NFC', dst.name).casefold()
+            if any(folded == target_folded and existing != src for folded, existing in cached):
+                raise ValueError('Unsafe grouped destination')
         moves[src] = dst
     folders = unused_indexes(brain, moves)
     report = dict(head=head, folders=folders, moves=len(moves), navigation=old != navigation())
@@ -265,14 +277,23 @@ def compact(home, apply=None):
                 if not path.exists() or (path == readme and path.read_text() == navigation()):
                     atomic(path, text)
             for folder in created:
-                if not any(folder.iterdir()):
+                if folder.exists() and not folder.is_symlink() and not any(folder.iterdir()):
                     folder.rmdir()
         raise
     parents = {p.parent for p in previous if p != readme}
+    for d in folders:
+        root_dir = brain / d
+        if root_dir.is_dir() and not root_dir.is_symlink():
+            parents.add(root_dir)
+            for walk_root, dirnames, _ in os.walk(root_dir, followlinks=False):
+                wp = Path(walk_root)
+                dirnames[:] = [name for name in dirnames if not (wp / name).is_symlink()]
+                for name in dirnames:
+                    parents.add(wp / name)
     for src in moves:
         parents.update(src.parents[:len(src.relative_to(brain).parts) - 1])
     for folder in sorted(parents, key=lambda p: -len(p.parts)):
-        if not folder.is_symlink() and not any(folder.iterdir()):
+        if folder.exists() and not folder.is_symlink() and not any(folder.iterdir()):
             folder.rmdir()
     return report
 

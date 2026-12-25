@@ -503,3 +503,57 @@ class TestMaintenance(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'outside the vault'):
                 self.call('verify-backup', encrypted, '--key', vault_key)
             self.assertEqual(list(verify_tmp.iterdir()), [])
+
+    def test_verify_backup_empty_truncated_pack_and_symlink_guards(self):
+        cert, key = self.root / 'v_cert.crt', self.root / 'v_key.key'
+        subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+                        '-subj', '/CN=verify-edge', '-keyout', key, '-out', cert],
+                       check=True, stderr=subprocess.DEVNULL)
+        # 1. Symlinked recipient cert is rejected by backup.
+        cert_link = self.root / 'cert_link.crt'
+        cert_link.symlink_to(cert)
+        with self.assertRaisesRegex(ValueError, 'symbolic link'):
+            self.call('backup', cert_link)
+
+        # Create a real encrypted backup and also a raw Git bundle to craft corrupted/truncated pack payloads.
+        backup_res = self.call('backup', cert)
+        encrypted = self.h / 'Backups' / backup_res['backup']
+        raw_bundle = self.root / 'raw.bundle'
+        subprocess.run(['git', '-C', str(self.h / 'Brain'), 'bundle', 'create', '-q', str(raw_bundle), 'refs/heads/main'],
+                       check=True)
+        raw_bytes = raw_bundle.read_bytes()
+
+        verify_tmp = self.root / 'verify_edge_tmp'
+        verify_tmp.mkdir(mode=0o700)
+        with patch.dict(os.environ, TMPDIR=str(verify_tmp)):
+            # 2. Empty 0-byte encrypted backup fails immediately with clear message and zero leftover.
+            empty_cms = self.root / 'empty.bundle.cms'
+            empty_cms.write_bytes(b'')
+            with self.assertRaisesRegex(ValueError, 'empty'):
+                self.call('verify-backup', empty_cms, '--key', key)
+            self.assertEqual(list(verify_tmp.iterdir()), [])
+
+            # 3. Symlinked bundle (both valid target and dangling) is rejected cleanly.
+            bundle_link = self.root / 'bundle_link.cms'
+            bundle_link.symlink_to(encrypted)
+            with self.assertRaisesRegex(ValueError, 'symbolic link'):
+                self.call('verify-backup', bundle_link, '--key', key)
+            dangling_link = self.root / 'dangling_bundle.cms'
+            dangling_link.symlink_to(self.root / 'does_not_exist.cms')
+            with self.assertRaisesRegex(ValueError, 'symbolic link'):
+                self.call('verify-backup', dangling_link, '--key', key)
+            self.assertEqual(list(verify_tmp.iterdir()), [])
+
+            # 4. Valid CMS wrapping a Git bundle with corrupted pack checksum or truncated pack
+            #    (which `git bundle verify` alone accepts) must be rejected by `git bundle unbundle`.
+            corrupt_checksum = self.root / 'corrupt_checksum.bundle'
+            corrupt_checksum.write_bytes(raw_bytes[:-10] + b'\x00' * 10)
+            truncated_pack = self.root / 'truncated_pack.bundle'
+            truncated_pack.write_bytes(raw_bytes[:len(raw_bytes) // 2])
+            for label, payload in (('checksum', corrupt_checksum), ('truncated', truncated_pack)):
+                cms_out = self.root / f'{label}.bundle.cms'
+                subprocess.run(['openssl', 'cms', '-encrypt', '-binary', '-outform', 'DER',
+                                '-aes-256-gcm', '-in', payload, '-out', cms_out, cert], check=True)
+                with self.assertRaisesRegex(ValueError, 'git bundle (?:verify|unbundle) exited'):
+                    self.call('verify-backup', cms_out, '--key', key)
+                self.assertEqual(list(verify_tmp.iterdir()), [])

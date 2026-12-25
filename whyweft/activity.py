@@ -93,6 +93,31 @@ def record(home, tool, scope, action, data, result, *, now=None):
         print('Whyweft: agent activity unavailable', file=sys.stderr)
 
 
+def _valid_timestamp(value) -> bool:
+    return type(value) is int and 0 <= value < 2**63
+
+
+def _proposal_filter_meta(deliveries: list[dict], *, invalid: bool = False) -> dict:
+    if invalid:
+        return {
+            'matched': False,
+            'count': 0,
+            'detail': '本地活动日志损坏，无法核对跨端读取记录',
+        }
+    count = len(deliveries)
+    if count:
+        return {
+            'matched': True,
+            'count': count,
+            'detail': f'已找到 {count} 条跨端读取记录',
+        }
+    return {
+        'matched': False,
+        'count': 0,
+        'detail': '未找到该提案的跨端读取记录（尚未被其他宿主读取、读取未完成或记录已滚动淘汰）',
+    }
+
+
 def report(home, proposal=None, *, now=None):
     """Project only validated scalar fields, even if the local cache was edited."""
     if proposal is not None and not re.fullmatch(r'p_[0-9a-f]{32}', proposal):
@@ -100,30 +125,56 @@ def report(home, proposal=None, *, now=None):
     now = int(time.time()) if now is None else now
     try:
         state = _load(home / 'Workspace')
+        raw_agents = state['agents']
+        raw_expected = state['expected']
+        raw_deliveries = state['deliveries']
+        for tool in TOOLS:
+            if tool in raw_agents and not isinstance(raw_agents[tool], dict):
+                raise ValueError('Invalid agent row')
+        expected_by_tool: dict[str, list[int]] = {tool: [] for tool in TOOLS}
+        for entry in raw_expected.values():
+            if not isinstance(entry, dict) or 'tool' not in entry or not _valid_timestamp(entry.get('at')):
+                raise ValueError('Invalid expected milestone entry')
+            entry_tool = entry['tool']
+            if entry_tool in expected_by_tool:
+                expected_by_tool[entry_tool].append(entry['at'])
         agents = {}
         for tool in TOOLS:
-            row = state['agents'].get(tool, {})
+            row = raw_agents.get(tool, {})
             values = {}
             for key in (*ACTIONS, 'failure', 'skipped'):
                 stamp = row.get('last_' + key)
-                if type(stamp) is int:
+                if _valid_timestamp(stamp):
                     values['last_' + key] = stamp
             if row.get('failed_action') in ACTIONS:
                 values['failed_action'] = row['failed_action']
             if row.get('last_scope') in ('global', 'project'):
                 values['last_scope'] = row['last_scope']
-            times = [v['at'] for v in state['expected'].values() if v['tool'] == tool]
+            times = expected_by_tool[tool]
             agents[tool] = dict(values, outstanding=len(times),
                                 overdue=sum(t <= now - OVERDUE_SECONDS for t in times))
         deliveries = []
-        for item in state['deliveries'].values():
-            if proposal and item['proposal'] != artifact_digest('proposal', proposal):
+        target_digest = artifact_digest('proposal', proposal) if proposal else None
+        for item in raw_deliveries.values():
+            if not isinstance(item, dict) or not isinstance(item.get('proposal'), str):
+                raise ValueError('Invalid delivery entry')
+            if target_digest and item['proposal'] != target_digest:
                 continue
-            if (item['sender'] in TOOLS and item['reader'] in TOOLS
-                    and item['coverage'] in ('partial', 'full')
-                    and type(item['at']) is int and type(item['revision']) is int):
+            sender = item.get('sender')
+            reader = item.get('reader')
+            if (sender in TOOLS and reader in TOOLS and sender != reader
+                    and item.get('coverage') in ('partial', 'full')
+                    and _valid_timestamp(item.get('at'))
+                    and type(item.get('revision')) is int and item['revision'] >= 1):
                 deliveries.append({k: item[k] for k in ('sender', 'reader', 'revision', 'coverage', 'at')})
         deliveries.sort(key=lambda x: x['at'], reverse=True)
-        return dict(status='ok' if state['agents'] else 'empty', agents=agents, deliveries=deliveries)
+        has_known_activity = any(t in raw_agents for t in TOOLS) or any(expected_by_tool.values()) or bool(deliveries)
+        result = dict(status='ok' if has_known_activity else 'empty', agents=agents, deliveries=deliveries)
+        if proposal is not None:
+            result['proposal_filter'] = _proposal_filter_meta(deliveries)
+        return result
     except _ERRORS:
-        return dict(status='invalid', agents={}, deliveries=[])
+        result = dict(status='invalid', agents={}, deliveries=[])
+        if proposal is not None:
+            result['proposal_filter'] = _proposal_filter_meta([], invalid=True)
+        return result

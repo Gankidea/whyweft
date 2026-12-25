@@ -239,6 +239,69 @@ class TransportTest(unittest.TestCase):
         self.assertEqual(dest.read_text(), 'owner notes')
         vcs.verify(self.a)
 
+    def test_compact_guards_dirty_ds_store_staged_nested_empty_dirs_and_case_collision(self):
+        from whyweft import layout, store
+        b = self.a / 'Brain'
+        (b / 'README.md').write_text(layout.legacy_navigation())
+        (b / '40_项目').mkdir()
+        (b / '40_项目/INDEX.md').write_text(layout.legacy_index('40_项目'))
+        (b / '40_项目/empty_sub/deep_empty').mkdir(parents=True)
+        vcs.commit(self.a, 'legacy with nested empty dirs')
+        store.owner_change(self.a, 'create', 'memo', dict(scope='demo', category='40',
+                                                          title='AbcTitle', body='正文'))
+        head = vcs.head(self.a)
+
+        # 1. Dirty untracked .DS_Store, ordinary untracked file, and staged change all block preview and apply.
+        ds = b / '.DS_Store'
+        ds.write_bytes(b'finder')
+        with self.assertRaisesRegex(ValueError, r'\.DS_Store'):
+            layout.compact(self.a)
+        with self.assertRaisesRegex(ValueError, r'\.DS_Store'):
+            layout.compact(self.a, head)
+        ds.unlink()
+
+        untracked = b / 'stray.md'
+        untracked.write_text('draft')
+        with self.assertRaises(ValueError):
+            layout.compact(self.a)
+        untracked.unlink()
+
+        (b / 'README.md').write_text(layout.navigation())
+        vcs._git(self.a, 'add', 'README.md')
+        with self.assertRaises(ValueError):
+            layout.compact(self.a)
+        vcs._git(self.a, 'reset', '-q', '--', 'README.md')
+        (b / 'README.md').write_text(layout.legacy_navigation())
+
+        # 2. Incomplete (short) REVIEWED_HEAD is rejected.
+        with self.assertRaises(ValueError):
+            layout.compact(self.a, head[:12])
+
+        # 3. Cross-case collision guard rejects case-only conflict on both macOS APFS and Linux ext4.
+        cards, paths, _ = store.records(self.a)
+        card = cards['memo']
+        dest = b / layout.group_path(card)
+        case_conflict_name = dest.stem.swapcase() + dest.suffix
+        dest.parent.mkdir(exist_ok=True)
+        conflict_file = dest.parent / case_conflict_name
+        revoked_card = dict(card, id='MEMO', status='revoked', body='已撤回')
+        conflict_file.write_text(store.card_text(revoked_card))
+        vcs.commit(self.a, 'add case-only conflicting revoked card')
+        with self.assertRaisesRegex(ValueError, 'Unsafe grouped destination'):
+            layout.compact(self.a, vcs.head(self.a))
+        conflict_file.unlink()
+        vcs.commit(self.a, 'remove case-only conflicting card')
+        if dest.parent.exists() and not any(dest.parent.iterdir()):
+            dest.parent.rmdir()
+
+        # 4. Clean apply removes legacy folder including nested empty subdirectories.
+        clean_head = vcs.head(self.a)
+        res = layout.compact(self.a, clean_head)
+        self.assertEqual(res['moves'], 1)
+        self.assertEqual(res['folders'], ['40_项目'])
+        self.assertFalse((b / '40_项目').exists())
+        vcs.verify(self.a)
+
     def test_trust_cache_immutable_invalidates_on_main_change_and_bounded(self):
         real_run = vcs._run
         show_calls = 0

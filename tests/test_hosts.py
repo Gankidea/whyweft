@@ -494,6 +494,107 @@ class HostWiring(unittest.TestCase):
         self.assertEqual(out, {"ok": True})
         mock_fn.assert_called_once_with(self.d, ["gemini", "codex"], dry_run=True, refresh_mcp=True)
 
+    def test_five_hosts_symlink_dangling_args_drift_hook_dsh_cli_and_legacy_markers(self):
+        # 1. Antigravity: dangling symlink mcp_config.json and symlink credential rejected; malformed args detected.
+        (self.d / ".gemini/config").mkdir(parents=True)
+        ag_md = self.d / ".gemini/GEMINI.md"
+        ag_md.write_text(
+            "# keep\n<!-- whyweft-memory-protocol:start -->\nold\n<!-- whyweft-memory-protocol:end -->\n"
+        )
+        ag_cfg = self.d / ".gemini/config/mcp_config.json"
+        ag_cfg.symlink_to(self.d / "missing_target.json")
+        self._seed_key("antigravity")
+        with self.assertRaises(ValueError):
+            hosts.upgrade_hosts(self.d, ["antigravity"], dry_run=True)
+        ag_cfg.unlink()
+        expected_ag = bridge.mcp_server(self.run / "antigravity" / "whyweft.key")
+        ag_cfg.write_text(json.dumps({
+            "mcpServers": {
+                "whyweft": {
+                    "command": expected_ag["command"],
+                    "args": ["--credential", str(self.run / "antigravity" / "whyweft.key")],
+                    "env": dict(expected_ag["env"]),
+                }
+            }
+        }))
+        ag_dry = hosts.upgrade_hosts(self.d, ["antigravity"], dry_run=True)
+        self.assertTrue(ag_dry["diagnostics"]["antigravity"]["instruction"]["legacy_markers"])
+        self.assertIn("args", ag_dry["drift"]["antigravity"])
+        self.assertEqual(ag_dry["diagnostics"]["antigravity"]["mcp"]["status"], "drift")
+
+        # Symlinked credential pointing to another host must be rejected.
+        self._seed_key("codex")
+        (self.run / "antigravity/whyweft.key").unlink()
+        (self.run / "antigravity/whyweft.key").symlink_to(self.run / "codex/whyweft.key")
+        with self.assertRaises(ValueError):
+            hosts.upgrade_hosts(self.d, ["antigravity"], dry_run=True)
+
+        # 2. Claude: UserPromptSubmit hook inspection (ok / missing-hook / invalid-config).
+        (self.d / ".claude").mkdir()
+        (self.d / ".claude/CLAUDE.md").write_text(hosts.managed_block("claude") + "\n")
+        self._seed_key("claude")
+        (self.d / ".claude.json").write_text(json.dumps({
+            "mcpServers": {"whyweft": bridge.mcp_server(self.run / "claude" / "whyweft.key")}
+        }))
+        claude_settings = self.d / ".claude/settings.json"
+        claude_settings.write_text(json.dumps({
+            "hooks": {"UserPromptSubmit": [{"hooks": [{"type": "command", "command": "whyweft hook"}]}]}
+        }))
+        c_ok = hosts.upgrade_hosts(self.d, ["claude"], dry_run=True)
+        self.assertEqual(c_ok["diagnostics"]["claude"]["status"], "ok")
+        self.assertEqual(c_ok["diagnostics"]["claude"]["hook"]["status"], "ok")
+
+        claude_settings.write_text("{malformed")
+        c_bad = hosts.upgrade_hosts(self.d, ["claude"], dry_run=True)
+        self.assertEqual(c_bad["diagnostics"]["claude"]["hook"]["status"], "invalid-config")
+        self.assertEqual(c_bad["diagnostics"]["claude"]["status"], "invalid-config")
+
+        # 3. Codex: config.toml as a directory reports invalid-config at both mcp and top level.
+        (self.d / ".codex").mkdir()
+        (self.d / ".codex/AGENTS.md").write_text(hosts.managed_block("codex") + "\n")
+        (self.d / ".codex/config.toml").mkdir()
+        codex_dir = hosts.upgrade_hosts(self.d, ["codex"], dry_run=True)
+        self.assertEqual(codex_dir["diagnostics"]["codex"]["mcp"]["status"], "invalid-config")
+        self.assertEqual(codex_dir["diagnostics"]["codex"]["mcp"]["detail"], "not-a-file")
+        self.assertEqual(codex_dir["diagnostics"]["codex"]["status"], "invalid-config")
+
+        # 4. DeepSeek Harness: readonly CLI inspection (ok / not-executable / drift / symlink).
+        (self.d / ".dsh").mkdir()
+        (self.d / ".dsh/AGENTS.md").write_text(hosts.managed_block("deepseek-harness") + "\n")
+        self._seed_key("deepseek-harness")
+        dsh_cli = self.run / "deepseek-harness/whyweft"
+        expected_src = str(Path(bridge.__file__).resolve().parents[1])
+        dsh_cli.write_text(f'#!/bin/sh\nPYTHONPATH="{expected_src}" exec python3 -m whyweft "$@"\n')
+        dsh_cli.chmod(0o700)
+        dsh_ok = hosts.upgrade_hosts(self.d, ["deepseek-harness"], dry_run=True)
+        self.assertEqual(dsh_ok["diagnostics"]["deepseek-harness"]["cli"]["status"], "ok")
+        self.assertEqual(dsh_ok["diagnostics"]["deepseek-harness"]["status"], "manual-mcp")
+
+        dsh_cli.write_text('#!/bin/sh\nPYTHONPATH="/stale/whyweft/path" exec python3 -m whyweft "$@"\n')
+        dsh_cli.chmod(0o700)
+        dsh_drift = hosts.upgrade_hosts(self.d, ["deepseek-harness"], dry_run=True)
+        self.assertEqual(dsh_drift["diagnostics"]["deepseek-harness"]["cli"]["status"], "drift")
+        self.assertEqual(dsh_drift["diagnostics"]["deepseek-harness"]["status"], "drift")
+
+        dsh_cli.unlink()
+        dsh_cli.symlink_to(self.d / "outside_cli")
+        dsh_link = hosts.upgrade_hosts(self.d, ["deepseek-harness"], dry_run=True)
+        self.assertEqual(dsh_link["diagnostics"]["deepseek-harness"]["cli"]["status"], "invalid-cli")
+        self.assertEqual(dsh_link["diagnostics"]["deepseek-harness"]["status"], "invalid-config")
+
+        # 5. WorkBuddy: symlinked .workbuddy or directory mcp.json never silently passes as ok.
+        wb_target = self.d / "wb_real"
+        wb_target.mkdir()
+        (self.d / ".workbuddy").symlink_to(wb_target)
+        with self.assertRaises(ValueError):
+            hosts.upgrade_hosts(self.d, ["workbuddy"], dry_run=True)
+        (self.d / ".workbuddy").unlink()
+        (self.d / ".workbuddy/user-one-personal").mkdir(parents=True)
+        (self.d / ".workbuddy/mcp.json").mkdir()
+        self._seed_key("workbuddy")
+        with self.assertRaises(ValueError):
+            hosts.upgrade_hosts(self.d, ["workbuddy"], dry_run=True)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -6,7 +6,7 @@ import re
 import subprocess
 
 from . import api, store, vcs
-from .common import atomic, dump, locked, read
+from .common import atomic, dump, locked, read, read_cache
 
 _MAX_INBOX_BYTES = 1_048_576
 
@@ -23,11 +23,14 @@ def _publish(root, pending):
     for row in pending_rows(pending):
         body = row['body']
         item = {k: row[k] for k in ('id', 'tool', 'scope', 'stage', 'title', 'created_at', 'conflict')}
+        for extra in ('target', 'base'):
+            if extra in row:
+                item[extra] = row[extra]
         item['summary'] = body[:200] + ('…' if len(body) > 200 else '')
         index.append(item)
         atomic(root / 'proposals' / (row['id'] + '.json'), dump(row))
     for old in (root / 'proposals').glob('*.json'):
-        if old.stem not in pending:
+        if old.stem not in pending and (old.is_symlink() or old.is_file()):
             old.unlink()
     atomic(root / 'queue.json', dump(dict(pending=index,
            status_query='查结果用新请求名，action 填 status，ids 填原提案 ID。逐项核对 results，勿重发批准或驳回。')))
@@ -66,7 +69,18 @@ def _result(home, pid, snapshot, synced, attempted_action=None, *, db=None):
             detail = '待审'
         return result('pending', False, detail)
     if pid in held:
-        return result('held', False, '已隔离，需本人复核')
+        held_event = held[pid]
+        reason = held_event.get('hold')
+        if reason:
+            row['hold'] = reason
+        for extra in ('target', 'base'):
+            if extra in held_event:
+                row[extra] = held_event[extra]
+        if reason == 'stale target':
+            detail = '已隔离（目标版本已变化，原修订基线过期），需本人复核'
+        else:
+            detail = '已隔离，需本人复核'
+        return result('held', False, detail)
     action = decisions.get(pid, {}).get('action')
     if action == 'reject':
         row.update(decision='reject', already_rejected=attempted_action != 'reject')
@@ -82,7 +96,13 @@ def _result(home, pid, snapshot, synced, attempted_action=None, *, db=None):
         return result('unverified', None, '已批准，原提案暂不可核验')
     target = event.get('target')
     cid = target or 'c_' + store.digest(pid)[:28]
-    revision = event['base'] + 1 if target else 1
+    if target:
+        base = event.get('base')
+        if type(base) is not int or base < 1:
+            return result('unverified', None, '已批准，原修订基线版本暂不可核验')
+        revision = base + 1
+    else:
+        revision = 1
     row.update(card_id=cid, revision=revision)
     card = cards.get(cid)
     if not card or card['status'] == 'missing':
@@ -155,7 +175,12 @@ def _finalize(home, root, emittable, attempted, blocked):
         pending = snapshot[4]
         _publish(root, pending)
         if emittable:
-            last = read(home / 'Workspace/last-sync.json', {})
+            try:
+                last = read_cache(home / 'Workspace/last-sync.json', {})
+            except (ValueError, OSError):
+                last = {}
+            if not isinstance(last, dict):
+                last = {}
             synced = not vcs._state(home).get('url') or last.get('main') == vcs.head(home)
             db = None
             if synced:

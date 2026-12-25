@@ -361,6 +361,121 @@ class DoctorTest(unittest.TestCase):
         finally:
             os.chmod(priv, 0o700)
 
+    def test_agents_report_cross_tool_summary_ungranted_expiring_expired_and_invalid_activity(self):
+        from whyweft import activity
+
+        grants_dir = self.vault / 'Workspace/grants'
+        grants_dir.mkdir(mode=0o700, exist_ok=True)
+        now = 2000
+        # codex: active & expiring within 24h (writable)
+        (grants_dir / 'g_codex.json').write_text(dump({
+            'tool': 'codex', 'scope': 'secret_scope', 'write': True, 'expires': now + 3600, 'hash': 'h_codex',
+        }))
+        # claude: expired only
+        (grants_dir / 'g_claude.json').write_text(dump({
+            'tool': 'claude', 'scope': 'secret_scope', 'write': False, 'expires': now - 10, 'hash': 'h_claude',
+        }))
+        # antigravity: active >24h read-only
+        (grants_dir / 'g_ag.json').write_text(dump({
+            'tool': 'antigravity', 'scope': 'secret_scope', 'write': False, 'expires': now + 200000, 'hash': 'h_ag',
+        }))
+        # broken grant coexists with expired grant -> both suggestions must be present
+        (grants_dir / 'g_broken.json').write_text('{bad')
+
+        pid = 'p_' + '1' * 32
+        activity.record(self.vault, 'codex', 'secret_scope', 'open',
+                        {'task': 'overdue_t', 'expect_stage': 'test'}, {}, now=now - 1000)
+        activity.record(self.vault, 'claude', 'secret_scope', 'open',
+                        {'task': 'fresh_t', 'expect_stage': 'delivery'}, {}, now=now - 100)
+        activity.record(self.vault, 'antigravity', 'secret_scope', 'read', {}, {
+            'status': '未核实', 'tool': 'codex', 'id': pid, 'revision': 1, 'body': 'SECRET_PROPOSAL_BODY', 'next': 10,
+        }, now=now - 50)
+        activity.record(self.vault, 'antigravity', 'secret_scope', 'read', {}, {
+            'status': '未核实', 'tool': 'codex', 'id': pid, 'revision': 1, 'body': 'SECRET_PROPOSAL_BODY', 'next': None,
+        }, now=now - 40)
+
+        rep = doctor.agents_report(self.vault, now_ts=now)
+        self.assertEqual(rep['status'], 'ok')
+        self.assertEqual(rep['summary']['outstanding'], 2)
+        self.assertEqual(rep['summary']['overdue'], 1)
+        self.assertEqual(rep['summary']['overdue_tools'], ['codex'])
+        self.assertEqual(rep['summary']['active_tools'], ['codex', 'antigravity'])
+        self.assertEqual(rep['summary']['expiring_24h_tools'], ['codex'])
+        self.assertEqual(rep['summary']['expired_tools'], ['claude'])
+        self.assertEqual(rep['summary']['expired_only_tools'], ['claude'])
+        self.assertEqual(set(rep['summary']['ungranted_tools']), {'gemini', 'deepseek-harness', 'workbuddy'})
+        self.assertEqual(rep['summary']['deliveries'], 1)
+        # All tools expose consistent integer grant counters even when ungranted.
+        self.assertEqual(rep['agents']['workbuddy']['active'], 0)
+        self.assertEqual(rep['agents']['workbuddy']['expired'], 0)
+        self.assertIn('24h 内到期', rep['grants']['summary'])
+        self.assertTrue(any('revoke-grant' in s for s in rep['grants']['suggestions']))
+        self.assertTrue(any('损坏或异常' in s for s in rep['grants']['suggestions']))
+        self.assertTrue(any('24 小时内到期' in s for s in rep['grants']['suggestions']))
+
+        # Proposal filter: matched vs unmatched, zero sensitive leakage.
+        hit = doctor.agents_report(self.vault, proposal=pid, now_ts=now)
+        self.assertTrue(hit['proposal_filter']['matched'])
+        self.assertEqual(hit['deliveries'][0]['coverage'], 'full')
+        miss = doctor.agents_report(self.vault, proposal='p_' + '9' * 32, now_ts=now)
+        self.assertFalse(miss['proposal_filter']['matched'])
+        self.assertEqual(miss['deliveries'], [])
+        for secret in ('SECRET_PROPOSAL_BODY', 'secret_scope', 'h_codex', 'g_codex'):
+            self.assertNotIn(secret, dump(rep))
+            self.assertNotIn(secret, dump(hit))
+
+        # Corrupt agent-activity.json still preserves per-tool grant stats without faking 0 outstanding.
+        (self.vault / 'Workspace/agent-activity.json').write_text('{"agents": broken')
+        broken_rep = doctor.agents_report(self.vault, proposal=pid, now_ts=now)
+        self.assertEqual(broken_rep['status'], 'invalid')
+        self.assertIsNone(broken_rep['summary']['outstanding'])
+        self.assertIsNone(broken_rep['summary']['overdue'])
+        self.assertEqual(broken_rep['agents']['codex']['active'], 1)
+        self.assertEqual(broken_rep['agents']['claude']['expired'], 1)
+        self.assertFalse(broken_rep['proposal_filter']['matched'])
+
+    def test_hosts_check_classifies_instruction_hook_credential_and_dangling_symlink(self):
+        # Claude: valid MCP, malformed CLAUDE.md markers -> instruction invalid (not mislabeled as mcp).
+        (self.fake_home / '.claude').mkdir(mode=0o700)
+        (self.fake_home / '.claude/CLAUDE.md').write_text(hosts.END + '\nkeep\n' + hosts.START)
+        cred_claude = self.fake_run / 'claude/whyweft.key'
+        cred_claude.parent.mkdir(parents=True, mode=0o700)
+        cred_claude.write_text('{}')
+        (self.fake_home / '.claude.json').write_text(dump({'mcpServers': {'whyweft': hosts.bridge.mcp_server(cred_claude)}}))
+
+        # Antigravity: symlinked credential -> invalid-credential (never ok).
+        (self.fake_home / '.gemini/config').mkdir(parents=True, mode=0o700)
+        (self.fake_home / '.gemini/GEMINI.md').write_text(hosts.managed_block('antigravity') + '\n')
+        (self.fake_home / '.gemini/config/mcp_config.json').write_text('{}')
+        ag_cred_dir = self.fake_run / 'antigravity'
+        ag_cred_dir.mkdir(parents=True, mode=0o700)
+        (ag_cred_dir / 'whyweft.key').symlink_to(cred_claude)
+
+        # WorkBuddy: dangling symlink mcp.json -> error (never silently skipped as ok).
+        (self.fake_home / '.workbuddy/user-one-personal').mkdir(parents=True, mode=0o700)
+        (self.fake_home / '.workbuddy/mcp.json').symlink_to(self.root / 'nonexistent_secret_target.json')
+
+        report = doctor.run(self.vault)
+        checks = self._by_name(report)
+        self.assertEqual(checks['hosts']['status'], 'error')
+        self.assertEqual(checks['hosts']['details']['counts']['invalid'], 3)
+        by_host = checks['hosts']['details']['hosts']
+        self.assertEqual(by_host['claude']['instruction'], 'invalid-config')
+        self.assertEqual(by_host['claude']['reason'], 'invalid-instruction')
+        self.assertNotEqual(by_host['claude']['mcp'], 'invalid-config')
+        self.assertEqual(by_host['antigravity']['reason'], 'invalid-credential')
+        self.assertEqual(by_host['workbuddy']['status'], 'invalid-config')
+        self.assertNotIn('nonexistent_secret_target', dump(report))
+        self.assertNotIn(str(self.fake_home), dump(report))
+
+        # Fix CLAUDE.md and corrupt ~/.claude/settings.json -> hook invalid-config triggers error.
+        (self.fake_home / '.claude/CLAUDE.md').write_text(hosts.managed_block('claude') + '\n')
+        (self.fake_home / '.claude/settings.json').write_text('{broken-hook-json')
+        report2 = doctor.run(self.vault)
+        claude_host = self._by_name(report2)['hosts']['details']['hosts']['claude']
+        self.assertEqual(claude_host['hook'], 'invalid-config')
+        self.assertEqual(claude_host['status'], 'invalid-config')
+
 
 if __name__ == '__main__':
     unittest.main()
