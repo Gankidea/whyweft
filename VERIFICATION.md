@@ -1,5 +1,38 @@
 # Whyweft 验收记录
 
+## v2.0.0 · 2026-12-26
+
+在 macOS 27.3.1 arm64、Python 3.14.3、SQLite 3.53.0、Git 2.54.0、OpenSSH 10.6p1 和 OpenSSL 4.1.1 上完成全量隔离验收（零外部 Python 第三方依赖），并配有纯标准库 GitHub Actions 三矩阵合成 CI（Ubuntu Python 3.11 / Ubuntu Python 3.13 / macOS Python 3.13）。所有自动化测试均使用合成内容、临时 Git 仓库、隔离 `HOME` 与一次性密钥。在源码根目录运行以下 5 道本地门禁：
+
+```sh
+PYTHONPATH="$PWD" PYTHONNOUSERSITE=1 python3 -B scripts/ci_check.py --static
+ver=$(PYTHONPATH="$PWD" PYTHONNOUSERSITE=1 python3 -B -m whyweft --version) && echo "$ver" \
+  && PYTHONPATH="$PWD" PYTHONNOUSERSITE=1 python3 -B scripts/ci_check.py --check-version "$ver"
+PYTHONPATH="$PWD" PYTHONNOUSERSITE=1 python3 -B demo.py
+PYTHONPATH="$PWD" PYTHONNOUSERSITE=1 python3 -B -m unittest -v 2>&1 | tee /tmp/whyweft-unittest.log
+PYTHONPATH="$PWD" PYTHONNOUSERSITE=1 python3 -B scripts/ci_check.py --check-unittest-log /tmp/whyweft-unittest.log
+```
+
+5 道本地门禁全部绿灯：静态白名单与纯标准库护栏通过（45 个 `.py` 纯标准库文件、61 个受跟踪白名单文件，零私密与本机绝对路径泄露）；版本输出严格为 `whyweft 2.0.0`；`demo.py` 6/6 步通过并自动清理临时库；全量单元测试 **22 个模块共 289 项全部通过（`OK`），0 跳过**（较 `v1.6.0` 的 135 项新增 154 项）。
+
+### 自动化测试（22 个模块，289 项，0 跳过）
+
+- [V2 目录布局与 1:1 阅读镜像](tests/test_layout.py)（10 项）：验证零预建空目录、`0700`/`O_NOFOLLOW` 懒创建、`global/`/`projects/<scope>/`/`_archive/` 路径规范、三代路径兼容、`01_身份` 隔离、增强 `ww compact-layout` 预览/单提交迁移与 `ww library` 1:1 阅读镜像。
+- [卡片规范化与批量整理](tests/test_normalize.py)（19 项）：验证 `domain/topic`、`对象：结论`、`3+1` 骨架软校验、`【scope·group】` 展示前缀剥离与先验敏感拦截、`## 结论` 智能摘要提取、`create/edit --template` 及 `ww normalize-cards` 的 `--export-plan`/`--plan`/`--apply` 与 `--cascade-deps` 级联去重。
+- [四态生命周期、Schema v3 与只读泄露审计](tests/test_lifecycle.py)（22 项）：验证 `active`/`demoted`/`superseded`/`revoked` 四态转换、Schema v3 独立 `status` 列与无损自动升级、`search(include_demoted=true)`、`ww demote`/`supersede`/`withdraw --reason`/`restore` 省略 `<commit>` 及严格只读零写盘 `ww audit-purge`。
+- [V2 检索全景、白名单切项目与本机提醒](tests/test_v2_retrieval_and_alert.py)（21 项）：验证 `open({})` 内 `project_index`/`subjects`/`scope_source`（严格 `<= 6144 B`）、`search(index_only=true, offset=...)` 4 KiB 分页、白名单显式切项目开关与零泄露拒绝及 `submit` 双重锁定、`ww alert` 纯计数/`?mode=ro`/4h 冷却安全校验/参数化 `osascript` 与协议 `1.5.0`。
+- [活动统计与逾期保留](tests/test_activity.py)（11 项）：验证 `task`/`expect_stage` 漏提统计、跨端读取回执与 `OVERDUE_RESERVE = 64` 逾期保留配额。
+- [证据闭包与离线核验](tests/test_evidence.py)（10 项）、[检索回执](tests/test_retrieval.py)（8 项）、[检索预算](tests/test_retrieval_budget.py)（4 项）、[离线检查包](tests/test_bundle.py)（9 项）、[摘要黄金向量](tests/test_conformance.py)（5 项）、[体检快照](tests/test_snapshot.py)（4 项）、[同步预演](tests/test_sync_plan.py)（6 项）：验证 Knolo 五批轻量化能力及零未核实混入契约。
+- [检索与增量同步](tests/test_search.py)（24 项）、[端到端工作流](tests/test_end_to_end.py)（21 项）、[宿主升级与漂移](tests/test_hosts.py)（21 项）、[Git 传输与权限边界](tests/test_vcs.py)（19 项）、[维护与离线备份验真](tests/test_maintenance.py)（18 项）、[本机代理与并发](tests/test_bridge.py)（16 项）、[审核桥与回执](tests/test_receipts.py)（13 项）、[只读体检与跨端诊断](tests/test_doctor.py)（10 项）、[跨项目授权与范围校验](tests/test_v13.py)（10 项）、[首次导入](tests/test_weave.py)（8 项）：全部通过且无退化。
+
+### v2.0.0 覆盖边界
+
+- 本机已通过真实宿主观测确认 `codex` → `antigravity` / `deepseek-harness` 跨端完整读取回执、Antigravity 独立端主仓自动开场与工作区专属 MCP、以及 DeepSeek 项目只读 CLI 与 Desktop 原生 MCP；但 Antigravity 独立端非项目目录复验与自然任务可写 `submit`、Codex 协议 `1.5.0` 参数与增量 `submit`、DeepSeek 专用 Web 运行档与白名单显式切项目真机闭环仍待后续实测补齐。
+- 尚未验证授权 24 小时临期自然窗口、真实手机端 OpenPGP 签署与私有通知/传输/审核服务联调、真实加密备份的离线隔离验真，以及大规模多端并发竞争与十万级真实签名卡片全链路端到端延迟。
+- `Private` 目录按设计不自动加密、不进入 Git 与共享索引；项目采用 [Apache-2.0 许可证](LICENSE) 开源。
+
+---
+
 ## v1.6.0 · 2026-12-20
 
 在 macOS 27.3 arm64、Python 3.14.3、SQLite 3.53.0、Git 2.54.0、OpenSSH 10.6p1 和 OpenSSL 4.1.1 上验证（零外部 Python 第三方依赖）。所有测试均使用合成内容、临时 Git 仓库、隔离 `HOME` 与一次性密钥。在源码根目录运行以下命令：

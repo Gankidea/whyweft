@@ -1,5 +1,46 @@
 # Whyweft 版本说明
 
+## [2.0.0] - 2026-12-26
+
+本次大版本完成 **V2 作用域零空目录架构、统一卡片规范化与离线批量整理、四态生命周期与 SQLite Schema v3、检索全景概览与白名单显式切项目、本机纯计数提醒、Apache-2.0 开源治理与纯标准库三矩阵合成 CI**，记忆协议升级至 **`1.5.0`**，并维持纯 Python 3.11+ 标准库、零第三方依赖、本地优先与本人签名审批边界。
+
+### 开源治理、纯标准库 CI 与深度加固
+
+- **开源治理与三矩阵合成 CI**：落仓 Apache-2.0 [LICENSE](LICENSE)、[SECURITY.md](SECURITY.md)、[CONTRIBUTING.md](CONTRIBUTING.md) 与纯标准库合成 CI（[.github/workflows/ci.yml](.github/workflows/ci.yml)、[scripts/ci_check.py](scripts/ci_check.py)），覆盖 Ubuntu Python 3.11、Ubuntu Python 3.13 与 macOS Python 3.13 三矩阵的静态白名单/零第三方依赖护栏、版本校验、6 步离线演示与零跳过全量单测门禁。
+- **Knolo 轻量化五批能力与逾期保护**：落地版本化 JSON 摘要与合成黄金向量、`verify-retrieval` 与 `mark` 检索投影关联、`read(evidence=true)` 显式 `depends_on` 依赖闭包、`doctor --snapshot` / `sync-plan` 本地对比预演、`export-bundle` / `verify-bundle` 离线检查包，以及 [activity.py](whyweft/activity.py) 64 槽 `OVERDUE_RESERVE` 逾期保留配额与跨端读取回执统计（`doctor --agents`）。
+- **6 模块深度加固与两轮独立盲审清零**：全面加固 `activity`、`doctor`、`hosts`、`layout`、`maintenance`、`receipts`（跨端诊断聚合、符号链接/悬空链接/参数漂移/Claude Hook/DSH CLI 体检、NFC 大小写冲突与嵌套空目录清理、加密备份 `unbundle`+`fsckObjects` 与 `0600` 零明文残留、坏状态容错等）；两轮独立盲审发现项（`0 P0 / 0 P1 / 3 P2` 与 V2 四批盲审 `0 P0 / 2 P1 / 5 P2`）全部修复并补齐回归测试。
+
+### V2 作用域零空目录架构与 1:1 阅读镜像
+
+- **零预建空目录与懒创建**：初始化不再预建空目录（`Private/` 零子目录、`Workspace/` 仅建 `vcs/`、`Brain/` 仅建 `99_系统/`），按需通过 `0700`/`O_NOFOLLOW` 安全懒创建；新卡片落 `global/<五组>/` 与 `projects/<scope>/<五组>/`，非活跃卡片自动归入 `<scope>/_archive/` 并裁剪空壳目录；`validate_card_path()` 完整兼容 V1 / V1.6 / V2 三代布局并严守 `01_身份` 隔离。
+- **增强 `ww compact-layout` 与 `ww library`**：`ww compact-layout` 默认严格只读并输出结构化预览（`plan`、`remove_indexes`、`remove_empty_dirs`、`preserved_custom_files`），确认后经 `--apply REVIEWED_HEAD` 单次签名提交完成迁移；`ww library` 与 `Brain/` 形成 1:1 作用域阅读镜像，摘要优先提取 `## 结论` 段。
+
+### 统一卡片结构软校验与离线批量整理
+
+- **卡片规范与智能摘要**：新增 [normalize.py](whyweft/normalize.py)，支持 `domain/topic` 主题规范、`对象：结论` 标题范式与 `3+1` 极简正文骨架（`## 结论` / `## 依据` / `## 适用边界` / `## 关联与演进`）；`submit` 执行先验敏感校验与 `【scope·group】` 展示前缀剥离，并给出非阻断软校验提示；`open` / `search` 与阅读镜像优先提取 `## 结论` 纯文本摘要并严守字节预算。
+- **离线规范化与模板草稿**：新增 `ww create/edit --template` 骨架草稿生成与 `ww normalize-cards` 离线批量整理工具（`--export-plan` 导出只读规划、`--plan` 预览变更、`--apply REVIEWED_HEAD` 本人签署应用，支持 `--cascade-deps` 级联更新并去重下游 `depends_on`）。
+
+### 四态生命周期、SQLite Schema v3 与只读 `ww audit-purge`
+
+- **四态生命周期**：正式卡片支持 `active` / `demoted` / `superseded` / `revoked` 四态；新增 `ww demote`（单卡及 `--expired` / `--preview` / `--apply` / `--grace-days`）、`ww supersede`（双向维护 `superseded_by` / `supersedes_cards` 并禁止指向已过期卡）、`create/approve --supersedes`、`withdraw --reason` 与 `restore` 省略 `<commit>` 便捷恢复。
+- **SQLite Schema v3**：[search.py](whyweft/search.py) 升级至 Schema v3（新增独立 `status` 列，旧 v2 索引首次访问无损自动原子重建并保留 `.usage` 统计）；默认检索仅命中 `active` 卡，`search(include_demoted=true)` 可按需追溯历史降权记录，`revoked` 严格不可见且 `mark` 仅计活跃卡。
+- **只读泄露面定位**：新增严格只读、零写盘、防符号链接的 `ww audit-purge`（[maintenance.py](whyweft/maintenance.py)），辅助定位待清理记录在 `Brain/`、`Workspace/` 与历史提交中的出现面，不自动改写 Git 历史。
+
+### 检索全景、白名单显式切项目、本机提醒与协议 `1.5.0`
+
+- **检索全景概览与分页清单**：`open({})` 在 6,144 字节预算内新增 `project_index`、`subjects` 与 `scope_source`；`search(index_only=true, offset=...)` 提供 4 KiB 预算分页轻量清单，方便先览全局再按需 `read`。
+- **白名单显式切项目（默认关闭）**：新增 `ww grant --allow-project-select` 与 `ww grant-policy --project-select on|off`；开启后授权宿主可在 `open` / `search` / `read` / `mark` / `submit` 显式传入 `project` 切换已授权项目（未开启或未授权统一返回零白名单泄露拒绝文案），`submit` 双重锁定 `expected_scope == project` 且严禁向 `global` 投递项目内容。
+- **本机纯计数提醒**：新增 `ww alert`（及 `tick` / `schedule --notify`），以严格 `?mode=ro` 只读查询输出纯整数计数（待审/冲突/临期/逾期等），内置 4 小时冷却去重、冷却文件安全校验与参数化 `osascript` macOS 通知，零正文与零敏感路径泄露。
+- **记忆协议 `1.5.0`**：同步更新服务端 `PROTOCOL` 与 `ww upgrade-hosts` 受管协议块至 `v1.5.0`。
+
+### 升级已有环境
+
+1. 在新版运行目录或源码目录执行 `python3 -B -m whyweft --version`，应显示 `whyweft 2.0.0`。MCP `serverInfo.version` 同步报告 `2.0.0`，记忆协议版本升级至 `1.5.0`。
+2. 升级本机运行目录并重启本地代理后，首次查询或 `ww reindex` 会将本地 SQLite 索引自动无损原子升级至 Schema v3，原有 `.usage` 引用计数完整保留，无需改动 `Brain/` 原件。
+3. 从 `$HOME` 目录使用新版运行目录执行 `ww upgrade-hosts --dry-run` 确认零路径漂移后，再执行 `ww upgrade-hosts` 自动备份并刷新各宿主受管协议块至 `1.5.0`（默认保留既有 MCP 路径）。
+4. 全端升级至 `v2.0.0` 后，由本人在自己终端按需运行 `ww compact-layout`（预览 → `--apply REVIEWED_HEAD`）与 `ww normalize-cards`（`--export-plan` → 审阅 → `--plan` → `--apply REVIEWED_HEAD`）完成真实库目录精简与存量卡片规范化。
+5. 全隔离自动化测试规模由 `v1.6.0` 的 135 项扩展至 **289 项**（22 个测试模块，0 跳过）。[验收记录](VERIFICATION.md) · [维护指南](MAINTENANCE.md) · [宿主升级](AGENT-GUIDE.md#升级助手接入)
+
 ## v1.6.0 · 2026-12-20
 
 本次版本聚焦**全链路检索与代理性能跃升、生产级稳定性与安全加固、以及零修改只读运维诊断体系**，继续保持零外部 Python 第三方依赖与 Python 3.11+ 兼容。

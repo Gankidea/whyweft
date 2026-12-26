@@ -1,21 +1,20 @@
 # Whyweft 项目交接文档
 
-**2026-12-26 · 固定接续分支 [handoff](https://github.com/Gankidea/whyweft/tree/handoff)**
+**2026-12-26 · 固定接续分支 [handoff](https://github.com/Gankidea/whyweft/tree/handoff) · 当前发布基线 `v2.0.0`**
 
-Knolo 调研、优先级确认、五批实现、6 模块深度加固与独立盲审收口已推送至 `origin/handoff`（云端 CI 三矩阵 217/217 零跳过全绿）。2026-12-25 至 2026-12-26 已真实证实 P1 跨端读取回执、Antigravity 独立端主仓核心闭环与 DeepSeek 2/3 通道，本机主力验收宿主由本人收窄为 **Antigravity / DeepSeek Harness / Codex**。随后已在本地 `handoff` 完成 **V2 四批次架构重构（Batch R1–R4）与独立盲审收口修复**（协议升级至 `1.5.0`、SQLite Schema v3、22 个测试模块 **289/289** 零跳过全绿，尚未推送，待本人一站式审阅批准）。新会话可直接复制[接续提示词](#新对话接续-prompt)。文末保留旧版验收和原始假设。
+**Whyweft `v2.0.0` 已获本人明确授权正式发布**（合入 `main`、版本号升级至 `2.0.0`、协议升级至 `1.5.0`、SQLite Schema v3、22 个测试模块 **289/289** 零跳过全绿，已打附注标签 `v2.0.0` 推送 GitHub 并创建公开 Release，`handoff` 已快进对齐 `main`）。本机运行目录 `~/.local/share/whyweft/runtime` 已先保留 `0700` 完整备份再同步升级至 `v2.0.0`，`local.whyweft.broker` 已优雅重启并通过全链路只读复验，本机宿主受管协议块已自动备份后刷新至 `1.5.0`（零 MCP 路径漂移）。本机主力验收宿主为 **Antigravity / DeepSeek Harness / Codex**；接下来留待本人在自己终端执行真实库 `ww compact-layout` 与 `ww normalize-cards` 签名迁移及剩余真机/独立端实测。新会话可直接复制[接续提示词](#新对话接续-prompt)。文末保留旧版验收和原始假设。
 
 ## 当前状态
 
-| 核对项 | 2026-12-26 V2 四批交付与独立盲审收口实查结果 |
+| 核对项 | 2026-12-26 `v2.0.0` 正式发布与本机升级基线 |
 |---|---|
-| 已推送基线（`origin/handoff`） | `1218e6576f36c30682b720b5a55ba371d0d3c7cb`（含 `b2a74a5` 6 模块深度加固与 `1218e65` 独立盲审 3 项 P2 修复）。GitHub Actions 云端 Run `51726859118` 三矩阵（Ubuntu 3.11 / Ubuntu 3.13 / macOS 3.13）一次全部通过且 **217/217 零跳过**。 |
-| 本地 `handoff` 待推送增量 | 基于 `1218e65` 新增 6 笔本地提交：`de8bacb`（真实宿主实测与跨端回执归档）+ `0382751`（Batch R1 零空目录作用域布局与 1:1 阅读镜像）+ `1bbe955`（Batch R2 卡片软校验、智能摘要与 `normalize-cards`）+ `4afb24a`（Batch R3 四态生命周期、Schema v3 与只读 `audit-purge`）+ `4a3dd11`（Batch R4 全景概览、白名单显式切项目、本机纯计数提醒与协议 `1.5.0`）+ 本轮独立盲审 7 项 P1/P2 修复与 `HANDOFF.md` 收口。**全部仅落本地 `handoff`，尚未执行 `git push`**，待本人审阅批准后推送。 |
-| `main` 与版本 | 本地 `main` 为 `14824d2839515986b84cbe918f41c17fb75d7b9b`，远端 `origin/main` 为 `c9279855f2a2d52e1dcbdd49045983a32f5dca8e`，均零触碰；`v1.6.0` 标签（tag 对象 `8a51debaf71cf35e4c254f7c545d3dbd76da0e99` 指向 `3d1cab8d1458a9fdf972bbcbcd5daf209169b6a0`）未改动。源码仍报告软件版本 `whyweft 1.6.0`（未发新版），协议版本已演进至 `1.5.0`，SQLite 索引为 Schema v3。 |
-| 本地 5 道全量门禁 | 全部通过且零跳过：静态白名单/纯标准库护栏（45 个 `.py` 纯标准库文件、61 个白名单受跟踪文件，Python 3.11 语法全兼容）、版本校验 `whyweft 1.6.0`、隔离演示 **6/6**、全量单测 22 个模块 **289/289** 零跳过（较 `1218e65` 新增 72 项）、16 项本机忽略条目完整保留。 |
-| 变更范围与白名单 | 严格白名单 `.gitignore` 精确放行公开源码、测试与治理文件；全部 16 项本机忽略条目完整保留，零私密/本机绝对路径入仓。纯 Python 3.11+ 标准库、零第三方依赖。 |
-| 本机运行目录与宿主配置 | 保持独立管理、零触碰（未部署运行目录、未修改真实宿主配置、未直读真实库或 `Private/`、未提交测试记录）。本人终端只读 `doctor --agents` 已核实：4 个宿主 MCP 配置均准确指向本机运行目录 `~/.local/share/whyweft/runtime`（无真实路径漂移），5 份受管指令块当前为 `1.4.1`（待本人批准升级运行目录后再用 `ww upgrade-hosts` 同步至 `1.5.0`），活跃授权 6 份、已过期 0、24h 临期 0。 |
+| 发布基线（`main` / `v2.0.0` / `handoff`） | `handoff`（`0edffd5b449b0da9f4b48447455fc54a4967ca5d`）已通过 `--no-ff` 合入 `main`，叠加 `release: bump version to 2.0.0` 后打附注标签 `v2.0.0` 推送至 `origin/main` 与公开 GitHub Release，`handoff` 已快进对齐 `main` 并推送至 `origin/handoff`。实时精确哈希请用下方命令核对。 |
+| 软件与协议版本 | 软件版本 `whyweft 2.0.0`（`whyweft/__init__.py` 与 MCP `serverInfo.version` 同步报告），记忆协议版本 `1.5.0`（`whyweft/layout.py`），SQLite 索引为 Schema v3。 |
+| 本地 5 道全量门禁 | 发布前在 `main` 上全部通过且零跳过：静态白名单/纯标准库护栏（45 个 `.py` 纯标准库文件、61 个白名单受跟踪文件，Python 3.11 语法全兼容）、版本校验 `whyweft 2.0.0`、隔离演示 **6/6**、全量单测 22 个模块 **289/289** 零跳过、16 项本机忽略条目完整保留。 |
+| 变更范围与白名单 | 严格白名单 `.gitignore` 精确放行公开源码、测试与治理文件；全部 16 项本机忽略条目完整保留，零私密/本机绝对路径入仓。纯 Python 3.11+ 标准库、零第三方依赖，Apache-2.0 开源。 |
+| 本机运行目录与宿主配置 | 先保留 `~/.local/share/whyweft/runtime.bak-pre-v2.0.0`（`0700`）完整备份，再仅同步公开 `whyweft/` 包至 `~/.local/share/whyweft/runtime/whyweft/`；优雅重启 `local.whyweft.broker` 并通过 MCP `2.0.0`/协议 `1.5.0` 与 Antigravity 双目录只读 CLI 复验；从 `$HOME` 运行 `ww upgrade-hosts`（不传 `--refresh-mcp`）自动备份并刷新受管协议块至 `1.5.0`，MCP 路径 0 漂移。真实记忆库 `~/WhyweftLocal/Brain` 与 `Private/` 全程零触碰。 |
 
-交接提交的完整哈希以本地最新提交或推送后回执为准。可用 `git log -1 --format=%H -- HANDOFF.md` 找到当前分支最近一次交接，再用 `git rev-parse HEAD origin/handoff main origin/main` 和 `git ls-remote origin refs/heads/handoff refs/heads/main 'refs/tags/v1.6.0^{}'` 核对实时尖端。后续若有新提交先看差异，勿按表中旧值重置分支。
+实时尖端与发布状态可用 `git log -1 --format=%H -- HANDOFF.md`、`git rev-parse HEAD main origin/main handoff origin/handoff v2.0.0 v2.0.0^{commit}` 和 `git ls-remote origin refs/heads/handoff refs/heads/main 'refs/tags/v2.0.0^{}'` 核对。后续若有新提交先看差异，勿按历史表重置分支。
 
 ## 本人明确提出的要求
 
@@ -23,11 +22,11 @@ Knolo 调研、优先级确认、五批实现、6 模块深度加固与独立盲
 - 统一旧记忆阅读格式、后续命名、读取与增量修订规则，过滤低价值提交。旧原件只生成五组阅读文件和迁移预览，正式改动留给本人签署。
 - 核实六项 Agent 能力，分别交付其他宿主的适配提示词和 Muse 的审核提示词。将自主触发、按提示调用、CLI 降级、入队、同步、读取、审核和生效分开取证。
 - **本机目标宿主范围收窄（本人明确决策）**：Claude Code 与 WorkBuddy 日常极少使用，**不再纳入本机日常验收范围**（历史单测与代码兼容性照常保持；`claude`/`workbuddy` 既有授权仍有效，如需最小权限吊销由本人自行执行 `revoke-grant`）。本机主力目标宿主聚焦三款：**Antigravity / DeepSeek Harness / Codex**。
-- 严格边界：证据归档仅在本地 `handoff` 完成，**严禁未经本人批准执行 `git push`**；仍严禁合并或改写 `main`、改打 `v1.6.0` 标签、部署或升级本机运行目录、修改真实宿主配置、重装服务或发版（主线合并、`v1.6.x` 发版与本机运行目录升级均需本人另行明确授权）。保留无关改动、个人文档、未跟踪文件、受保护文件和真实训练数据。禁止直读库目录、私人资料、凭证或签名配置，禁止跨工具借用授权、初始化真实库、代签或删除正式记忆。
+- 严格边界：涉及 `git push`、合并或改写 `main`、发版打标签、部署或升级本机运行目录、修改真实宿主配置、重装服务或迁移真实记忆库原件，**每次均须本人当次明确授权，不得继承历史授权**。保留无关改动、个人文档、未跟踪文件、受保护文件和真实训练数据。禁止直读库目录、私人资料、凭证或签名配置，禁止跨工具借用授权、初始化真实库、代签或删除正式记忆。
 
 ## 已验收的交付
 
-- **V2 四批次核心架构重构与独立盲审收口（本地 `handoff` 待本人批准推送，`0382751`..`HEAD`）**：
+- **Whyweft `v2.0.0` 正式发布与 V2 四批次核心架构重构（已合入 `main`、发布 `v2.0.0` 并对齐 `handoff`）**：
   - **Batch R1（`0382751`，简洁目录、零空目录与 1:1 阅读镜像）**：[layout.py](whyweft/layout.py)、[library.py](whyweft/library.py)、[doctor.py](whyweft/doctor.py) 落地零预建空目录与 `0700`/`O_NOFOLLOW` 懒创建（`Private/` 零子目录预建、`Workspace/` 仅建 `vcs/`、`Brain/` 仅建 `99_系统/`），新卡落 `global/<五组>/` 与 `projects/<scope>/<五组>/`、非活跃卡归入 `<scope>/_archive/` 并自动裁剪空壳目录；`validate_card_path()` 完整兼容 V1/V1.6/V2 三代路径并严守 `01_身份` 隔离；增强 `ww compact-layout` 结构化预览（`plan`/`remove_indexes`/`remove_empty_dirs`/`preserved_custom_files`）与单提交迁移；`ww library` 与 `Brain/` 形成 1:1 阅读镜像（[test_layout.py](tests/test_layout.py) 10 项）。
   - **Batch R2（`1bbe955`，卡片规范化、`## 结论` 智能摘要与 `ww normalize-cards`）**：新增 [normalize.py](whyweft/normalize.py)，支持 `domain/topic` 主题规范、`对象：结论` 标题范式与 `3+1` 极简骨架（`## 结论`/`## 依据`/`## 适用边界`/`## 关联与演进`）；`submit` 非阻断软校验与 `【scope·group】` 前缀剥离；`open`/`search` 及阅读副本优先提取 `## 结论` 纯文本摘要并严守字节上限；提供 `ww create/edit --template` 及严格只读 `--export-plan` / `--plan` 预览 / `--apply REVIEWED_HEAD`（支持 `--cascade-deps` 级联更新下游 `depends_on`）离线规范化工具（[test_normalize.py](tests/test_normalize.py) 19 项）。
   - **Batch R3（`4afb24a`，四态生命周期、SQLite Schema v3 与只读 `ww audit-purge`）**：[search.py](whyweft/search.py) 升级 Schema v3（独立 `status` 列与无损自动重建），完整支持 `active`/`demoted`/`superseded`/`revoked` 四态与 `search(include_demoted=true)` 历史降权追溯（`revoked` 严格不可见、`mark` 仅计活跃卡）；[store.py](whyweft/store.py) 落地 `ww demote`（单卡/`--expired`/`--preview`/`--apply`/`--grace-days`）、`ww supersede`（双向指针 `superseded_by`/`supersedes_cards`）、`create/approve --supersedes`、`withdraw --reason` 与 `restore` 省略 `<commit>` 便捷恢复；[maintenance.py](whyweft/maintenance.py) 新增严格只读零写盘的 `ww audit-purge` 泄露面定位工具（[test_lifecycle.py](tests/test_lifecycle.py) 22 项）。
@@ -73,12 +72,11 @@ Knolo 调研、优先级确认、五批实现、6 模块深度加固与独立盲
 
 | 顺序 | 工作与验收条件 | 外部依赖 |
 |---|---|---|
-| 1 | **三主力宿主剩余实测补齐（Antigravity / DeepSeek Harness / Codex）**：① Antigravity 独立端补测非项目目录单独复验（确认回退 `global` 零泄漏）以及自然任务下真实可写 `submit` 与自动漏提闭环；② Codex 待 `2026-12-27T05:31Z`（北京时间 13:31）额度恢复后，由本人补测 `v1.4.1` 参数（`task`/`expect_stage`/`expected_scope`）与自然增量 `submit` 闭环；③ DeepSeek 专用 Web 运行档（`DSH-Whyweft.command`）待配置登录/Key 后按需实测（项目只读 CLI 与 Desktop 原生 MCP 已通过）。（Claude Code 与 WorkBuddy 已退出本机日常验收范围；既有授权如需最小权限吊销由本人自行执行 `revoke-grant`。） | 独立新会话、Codex 额度重置（`2026-12-27T05:31Z`）、DSH Web 登录/Key 配置；无真实增量不制造测试候选 |
-| 2 | **P1-1 授权 24h 临期自然窗口观察**：当前活跃授权 6 份、已过期 0、24h 临期 0；待真实授权自然进入 24 小时临期窗口时，核实开场 `grant_warning` 与 `doctor --agents` 的 `expiring_24h_tools` 表现。 | 真实授权自然进入 24h 临期窗口（不人工篡改授权制造临期） |
-| 3 | **P1-3 Muse 独立审核对照与真机 R1 手机 OpenPGP 签署**：Muse 独立对照宿主报告和回执（批次 `partial` 必须逐项读 `results`，`held`、`sync_pending`、`stale_sync` 均不能报生效）。真机 R1 由本人完成手机 OpenPGP 签署和回传，仅用 `status` 复查，单项 `approved` 且 `effective=true` 才算生效。 | Muse 审核端或脱敏报告、真机、本人 OpenPGP 签署和同步通道。审核角色不自动拥有授权 |
-| 4 | **P1-4 全端升级后真实库 V2 目录精简与卡片规范化（本人预览 + 亲自签名）**：所有同步端升级至 V2 后，本人在自己终端依次执行 `ww compact-layout`（预览并 `--apply REVIEWED_HEAD` 迁移至 `global/`/`projects/<scope>/`/`_archive/` 并清理空壳旧目录）与 `ww normalize-cards --export-plan` → 审阅编辑 → `--plan` 预览 → `--apply REVIEWED_HEAD [--cascade-deps]` 完成存量卡片规范化与过时/冗余卡降级或替代（`Private/` 由本人按需自整理）。详见[维护手册](MAINTENANCE.md#整理旧目录)。 | 所有同步端先升级，记忆库干净（含无 `.DS_Store`/未跟踪/暂存残留），本人确认新预览并亲自签署。代码仓 HEAD 不能替代记忆库 HEAD |
+| 1 | **本人终端执行真实库 V2 目录精简与存量卡片规范化（本人预览 + 亲自签名）**：本机运行目录已升级至 `v2.0.0`（若有多端同步，确认其余同步端也已升级至 `v2.0.0` 且记忆库干净无 `.DS_Store`/未跟踪/暂存残留），由本人在自己终端依次执行：① `ww compact-layout` 预览 → 核对后 `ww compact-layout --apply REVIEWED_HEAD` 迁移至 `global/`/`projects/<scope>/`/`_archive/` 并清理空壳旧目录；② `ww normalize-cards --export-plan <plan.json>` → 审阅编辑规划 → `ww normalize-cards --plan <plan.json>` 预览 → `ww normalize-cards --apply REVIEWED_HEAD --plan <plan.json> [--cascade-deps]` 完成存量卡片规范化，再按需用 `ww demote` / `ww supersede` 整理过期或重复卡（`Private/` 由本人按需自整理）；③ 按需为常驻桌面端/独立端显式开启 `ww grant-policy <tool> --project-select on` 与 `ww alert --notify` / `ww schedule --notify`。详见[维护手册](MAINTENANCE.md#整理旧目录)。 | 所有同步端升级至 `v2.0.0`、记忆库干净、本人确认预览并亲自签署。代码仓 HEAD 不能替代记忆库 HEAD |
+| 2 | **三主力宿主 `v2.0.0` / 协议 `1.5.0` 剩余实测补齐（Antigravity / DeepSeek Harness / Codex）**：① Antigravity 独立端新会话复验协议 `1.5.0`（含 `project_index`/`subjects`）、非项目目录单独复验（确认回退 `global` 零泄漏）以及自然任务下真实可写 `submit` 与自动漏提闭环；② Codex 待 `2026-12-27T05:31Z`（北京时间 13:31）额度恢复后，由本人补测协议 `1.5.0` 参数（`task`/`expect_stage`/`expected_scope`、`project_index`/`subjects`）与自然增量 `submit` 闭环；③ DeepSeek 专用 Web 运行档（`DSH-Whyweft.command`）配置登录/Key 后按需实测，并在本人开启 `--project-select on` 后复测白名单显式切项目闭环。（Claude Code 与 WorkBuddy 已退出本机日常验收范围；既有授权如需最小权限吊销由本人自行执行 `revoke-grant`。） | 独立新会话、Codex 额度重置（`2026-12-27T05:31Z`）、DSH Web 登录/Key 配置与本人显式开启 `--project-select on`；无真实增量不制造测试候选 |
+| 3 | **P1-1 授权 24h 临期自然窗口观察**：当前活跃授权 6 份、已过期 0、24h 临期 0；待真实授权自然进入 24 小时临期窗口时，核实开场 `grant_warning`、`ww alert` 计数与 `doctor --agents` 的 `expiring_24h_tools` 表现。 | 真实授权自然进入 24h 临期窗口（不人工篡改授权制造临期） |
+| 4 | **P1-3 Muse 独立审核对照与真机 R1 手机 OpenPGP 签署**：Muse 独立对照宿主报告和回执（批次 `partial` 必须逐项读 `results`，`held`、`sync_pending`、`stale_sync` 均不能报生效）。真机 R1 由本人完成手机 OpenPGP 签署和回传，仅用 `status` 复查，单项 `approved` 且 `effective=true` 才算生效。 | Muse 审核端或脱敏报告、真机、本人 OpenPGP 签署和同步通道。审核角色不自动拥有授权 |
 | 5 | **真实加密备份离线隔离验真**：按[备份验真流程](MAINTENANCE.md#加密备份与隔离恢复)由本人在隔离环境对真实加密备份运行 `ww verify-backup`，核实可解密、`git bundle verify` 与 `unbundle`+`fsckObjects` 通过且零明文残留。 | 本人控制的真实备份、恢复材料和独立环境。现有自动化只覆盖合成备份 |
-| 6 | **本地 `handoff` 推送跑云端 CI、`main` 合并 / 发版 / 本机运行目录升级与协议 `1.5.0` 同步**：① 批准将本地 `handoff`（`1218e65..HEAD` 6 笔提交）推送至 `origin/handoff` 触发三矩阵云端 CI；② 评估合入 `main`、发版与升级本机运行目录 `~/.local/share/whyweft/runtime`；③ 升级后运行 `ww upgrade-hosts --dry-run` 核对并同步五宿主受管协议块至 `1.5.0`，按需为常驻桌面端/独立端显式开启 `grant-policy --project-select on` 与 `ww alert --notify` / `ww schedule --notify`。 | 本人分别明确授权推送、合并、发版、运行目录升级与宿主开关调整 |
 
 ## 确认缺失的功能
 
@@ -105,11 +103,11 @@ Knolo 调研、优先级确认、五批实现、6 模块深度加固与独立盲
 ```text
 请在 Whyweft 主仓的固定分支 handoff 接续。第一件事是核对 Whyweft 钩子简报的 project_scope=whyweft。没有简报才调用本宿主工作区专属 MCP（如 whyweft-local_whyweft）或本宿主 MCP open({})。若 MCP 不可用，报告缺口并仅用本宿主已授权的 check 自检，通过后才用同一入口只读降级。global 不投递项目内容。
 
-先核对本地 HEAD、暂存区、工作区、handoff、origin/handoff、main、origin/main 及 v1.6.0，再用 git ls-remote 核对 GitHub 实际尖端，完整阅读 HANDOFF.md。遇到差异先查明来源，不重置、不覆盖。origin/handoff（1218e65）已通过云端 Run 51726859118 三矩阵 217/217 零跳过全绿；本地 handoff 在此基础上新增 6 笔待推送提交（de8bacb 实测归档 + Batch R1–R4 V2 架构重构 + 独立盲审 7 项 P1/P2 修复收口），本地 5 道门禁 289/289 零跳过全绿，协议升级至 1.5.0、SQLite Schema v3，尚未推送。
+先核对本地 HEAD、暂存区、工作区、handoff、origin/handoff、main、origin/main 及 v2.0.0，再用 git ls-remote 核对 GitHub 实际尖端，完整阅读 HANDOFF.md。遇到差异先查明来源，不重置、不覆盖。Whyweft v2.0.0 已正式发布并推送至 main / tag v2.0.0 / handoff（协议 1.5.0、SQLite Schema v3、本地 5 道门禁 22 模块 289/289 零跳过），本机运行目录 ~/.local/share/whyweft/runtime 已先备份再升级至 v2.0.0，local.whyweft.broker 已重启验真，各宿主受管协议块已刷新至 1.5.0（MCP 路径 0 漂移）。
 
-2026-12-25 至 2026-12-26 已真实证实：P1 跨端读取回执（本人终端 doctor --agents --proposal p_faec2fe0ef96116bd7cbe661323195b8 返回 matched=true, count=2，codex->antigravity 与 codex->deepseek-harness 均为 coverage=full；活跃授权 6、过期 0、24h 临期 0、4 宿主 MCP 均指向 ~/.local/share/whyweft/runtime 无漂移）、Antigravity 独立端主仓核心闭环（自然「你好」自发触发 + 工作区专属 whyweft-local_whyweft 命中 whyweft 且参数齐全）、DeepSeek 2/3 通道（项目只读 CLI 与 Desktop 原生 MCP 均通过）。本人已将本机日常验收宿主收窄为三主力：Antigravity / DeepSeek Harness / Codex（Claude Code 与 WorkBuddy 退出日常验收，代码兼容保留，既有授权按需由本人执行 revoke-grant）。
+2026-12-25 至 2026-12-26 已真实证实：P1 跨端读取回执（codex->antigravity 与 codex->deepseek-harness 均为 coverage=full）、Antigravity 独立端主仓核心闭环、DeepSeek 2/3 通道（项目只读 CLI 与 Desktop 原生 MCP）。本人已将本机日常验收宿主收窄为三主力：Antigravity / DeepSeek Harness / Codex（Claude Code 与 WorkBuddy 退出日常验收，代码兼容保留，既有授权按需由本人执行 revoke-grant）。
 
-优先推进待本人批准与剩余实测项：① 批准推送本地 handoff 跑云端三矩阵 CI，再评估合入 main、发版与升级本机运行目录并同步协议 1.5.0（按需开启 --project-select on 与 --notify）；② 全端升级后由本人在自己终端用 compact-layout 与 normalize-cards 预览并亲自签名迁移真实库；③ Antigravity 独立端非项目目录复验与自然任务可写 submit/自动漏提闭环；④ Codex 待 2026-12-27T05:31Z（北京时间 13:31）额度恢复后补测参数与自然增量 submit；⑤ DeepSeek 专用 Web 运行档（DSH-Whyweft.command）配置登录/Key 后按需实测；⑥ P1-1 授权 24h 临期自然窗口、P1-3 Muse 独立审核与真机 R1 手机 OpenPGP 签署、真实加密备份离线隔离验真。缺少真实证据就列出依赖，不为测试制造候选。
+优先推进剩余实测与本人终端迁移项：① 本人在自己终端确认记忆库干净后，依次执行 ww compact-layout（预览 -> --apply REVIEWED_HEAD）与 ww normalize-cards（--export-plan -> 审阅 -> --plan -> --apply REVIEWED_HEAD [--cascade-deps]）完成真实库 V2 迁移，并按需开启 --project-select on 与 --notify；② Antigravity 独立端新会话复验协议 1.5.0、非项目目录回退 global 与自然任务可写 submit/自动漏提闭环；③ Codex 待 2026-12-27T05:31Z（北京时间 13:31）额度恢复后补测协议 1.5.0 参数与自然增量 submit；④ DeepSeek 专用 Web 运行档（DSH-Whyweft.command）配置登录/Key 后按需实测及白名单显式切项目闭环；⑤ P1-1 授权 24h 临期自然窗口、P1-3 Muse 独立审核与真机 R1 手机 OpenPGP 签署、真实加密备份离线隔离验真。缺少真实证据就列出依赖，不为测试制造候选。
 
 保留个人文档、无关改动、受保护文件、真实训练数据和 16 项本机白名单忽略条目。坚持纯 Python 标准库、本地优先、分工具授权和本人签署。勿直读真实库、私人资料、凭证或签名配置。不要继承旧授权执行推送、合并、部署、改宿主、升级本机运行目录、迁移原件或发布。
 ```
