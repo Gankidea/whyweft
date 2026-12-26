@@ -7,7 +7,7 @@ import sqlite3
 import subprocess
 import sys
 
-from . import __version__, api, bridge, bundle, doctor, hosts, layout, maintenance, receipts, retrieval, store, vcs, weave
+from . import __version__, api, bridge, bundle, doctor, hosts, layout, maintenance, normalize, receipts, retrieval, store, vcs, weave
 from .common import artifact_loads, dump, locked, slug
 
 
@@ -42,13 +42,38 @@ def cli():
     undo.add_argument('commit')
     undo.add_argument('--apply', action='store_true')
     undo.set_defaults(handler=lambda h, a: store.undo(h, a.commit, a.apply))
+    dm = sub.add_parser('demote', help='Demote an active card or batch-demote expired/overdue active cards')
+    dm.add_argument('id', nargs='?', help='Card ID to demote (omit when using --expired)')
+    dm.add_argument('--reason', help='Reason for demotion (required for single-card demote)')
+    dm.add_argument('--preview', action='store_true', help='Read-only preview including downstream depends_on impact')
+    dm.add_argument('--expired', action='store_true', help='List or batch-demote expired/overdue active cards')
+    dm.add_argument('--grace-days', type=int, default=14, help='Grace days past valid_until/review_due (default 14)')
+    dm.add_argument('--apply', metavar='REVIEWED_HEAD', help='Owner only, sign --expired batch against reviewed main')
+    dm.set_defaults(handler=lambda h, a: store.demote(
+        h, a.id, reason=a.reason, preview=a.preview, expired=a.expired,
+        grace_days=a.grace_days, apply=a.apply))
+    sp = sub.add_parser('supersede', help='Preview or atomically supersede old cards with an active replacement card')
+    sp.add_argument('old_ids', nargs='+', help='One or more active card IDs to mark as superseded')
+    sp.add_argument('--by', required=True, dest='by_id', help='Active replacement card ID')
+    sp.add_argument('--reason', help='Optional reason for superseding')
+    sp.add_argument('--apply', metavar='REVIEWED_HEAD', help='Owner only, sign atomic supersede against reviewed main')
+    sp.set_defaults(handler=lambda h, a: store.supersede(
+        h, a.old_ids, a.by_id, reason=a.reason, apply=a.apply))
     for cmd in ('profile', 'hide-profile', 'create', 'edit', 'withdraw', 'restore', 'approve', 'reject', 'show'):
         a = sub.add_parser(cmd)
         a.add_argument('id')
         if cmd in ('create', 'edit', 'profile', 'approve'):
-            a.add_argument('--file', type=Path, required=cmd != 'approve')
+            a.add_argument('--file', type=Path, required=cmd == 'profile')
+        if cmd in ('create', 'edit'):
+            a.add_argument('--template', nargs='?', const='-',
+                           help='Emit a 3+1 skeleton draft template to stdout or an external path')
+        if cmd in ('create', 'approve'):
+            a.add_argument('--supersedes', nargs='+',
+                           help='Atomically mark one or more old active card IDs as superseded by this card')
+        if cmd == 'withdraw':
+            a.add_argument('--reason', help='Optional reason for logical withdrawal')
         if cmd == 'restore':
-            a.add_argument('commit')
+            a.add_argument('commit', nargs='?')
     batch = sub.add_parser('publish-import', help='Sign exactly the selected candidate IDs')
     batch.add_argument('batch')
     batch.add_argument('ids', nargs='+')
@@ -63,6 +88,7 @@ def cli():
     weave.commands(sub)
     bridge.commands(sub)
     maintenance.commands(sub)
+    normalize.commands(sub)
     receipts.commands(sub)
     doctor.commands(sub)
     return p
@@ -116,6 +142,13 @@ def run(h, a):
                                   scope=a.scope, show=a.show, explain=a.explain)
     if cmd == 'publish-import':
         return store.publish(h, a.batch, a.ids)
+    if cmd in ('create', 'edit'):
+        if a.template is not None and a.file is not None:
+            raise ValueError('Choose either --file or --template')
+        if a.template is not None:
+            return normalize.write_draft_template(h, cmd, a.id, a.template)
+        if a.file is None:
+            raise ValueError('Specify --file or --template')
     data = None
     if getattr(a, 'file', None):
         if a.file.resolve().is_relative_to(h):
@@ -125,10 +158,12 @@ def run(h, a):
             return store.apply_markdown(h, a.id, raw)
         data = raw.strip() if cmd == 'profile' else json.loads(raw)
     if cmd in ('approve', 'reject'):
-        return store.decide(h, a.id, cmd, data)
+        return store.decide(h, a.id, cmd, data, supersedes=getattr(a, 'supersedes', None))
     if cmd == 'restore':
         data = a.commit
-    return store.owner_change(h, cmd, a.id, data)
+    if cmd == 'withdraw':
+        data = a.reason
+    return store.owner_change(h, cmd, a.id, data, supersedes=getattr(a, 'supersedes', None))
 
 
 def main():

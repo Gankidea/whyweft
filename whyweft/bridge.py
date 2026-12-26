@@ -52,17 +52,28 @@ READ = ('open', 'search', 'read')
 WRITE = ('submit', 'mark', 'suggest')
 VERSIONS = ('2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05')
 FIELDS = {
-    'open': ('Open a project briefing and global_index. Pending items are not decisions. '
+    'open': ('Open a project briefing with project_index, subjects, global_index, and scope_source. '
+             'Pending items are not decisions. Optional project selects a whitelisted scope when enabled on the grant. '
              'After confirming a writable project, optionally pair task and expect_stage to track a planned submission.',
-             (), 'text symbol category global_only receipt task expect_stage'),
+             (), 'text symbol category global_only receipt task expect_stage project'),
     'search': ('Search project and shared records. Use a topic, not the display prefix. '
-               'Set global_only=true for approved shared records only.', (), 'text symbol category global_only receipt'),
-    'read': ('Read a specific version. Use next as the next character offset. Set evidence=true for approved dependencies.', ('id', 'revision'), 'offset receipt evidence'),
-    'mark': ('Confirm a useful citation once per task.', ('id', 'revision', 'task'), 'receipt_id'),
+               'Set global_only=true for approved shared records only. '
+               'Set index_only=true (with optional offset) for compact paginated listings when project_index is truncated. '
+               'Set include_demoted=true to include demoted/superseded history (never revoked). '
+               'Optional project selects a whitelisted scope when enabled on the grant.',
+               (), 'text symbol category global_only include_demoted index_only offset receipt project'),
+    'read': ('Read a specific version. Use next as the next character offset. Set evidence=true for approved dependencies. '
+             'Optional project selects a whitelisted scope when enabled on the grant.',
+             ('id', 'revision'), 'offset receipt evidence project'),
+    'mark': ('Confirm a useful citation once per task. Optional project selects a whitelisted scope when enabled on the grant.',
+             ('id', 'revision', 'task'), 'receipt_id project'),
     'submit': ('Propose a short redacted milestone. Never submit raw history or credentials. '
-               'For project work set expected_scope to the intended project. It cannot switch scope.',
+               'Prefer domain/topic subject (no scope prefix), object：conclusion title (no 【scope·group】 prefix), '
+               'and ## 结论 / ## 依据 / ## 适用边界 sections. '
+               'For project work set expected_scope to the intended project. '
+               'Optional project requires allow_explicit_project on the grant, whitelist match, and expected_scope == project (never global).',
                ('task', 'stage', 'title', 'body'),
-               'category subject tier tags sources depends_on derived_from event_key target base valid_until section expected_scope'),
+               'category subject tier tags sources depends_on derived_from event_key target base valid_until section expected_scope project'),
     'suggest': ('Send the owner a private identity suggestion only.', ('text',), ''),
 }
 
@@ -75,7 +86,7 @@ def _schema(name):
             props[key] = {'type': 'integer', 'minimum': 0 if key == 'offset' else 1}
         elif key in ('tags', 'sources', 'depends_on', 'derived_from'):
             props[key] = {'type': 'array', 'items': {'type': 'string'}}
-        elif key in ('global_only', 'receipt', 'evidence'):
+        elif key in ('global_only', 'include_demoted', 'index_only', 'receipt', 'evidence'):
             props[key] = {'type': 'boolean'}
         elif key in ('stage', 'expect_stage'):
             props[key]['enum'] = list(store.STAGES)
@@ -137,6 +148,7 @@ def _grant(home, args):
     rule = dict(tool=slug(args.tool), scope=slug(args.scope),
                 profile=[slug(i) for i in args.profile], write=args.write,
                 global_access=args.global_access,
+                allow_explicit_project=bool(getattr(args, 'allow_project_select', False)),
                 scopes=sorted({slug(s) for s in args.scopes} - {slug(args.scope)}),
                 expires=int(time.time()) + args.hours * 3600)
     credential = dict(id=gid, token=secret, socket=str(endpoint), write=args.write)
@@ -165,10 +177,13 @@ def _grant_policy(home, args):
         rule['global_access'] = args.global_access
     if args.scopes is not None:
         rule['scopes'] = sorted({slug(s) for s in args.scopes} - {rule['scope']})
+    if getattr(args, 'allow_explicit_project', None) is not None:
+        rule['allow_explicit_project'] = args.allow_explicit_project
     rule.setdefault('global_access', False)
+    rule.setdefault('allow_explicit_project', False)
     rule.setdefault('scopes', [])
     atomic(path, dump(rule))
-    return {k: rule[k] for k in ('tool', 'scope', 'scopes', 'global_access', 'write')}
+    return {k: rule[k] for k in ('tool', 'scope', 'scopes', 'global_access', 'allow_explicit_project', 'write')}
 
 
 def _project(home, args):
@@ -203,10 +218,21 @@ def _projects(home):
     return read(home / 'Workspace/projects.json', {})
 
 
-def _resolve_scope(home, rule, cwd):
-    """Bind the effective scope to the caller's directory. Global access is the
-    explicit fallback for unregistered directories; it never widens project reads."""
+def _resolve_scope(home, rule, cwd, explicit_project=None):
+    """Bind the effective scope to an explicitly authorized project or caller's directory.
+    Global access is the explicit fallback for unregistered directories; it never widens project reads."""
     allowed = {rule['scope'], *rule.get('scopes', [])}
+    if explicit_project is not None:
+        if not rule.get('allow_explicit_project'):
+            raise ValueError('Access denied')
+        try:
+            target = slug(explicit_project)
+        except ValueError:
+            raise ValueError('Access denied') from None
+        selectable = allowed | ({'global'} if rule.get('global_access') else set())
+        if target not in selectable:
+            raise ValueError('Access denied')
+        return target, 'explicit'
     if cwd:
         path = Path(cwd)
         if not path.is_absolute():
@@ -218,13 +244,13 @@ def _resolve_scope(home, rule, cwd):
         for directory, scope in _projects(home).items():
             if resolved == directory or resolved.startswith(directory + '/'):
                 if scope in allowed:
-                    return scope
+                    return scope, 'cwd'
                 # Registered but ungranted: keep project cards isolated, still
                 # inherit approved global memory when the credential allows it.
                 break
     if rule.get('global_access'):
-        return 'global'
-    return rule['scope']
+        return 'global', 'global_fallback'
+    return rule['scope'], 'default'
 
 
 def _authorize(home, gid, token, action, data, cwd, observed):
@@ -235,14 +261,16 @@ def _authorize(home, gid, token, action, data, cwd, observed):
     if time.time() >= rule['expires'] or action not in READ + (WRITE if rule['write'] else ()):
         raise ValueError('Access denied')
     _validate(action, data)
-    scope = _resolve_scope(home, rule, cwd)
+    explicit_project = data['project'] if 'project' in data else None
+    scope, scope_source = _resolve_scope(home, rule, cwd, explicit_project=explicit_project)
     observed['scope'] = scope
+    observed['scope_source'] = scope_source
     if action == 'open' and ('task' in data or 'expect_stage' in data):
         if (not rule['write'] or scope == 'global' or data.get('global_only')
                 or 'expect_stage' not in data or 'task' not in data):
             raise ValueError('Expected a writable project, task and milestone')
         slug(data['task'])
-    return rule, scope
+    return rule, scope, scope_source
 
 
 def _dispatch(home, req, rebuild_lock=None, *, observed=None):
@@ -255,20 +283,29 @@ def _dispatch(home, req, rebuild_lock=None, *, observed=None):
     data = req['data']
 
     def attempt(*, force=False):
-        rule, scope = _authorize(home, gid, token, action, data, cwd, observed)
+        rule, scope, scope_source = _authorize(home, gid, token, action, data, cwd, observed)
         payload = data
-        if action == 'submit' and 'expected_scope' in data:
+        if 'project' in payload:
+            if action == 'submit':
+                if (not rule.get('write') or 'expected_scope' not in payload
+                        or payload['expected_scope'] != scope or scope == 'global'):
+                    raise ValueError('Project scope mismatch')
+            payload = {k: v for k, v in payload.items() if k != 'project'}
+        if action == 'submit' and 'expected_scope' in payload:
             # Check under the same lock as routing. Keep the guard out of the event ID.
-            payload = data.copy()
+            if payload is data:
+                payload = data.copy()
             if payload.pop('expected_scope') != scope or scope == 'global':
                 raise ValueError('Project scope mismatch')
         if action == 'suggest' or (action == 'submit' and 'expected_scope' not in data):
-            return api.call(home, rule['tool'], scope, action, payload, rule['profile'])
+            return api.call(home, rule['tool'], scope, action, payload, rule['profile'],
+                            scope_source=scope_source)
         ctx = api.check_read_access(home)
         db = store.database(home, ctx=ctx) if force else store.database_if_ready(home, ctx=ctx, sync_queue=True)
         if db is not None:
             return api.call(home, rule['tool'], scope, action, payload, rule['profile'], db=db, ctx=ctx,
-                            grant_id=gid, expiring=rule['expires'] <= time.time() + 86400)
+                            grant_id=gid, expiring=rule['expires'] <= time.time() + 86400,
+                            scope_source=scope_source)
 
     with locked(home):
         ready = attempt()
@@ -332,7 +369,8 @@ def _handle_conn(home, conn, sem, rebuild_lock, active=None, active_lock=None):
                 result = {}
         if 'tool' in observed:
             activity.record(home, observed['tool'], observed.get('scope'),
-                            req['action'], req['data'], result.get('result'))
+                            req['action'], req['data'], result.get('result'),
+                            scope_source=observed.get('scope_source'))
     finally:
         if active is not None and active_lock is not None:
             with active_lock:
@@ -555,6 +593,9 @@ def _claude_brief(args):
     # Inject a bounded, read-only view. Omit profile, source references and draft bodies.
     brief = _request(args, 'open', {})
     view = {k: brief[k] for k in ('project_scope', 'global_index', 'global_index_truncated', 'conflicts')}
+    for extra in ('scope_source', 'subjects', 'subjects_truncated', 'project_index', 'project_index_truncated'):
+        if extra in brief:
+            view[extra] = brief[extra]
     if 'grant_warning' in brief:
         view['grant_warning'] = brief['grant_warning']
     view['approved'] = [{k: row[k] for k in ('scope', 'id', 'revision', 'title', 'summary')}
@@ -668,14 +709,20 @@ def commands(subparsers):
     p.add_argument('--socket', type=Path)
     p.add_argument('--global', dest='global_access', action='store_true',
                    help='Allow approved global memory from any directory')
+    p.add_argument('--allow-project-select', dest='allow_project_select', action='store_true',
+                   help='Allow explicit project switching within granted whitelist via project parameter')
     p.add_argument('--scopes', nargs='+', default=[], help='Additional granted project scopes')
     p.set_defaults(handler=_grant)
     p = subparsers.add_parser('grant-policy', help='Update scopes of an existing grant in place')
     p.add_argument('id')
     p.add_argument('--global', dest='global_access', choices=['on', 'off'])
+    p.add_argument('--project-select', dest='allow_explicit_project', choices=['on', 'off'],
+                   help='Enable or disable explicit whitelist project switching')
     p.add_argument('--scopes', nargs='+')
     p.set_defaults(handler=lambda h, a: _grant_policy(h, argparse.Namespace(
         id=a.id, global_access=None if a.global_access is None else a.global_access == 'on',
+        allow_explicit_project=(None if a.allow_explicit_project is None
+                                else a.allow_explicit_project == 'on'),
         scopes=a.scopes)))
     p = subparsers.add_parser('project', help='Bind project directories to scopes')
     p.add_argument('action', choices=['add', 'remove', 'list'])

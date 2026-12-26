@@ -27,25 +27,28 @@ _SHORT = re.compile(r"\b[a-z0-9_]{1,2}\b")
 _JSON_ENCODE = json.JSONEncoder(ensure_ascii=False, separators=(",", ":")).encode
 _BULK_BATCH = 500
 _BUSY_TIMEOUT_MS = 5000
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
+_HISTORICAL_STATUSES = frozenset({"demoted", "superseded", "archived"})
+_STATUS_WEIGHT = {"active": 1.0, "demoted": 0.35, "archived": 0.35, "superseded": 0.25}
+_STATUS_LABEL = {"demoted": "已降级", "superseded": "已被替代", "archived": "已归档"}
 _CARD_COLUMNS = frozenset({
-    "id", "scope", "pending", "rev", "category",
+    "id", "scope", "pending", "rev", "status", "category",
     "subject", "created", "conflict", "expires", "data",
 })
 _CARD_INDEXES = frozenset({"recent", "recent_category", "subjects"})
 _TABLES_SCHEMA = """
 CREATE TABLE cards (
   id TEXT PRIMARY KEY, scope TEXT, pending INTEGER, rev INTEGER,
-  category TEXT, subject TEXT, created TEXT, conflict INTEGER, expires TEXT, data TEXT
+  status TEXT, category TEXT, subject TEXT, created TEXT, conflict INTEGER, expires TEXT, data TEXT
 );
 CREATE VIRTUAL TABLE terms USING fts5(
   text, tokenize='trigram case_sensitive 1', content=''
 );
 """
 _INDEXES_SCHEMA = f"""
-CREATE INDEX recent ON cards(scope,pending,conflict DESC,created DESC,id,expires);
-CREATE INDEX recent_category ON cards(scope,pending,category,conflict DESC,created DESC,id,expires);
-CREATE INDEX subjects ON cards(scope,pending,subject,category,expires);
+CREATE INDEX recent ON cards(scope,pending,status,conflict DESC,created DESC,id,expires);
+CREATE INDEX recent_category ON cards(scope,pending,status,category,conflict DESC,created DESC,id,expires);
+CREATE INDEX subjects ON cards(scope,pending,status,subject,category,expires);
 PRAGMA user_version = {SCHEMA_VERSION};
 """
 _SCHEMA = _TABLES_SCHEMA + _INDEXES_SCHEMA
@@ -102,17 +105,16 @@ def _index_text(doc):
 def _prepare_row(doc):
     created = doc.get("created_at") or ""
     pending = bool(doc.get("pending"))
+    status = doc.get("status") or "active"
     deadlines = [x[:10] for x in (doc.get("review_due"), doc.get("valid_until")) if x]
     if pending:
         deadlines.append((_date(created) + timedelta(days=7)).isoformat() if created else "")
-    if doc.get("status", "active") != "active":
-        deadlines.append("")
     subject = _norm(doc.get("subject", ""))
     title = _norm(doc["title"]) + "\n" + subject
     tags = _norm(" ".join(doc.get("tags", ())))
     body = _norm(doc["body"])
     card_row = (
-        doc["id"], doc["scope"], pending, doc["revision"], doc.get("category") or "",
+        doc["id"], doc["scope"], pending, doc["revision"], status, doc.get("category") or "",
         subject, doc.get("recorded_at", created),
         bool(doc.get("conflict")), min(deadlines, default="9999-12-31"),
         _JSON_ENCODE(doc),
@@ -124,8 +126,8 @@ def _prepare_row(doc):
 def _insert(conn, doc):
     card_row, term_text = _prepare_row(doc)
     cursor = conn.execute(
-        "INSERT INTO cards (id,scope,pending,rev,category,subject,created,conflict,expires,data) "
-        "VALUES (?,?,?,?,?,?,?,?,?,?)", card_row)
+        "INSERT INTO cards (id,scope,pending,rev,status,category,subject,created,conflict,expires,data) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?)", card_row)
     conn.execute("INSERT INTO terms(rowid,text) VALUES (?,?)",
                  (cursor.lastrowid, term_text))
 
@@ -172,8 +174,8 @@ def _build_bulk(path: Path, docs):
                 term_batch.append((rowid, term_text))
                 if len(card_batch) >= _BULK_BATCH:
                     conn.executemany(
-                        "INSERT INTO cards (rowid,id,scope,pending,rev,category,subject,"
-                        "created,conflict,expires,data) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                        "INSERT INTO cards (rowid,id,scope,pending,rev,status,category,subject,"
+                        "created,conflict,expires,data) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                         card_batch,
                     )
                     conn.executemany("INSERT INTO terms(rowid,text) VALUES (?,?)", term_batch)
@@ -181,8 +183,8 @@ def _build_bulk(path: Path, docs):
                     term_batch.clear()
             if card_batch:
                 conn.executemany(
-                    "INSERT INTO cards (rowid,id,scope,pending,rev,category,subject,"
-                    "created,conflict,expires,data) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    "INSERT INTO cards (rowid,id,scope,pending,rev,status,category,subject,"
+                    "created,conflict,expires,data) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                     card_batch,
                 )
                 conn.executemany("INSERT INTO terms(rowid,text) VALUES (?,?)", term_batch)
@@ -383,8 +385,8 @@ def _valid(conn, doc, day, memo, refs=None, stats=None):
                 if stats is not None:
                     stats["dep_lookups"] = stats.get("dep_lookups", 0) + 1
                 row = conn.execute("""
-                    SELECT data FROM cards WHERE id=? AND rev=? AND pending=0 AND category!='01'
-                    AND scope IN (?, 'global') AND expires>?
+                    SELECT data FROM cards WHERE id=? AND rev=? AND pending=0 AND status='active'
+                    AND category!='01' AND scope IN (?, 'global') AND expires>?
                 """, (parent, version, node["scope"], day)).fetchone()
                 parent_doc = json.loads(row[0]) if row else None
                 if refs is not None:
@@ -402,7 +404,7 @@ def _usage_path(db):
 def _evidence(doc, refs):
     """Project the validated dependency closure without additional lookups."""
     blocked = dict(status="blocked", references=[], covered=0, required=None)
-    if doc.get("pending") or len(refs) > 1024:
+    if doc.get("pending") or doc.get("status", "active") != "active" or len(refs) > 1024:
         return blocked
     parents = {p["id"]: p for p in refs.values()}
     if len(parents) > 256 or sum(len(p.get("depends_on", ())) for p in [doc, *parents.values()]) > 1024:
@@ -424,16 +426,28 @@ def get(db, scope, id, revision, *, today=None, conn=None, include_evidence=Fals
     day = _day(today).isoformat()
     def _lookup(c):
         row = c.execute("""
-            SELECT data FROM cards WHERE id=? AND rev=? AND expires>? AND category!='01'
+            SELECT status, expires, pending, data FROM cards WHERE id=? AND rev=? AND category!='01'
               AND (scope=? OR (pending=0 AND scope='global'))
-        """, (id, revision, day, scope)).fetchone()
-        if row:
-            doc = json.loads(row[0])
+        """, (id, revision, scope)).fetchone()
+        if not row:
+            return None
+        status, expires, is_pending, raw = row
+        if status in ("revoked", "missing"):
+            return None
+        doc = json.loads(raw)
+        if status == "active":
+            if not expires or expires <= day:
+                return None
             refs = {}
             if _valid(c, doc, day, {} if validity is None else validity, refs):
                 if include_evidence:
                     doc["evidence"] = _evidence(doc, refs)
                 return doc
+            return None
+        if not is_pending and status in _HISTORICAL_STATUSES:
+            if include_evidence:
+                doc["evidence"] = _evidence(doc, {})
+            return doc
         return None
     if conn is not None:
         return _lookup(conn)
@@ -447,7 +461,7 @@ def mark(db, scope, id, revision, task, today=None, *, receipt_digest=None):
     if not task or not task.strip():
         return False
     doc = get(db, scope, id, revision, today=day)
-    if not doc or doc.get("pending"):
+    if not doc or doc.get("pending") or doc.get("status", "active") != "active":
         return False
     with closing(_connect(_usage_path(db))) as conn, conn:
         _usage_path(db).chmod(0o600)
@@ -490,9 +504,11 @@ def _quoted(s):
     return '"' + s.replace('"', '""') + '"'
 
 
-def _candidates(conn, scopes, pending, day, units, subject, bound, exact, category, stats=None):
+def _candidates(conn, scopes, pending, day, units, subject, bound, exact, category,
+                *, include_demoted=False, stats=None):
     memo: dict[str, bool] = {}
     refs: dict[tuple[str, str, str], dict | None] = {}
+    allow_historical = bool(include_demoted and not pending)
 
     def visible(rows):
         for (data,) in rows:
@@ -503,13 +519,26 @@ def _candidates(conn, scopes, pending, day, units, subject, bound, exact, catego
                 fields = (doc["title"], doc.get("subject", ""), *doc.get("tags", []), doc["body"])
                 if not exact.search("\n".join(fields)):
                     continue
-            if _valid(conn, doc, day, memo, refs, stats):
+            status = doc.get("status", "active")
+            if status == "active":
+                if _valid(conn, doc, day, memo, refs, stats):
+                    yield doc["id"], doc
+                elif stats is not None:
+                    stats["invalid_skipped"] = stats.get("invalid_skipped", 0) + 1
+            elif allow_historical and status in _HISTORICAL_STATUSES:
                 yield doc["id"], doc
             elif stats is not None:
                 stats["invalid_skipped"] = stats.get("invalid_skipped", 0) + 1
 
     # Limit each ordered stream after dependency checks so stale hits cost no slots.
-    base = "cards.scope=? AND cards.pending=? AND cards.expires>?"
+    if allow_historical:
+        base = ("cards.scope=? AND cards.pending=? AND "
+                "((cards.status='active' AND cards.expires>?) OR "
+                "cards.status IN ('demoted','superseded','archived'))")
+        order_clause = "CASE WHEN cards.status='active' THEN 0 ELSE 1 END,conflict DESC,created DESC,id"
+    else:
+        base = "cards.scope=? AND cards.pending=? AND cards.status='active' AND cards.expires>?"
+        order_clause = "conflict DESC,created DESC,id"
     categories = GROUPS.get(category, (category,)) if category else ()
     if categories:
         base += " AND cards.category IN (" + ",".join("?" for _ in categories) + ")"
@@ -517,7 +546,7 @@ def _candidates(conn, scopes, pending, day, units, subject, bound, exact, catego
         params = (scope, pending, day, *categories)
         if not units:
             rows = conn.execute(
-                f"SELECT data FROM cards WHERE {base} ORDER BY conflict DESC,created DESC,id", params)
+                f"SELECT data FROM cards WHERE {base} ORDER BY {order_clause}", params)
             yield from islice(visible(rows), bound)
             continue
         rows = conn.execute(f"SELECT data FROM cards WHERE {base} AND subject=?", (*params, subject))
@@ -534,10 +563,42 @@ def _candidates(conn, scopes, pending, day, units, subject, bound, exact, catego
             yield from islice(visible(rows), bound)
 
 
-def query(db, scope, text, *, limit=5, pending=False, today=None, symbol=None, category=None, briefing=False, stats=None, conn=None):
+def scope_active(db, scope, *, today=None, limit=None, conn=None):
+    """Return active, dependency-valid cards for a single scope in recency order."""
+    day = _day(today).isoformat()
+    if limit is not None and not 1 <= limit <= 500:
+        raise ValueError("limit must be between 1 and 500")
+
+    def _run_read(c):
+        memo: dict[str, bool] = {}
+        refs: dict[tuple[str, str, str], dict | None] = {}
+        rows = c.execute(
+            "SELECT data FROM cards WHERE scope=? AND pending=0 AND status='active' AND category!='01' AND expires>? "
+            "ORDER BY conflict DESC, created DESC, id",
+            (scope, day),
+        )
+        items = []
+        for (data,) in rows:
+            doc = json.loads(data)
+            if _valid(c, doc, day, memo, refs):
+                items.append(doc)
+                if limit is not None and len(items) >= limit:
+                    break
+        return items
+
+    if conn is not None:
+        return _run_read(conn)
+    with closing(_open_for_read(db)) as c:
+        return _run_read(c)
+
+
+def query(db, scope, text, *, limit=5, pending=False, today=None, symbol=None, category=None,
+          briefing=False, include_demoted=False, stats=None, conn=None):
     """Return bounded candidates with authority checked before scoring."""
-    if not 1 <= limit <= 100:
-        raise ValueError("limit must be between 1 and 100")
+    if not 1 <= limit <= 500:
+        raise ValueError("limit must be between 1 and 500")
+    if pending and include_demoted:
+        raise ValueError("include_demoted is only valid when pending=False")
     if len(text) > 512 or (symbol is not None and not 0 < len(symbol) <= 128):
         raise ValueError("query or symbol length out of range")
     if stats is not None:
@@ -554,15 +615,19 @@ def query(db, scope, text, *, limit=5, pending=False, today=None, symbol=None, c
 
     def _run_read(c):
         nonlocal fallback, units
-        bound = max(80, limit*2) if units or len(scopes) > 1 else limit
-        candidates = dict(_candidates(c, scopes, pending, day, units, subject, bound, exact, category, stats))
+        bound = max(80, limit*2) if units or len(scopes) > 1 or include_demoted else limit
+        candidates = dict(_candidates(
+            c, scopes, pending, day, units, subject, bound, exact, category,
+            include_demoted=include_demoted, stats=stats))
         # A single unsegmented Chinese phrase may span separate words in a title.
         # Only retry failed full phrases. Keep all SQL and dependency checks in force.
         if (not candidates and not symbol and 4 <= len(subject) <= 24
                 and re.fullmatch(_HAN + "+", subject)):
             fallback = True
             units = list(dict.fromkeys(subject[i:i+2] for i in range(len(subject)-1)))
-            candidates = dict(_candidates(c, scopes, pending, day, units, subject, bound, None, category, stats))
+            candidates = dict(_candidates(
+                c, scopes, pending, day, units, subject, bound, None, category,
+                include_demoted=include_demoted, stats=stats))
         uses = _counts(c, db, now, list(candidates)) if candidates else {}
         return candidates, uses
 
@@ -586,24 +651,31 @@ def query(db, scope, text, *, limit=5, pending=False, today=None, symbol=None, c
             covered = set(offsets) | {i+1 for i in offsets}
             if hits < 2 or len(covered) < max(4, (len(subject)+1)//2):
                 continue
+        status = doc.get("status", "active")
         verified = doc.get("verified_at") or doc.get("created_at")
         age = max(0, (now - _date(verified)).days) if verified else 99999
         similarity = sum(weights) / (3 * len(units)) if units else 0
         freshness = 2 ** (-age / _HALF_LIFE[doc["tier"]])
         used = min(uses.get(key, 0), 5) / 5
-        score = .60 * similarity + .25 * freshness + .15 * used
+        score = (.60 * similarity + .25 * freshness + .15 * used) * _STATUS_WEIGHT.get(status, 1.0)
         doc["score"] = round(score, 6)
-        order: tuple[int, int, float, str] | tuple[int, tuple[int, ...], str]
+        inactive = 0 if status == "active" else 1
+        order: tuple[int, int, int, float, str] | tuple[int, int, tuple[int, ...], str]
         if units:
             match = subject == _norm(doc.get("subject", ""))
             doc["reason"] = f"命中 {hits}/{len(units)}，距核验或记录 {age} 天，近期引用 {uses.get(key, 0)} 次"
             if fallback:
                 doc["reason"] = "中文分词匹配，" + doc["reason"]
-            order = (-match, -hits, -score, key)
+            if status in _STATUS_LABEL:
+                doc["reason"] = _STATUS_LABEL[status] + "，" + doc["reason"]
+            order = (inactive, -match, -hits, -score, key)
         else:
-            doc["reason"] = "未决冲突" if doc.get("conflict") else "最近记录"
+            if status in _STATUS_LABEL:
+                doc["reason"] = _STATUS_LABEL[status]
+            else:
+                doc["reason"] = "未决冲突" if doc.get("conflict") else "最近记录"
             recorded = doc.get("recorded_at", doc["created_at"])
-            order = (-bool(doc.get("conflict")), tuple(-ord(ch) for ch in recorded), key)
+            order = (inactive, -bool(doc.get("conflict")), tuple(-ord(ch) for ch in recorded), key)
         ranked.append((order, doc))
     ranked.sort(key=lambda p: p[0])
     if briefing and not units and not pending and scope != "global":

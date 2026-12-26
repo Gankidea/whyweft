@@ -109,6 +109,44 @@ class ActivityTests(unittest.TestCase):
         self.assertEqual(self.report()['agents']['codex']['outstanding'], activity.LIMIT)
         self.assertEqual(self.file.stat().st_mode & 0o077, 0)
 
+    def test_serial_closed_tasks_do_not_evict_early_open_expectations(self):
+        for i in range(5):
+            self.record('open', dict(task=f'early-{i}', expect_stage='delivery'), {}, at=10 + i)
+        for i in range(activity.LIMIT + 22):
+            t = 100 + i * 2
+            self.record('open', dict(task=f'closed-{i}', expect_stage='test'), {}, at=t)
+            self.record('submit', dict(task=f'closed-{i}', stage='test'), dict(id=self.pid), at=t + 1)
+        row = self.report(1000)['agents']['codex']
+        self.assertEqual((row['outstanding'], row['overdue']), (5, 5))
+
+    def test_burst_fresh_tasks_do_not_evict_overdue_expectations(self):
+        for i in range(5):
+            self.record('open', dict(task=f'early-{i}', expect_stage='delivery'), {}, at=10 + i)
+        for i in range(activity.LIMIT + 2):
+            tool = 'claude' if i % 2 else 'codex'
+            self.record('open', dict(task=f'burst-{i}', expect_stage='test'), {}, at=1000 + i, tool=tool)
+        peak = self.report(1200)['agents']
+        self.assertEqual(sum(row['outstanding'] for row in peak.values()), activity.LIMIT)
+        self.assertEqual(peak['codex']['overdue'], 5)
+        for i in range(activity.LIMIT + 2):
+            tool = 'claude' if i % 2 else 'codex'
+            self.record('submit', dict(task=f'burst-{i}', stage='test'), dict(id=self.pid),
+                        at=1300 + i, tool=tool)
+        after = self.report(1500)['agents']
+        self.assertEqual((after['codex']['outstanding'], after['codex']['overdue']), (5, 5))
+        self.assertEqual(after['claude']['outstanding'], 0)
+
+    def test_overdue_reserve_prevents_zombie_starvation_of_fresh_tasks(self):
+        for i in range(activity.LIMIT):
+            self.record('open', dict(task=f'zombie-{i}', expect_stage='test'), {}, at=10 + i)
+        self.record('open', dict(task='fresh-now', expect_stage='delivery'), {}, at=2000)
+        row = self.report(2000)['agents']['codex']
+        self.assertEqual(row['outstanding'], activity.LIMIT)
+        self.assertEqual(row['overdue'], activity.LIMIT - 1)
+        self.record('submit', dict(task='fresh-now', stage='delivery'), dict(id=self.pid), at=2001)
+        after = self.report(2001)['agents']['codex']
+        self.assertEqual((after['outstanding'], after['overdue']), (activity.LIMIT - 1, activity.LIMIT - 1))
+
     def test_grant_warnings_and_no_raw_details(self):
         grants = self.workspace / 'grants'
         grants.mkdir(mode=0o700)
@@ -120,3 +158,60 @@ class ActivityTests(unittest.TestCase):
         self.assertNotIn('sensitive', dump(result))
         self.assertNotIn('hidden', dump(result))
         self.assertTrue(any('24' in tip for tip in result['suggestions']))
+
+    def test_malformed_timestamps_self_delivery_unknown_fields_and_proposal_filter(self):
+        # 1. Valid cross-agent delivery vs unmatched proposal filter metadata.
+        item = dict(status='未核实', tool='claude', id=self.pid, body='secret-body', revision=1, next=None)
+        self.record('read', {}, item, tool='codex', at=100)
+        matched = self.report(at=200, proposal=self.pid)
+        self.assertEqual(matched['status'], 'ok')
+        self.assertEqual(matched['proposal_filter']['matched'], True)
+        self.assertEqual(matched['proposal_filter']['count'], 1)
+        unmatched = self.report(at=200, proposal='p_' + 'b' * 32)
+        self.assertEqual(unmatched['deliveries'], [])
+        self.assertEqual(unmatched['proposal_filter']['matched'], False)
+        self.assertEqual(unmatched['proposal_filter']['count'], 0)
+        self.assertIn('未找到', unmatched['proposal_filter']['detail'])
+        self.assertNotIn('secret-body', dump(matched))
+
+        # 2. Tampered cache with self-delivery (sender == reader), bad revision, and negative timestamp is filtered.
+        raw = json.loads(self.file.read_text())
+        raw['deliveries']['self_read'] = {
+            'proposal': raw['deliveries'][next(iter(raw['deliveries']))]['proposal'],
+            'revision': 1, 'sender': 'codex', 'reader': 'codex', 'at': 150, 'coverage': 'full',
+        }
+        raw['deliveries']['bad_rev'] = {
+            'proposal': raw['deliveries'][next(iter(raw['deliveries']))]['proposal'],
+            'revision': 0, 'sender': 'claude', 'reader': 'codex', 'at': 160, 'coverage': 'full',
+        }
+        raw['deliveries']['bool_ts'] = {
+            'proposal': raw['deliveries'][next(iter(raw['deliveries']))]['proposal'],
+            'revision': 1, 'sender': 'claude', 'reader': 'codex', 'at': True, 'coverage': 'full',
+        }
+        raw['agents']['unknown_tool'] = {'last_open': 123, 'extra': 'ignored'}
+        self.file.write_text(dump(raw))
+        sanitized = self.report(at=200, proposal=self.pid)
+        self.assertEqual(sanitized['status'], 'ok')
+        self.assertEqual(len(sanitized['deliveries']), 1)
+        self.assertEqual(sanitized['deliveries'][0]['sender'], 'claude')
+        self.assertEqual(sanitized['deliveries'][0]['reader'], 'codex')
+        self.assertNotIn('unknown_tool', sanitized['agents'])
+
+        # 3. Unknown-only agents without real activity report empty instead of ok.
+        self.file.write_text(dump({'agents': {'mystery': {'last_open': 10}}, 'expected': {}, 'deliveries': {}}))
+        self.assertEqual(self.report(at=200)['status'], 'empty')
+
+        # 4. Bool/negative/string expected timestamp or truncated JSON reports invalid cleanly.
+        for bad_payload in (
+            dump({'agents': {}, 'expected': {'k': {'tool': 'codex', 'at': True}}, 'deliveries': {}}),
+            dump({'agents': {}, 'expected': {'k': {'tool': 'codex', 'at': -1}}, 'deliveries': {}}),
+            dump({'agents': {}, 'expected': {'k': {'tool': 'codex', 'at': '2026-01-01'}}, 'deliveries': {}}),
+            '{"agents": {"codex": {"last_open":',
+            '',
+        ):
+            self.file.write_text(bad_payload)
+            bad_rep = self.report(at=200, proposal=self.pid)
+            self.assertEqual(bad_rep['status'], 'invalid')
+            self.assertEqual(bad_rep['deliveries'], [])
+            self.assertFalse(bad_rep['proposal_filter']['matched'])
+            self.assertIn('损坏', bad_rep['proposal_filter']['detail'])

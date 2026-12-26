@@ -6,16 +6,29 @@
 
 ## 整理旧目录
 
-1. 在本人终端运行 `ww library`，打开 `记忆/原件迁移预览.md`。普通正式卡片按五组展示，文件名为 `日期_范围_标题__ID.md`。标题显示范围和分组，正文分为摘要、正文、依据、适用边界。摘要摘自原文开头，失效依赖或到期卡片列入待复核。待审、已撤回、缺失来源和身份卡不进入阅读区。旧库首次执行前后均可使用原分类编号。
+1. 在本人终端运行 `ww library`，打开唯一只读阅读入口 `记忆/README.md`（同步兼容刷新 `记忆/原件迁移预览.md`）。阅读区按 V2 作用域分层结构 `记忆/global/<五组>/` 与 `记忆/projects/<scope>/<五组>/` 1:1 镜像正式活跃卡片，文件名为 `日期_subject__ID.md`，无卡的分组不建空目录。正文分为摘要、正文、依据、适用边界；摘要优先取 `## 结论` 段，失效依赖或到期卡片列入待复核。待审、降级、替代、撤回、缺失来源和身份卡不进入阅读区。旧库首次执行前后均可继续使用原分类编号。
 2. 阅读区只保存在本机。启用后日结会刷新，定时同步成功后按分支变化或 UTC 日期刷新。手改受管文件或放入链接会阻止覆盖。遇到 `library` 报错时，先把自写内容另存到库外，检查阅读副本，再重新生成。检索以实时接口为准。
-3. 确认所有同步设备都已更新 Whyweft 并支持 `compact-layout`。旧版路径校验会拒绝新目录。先同步，在本人终端执行 `ww compact-layout`，核对 `head`、`moves`、`folders` 和导航变更。仅预览不会签署。若 Git 提示有未提交改动，先核对差异，Finder 缓存也会触发保护。
-4. 核对阅读预览的逐条路径后，本人在签名环境执行 `ww compact-layout --apply REVIEWED_HEAD`，将占位符替换为核对过的完整提交号。程序在原主线后追加一次本人签名提交，原件内容、卡片 ID、版本和签名历史保持不变。仅移除迁移后无其他文件的默认索引，保留定制内容。更换设备或主线推进后重新核对。
+3. 确认所有同步设备都已更新 Whyweft 并支持 V2 路径（`Brain/global/`、`Brain/projects/<scope>/` 及 `_archive/`）。旧版路径校验会拒绝新目录。先同步，在本人终端执行 `ww compact-layout`，核对 `head`、逐条迁移明细 `plan`（含 `id`、`status`、`from_rel`、`to_rel`）、待清理默认索引/空目录以及保留自定义文件告警 `preserved_custom_files`。仅预览不会签署。若 Git 提示有未提交改动，先核对差异，Finder 缓存也会触发保护。
+4. 核对预览的逐条路径后，本人在签名环境执行 `ww compact-layout --apply REVIEWED_HEAD`，将占位符替换为核对过的完整提交号。程序在原主线后追加一次本人签名提交：活跃卡迁移至 `global/` 或 `projects/<scope>/` 五组目录，非活跃卡（`demoted`/`superseded`/`revoked`/`archived`）归入对应 `_archive/`，原件内容、卡片 ID、版本和签名历史保持不变，并自动清理空壳旧目录。更换设备或主线推进后重新核对。
 5. 签署后运行 `ww sync`、`ww library` 和 `ww daily`，其他设备同步后按相同 ID 和版本抽读。使用 `restore` 恢复单条历史会产生新版本。目录迁移不属于可用 `undo` 撤回的卡片批次。
+
+## 卡片规范化与四态生命周期
+
+- **离线批量规范化（`ww normalize-cards`）**：
+  - `ww normalize-cards --export-plan /tmp/norm-plan.json [--scope <scope>]` 严格只读扫描并导出库外整理草案，可自动识别旧单行结构卡并拆分为 3+1 骨架（`## 结论`/`## 依据`/`## 适用边界`）。
+  - `ww normalize-cards --plan /tmp/norm-plan.json` 只读预检逐卡 diff、同范围 `subject` 唯一性及受影响的 `depends_on` 下游卡（支持 `--cascade-deps` 同批联动更新）。
+  - 本人审阅后在签名环境执行 `ww normalize-cards --plan /tmp/norm-plan.json --apply REVIEWED_HEAD` 一次性原子签名提交。
+- **四态正式生命周期（`active` / `demoted` / `superseded` / `revoked`）**：
+  - `ww demote <id> --reason "<原因>"`（可加 `--preview` 检查下游依赖）将过时或低频活跃卡降级；`ww demote --expired [--grace-days 14] [--apply REVIEWED_HEAD]` 预览或批量降级到期卡。
+  - `ww supersede <old_id...> --by <new_id> [--reason "..."] [--apply REVIEWED_HEAD]` 预览或单提交原子写入双向替代指针（`superseded_by` / `supersedes_cards`）。
+  - `ww withdraw <id> [--reason "..."]` 执行日常逻辑删除（落盘 `revoked`，检索与 `read` 均严格不可见）；`ww restore <id> [<commit>]` 省略 `<commit>` 时便捷恢复当前降级/替代/撤回卡的最近活跃版本。
+- **极端泄露只读排查（`ww audit-purge`）**：
+  - 日常删除一律使用 `ww withdraw`。仅当误将密钥或隐私提交进 `Brain/` 时，由本人在终端运行严格只读的 `ww audit-purge <card_id_or_keyword>` 定位 `Brain/`、审核记录、Git 提交、`agent/*` 分支及本机 `Workspace/`/`Backups/` 影响面，并按报告中的离线手工步骤由本人处理，绝不由 Agent 执行。
 
 ## 对账与调度
 
 - `ww daily` 立即重算本机日结。打开 `00_收件箱/YYYY-MM-DD_日结.md`，用 `ww review --show` 查看对应提案，确认后单独审核；遇到隔离或冲突提案时可用 `ww review --explain`（可配合 `--show`）查看阻塞目标版本、失效依赖与下一步处理建议。开放的首次导入批次会列出本机候选数量。报告只列当前状态、工具、阶段、来源数、ID 等，不复制原始对话或改动主线。
-- `ww tick` 执行一次同步。指定**一台**设备运行 `ww tick --leader`。每到北京时间 23:30 后的第一次检查会执行日结。首次启动或睡眠数天后，合并未处理小结并按实际运行日期出一份报告，不补造历史日记。当天重复运行 `daily` 会更新同一份报告，覆盖迟到事件。写完报告才推进检查点，写入中断可重试。
+- `ww tick` 执行一次同步（可加 `--notify` 在同步后触发一次本机纯计数提醒检测）。指定**一台**设备运行 `ww tick --leader`。每到北京时间 23:30 后的第一次检查会执行日结。首次启动或睡眠数天后，合并未处理小结并按实际运行日期出一份报告，不补造历史日记。当天重复运行 `daily` 会更新同一份报告，覆盖迟到事件。写完报告才推进检查点，写入中断可重试。
 - 近期有用任务达到三次、跨两天且给出来源时，日报提示先核实独立证据再升级。只有设备唯一且本机存在使用历史、每天连续观察到某版本近 30 天使用次数为零时，才在中期 14 天、长期 60 天后建议降一级；观察中断重新计时。多设备覆盖未知时保留强制复核，禁用低频降级。过期、依赖失效、隔离、冲突和积压七天的提案优先列出。未审批不会自动改写记忆。
 - `ww schedule --leader` 在 Workspace 生成 [macOS launchd](https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/BPSystemStartup/Chapters/CreatingLaunchdJobs.html) plist。其他设备省略 `--leader`。运行时需保持当前 Python 和源码路径有效。plist 在加载时启动并每 300 秒检查一次，系统睡眠或未登录时不保证准点。它不含本人签名密钥。生成命令不会注册或启动系统服务。
 
@@ -97,6 +110,14 @@ ww verify-bundle orders.json --expected "$DIGEST"
 导出核对当前已签主线、选定版本、依赖和相关审批证据。使用普通文件和真实目录，选择文件与输出都放在库外。输出要求文件系统支持硬链接，权限为 0600，目标已存在时拒绝覆盖。选择文件和知识包分别限制在 64 KiB。
 
 正文、附件和来源不会随包传递。`summary` 是本人专门撰写的可选摘要，最多 240 个 UTF-8 字节。它未作为原卡正文签署。分享前请人工复核范围名、ID 和摘要，敏感信息过滤无法保证匿名。验证无需记忆库或签名权限。只确认文件内部一致时，`self_consistent` 为 true，`matched` 为空。通过独立可信渠道取得导出时的摘要并传入 `--expected`，匹配后 `matched` 才为 true。摘要不符则命令失败。离线检查无法确定作者、原文真实性或后续撤回状态，也不会挂载、导入或执行包内内容。
+
+## 本机轻量主动提醒
+
+运行 `ww alert [--notify] [--cooldown-hours 4]` 可执行严格只读检测，仅聚合四项纯整数计数（`grants_expiring_24h`、`milestones_overdue`、`pending_conflicts`、`cards_due_review`），绝不读取或拼接任何卡片标题、正文、路径或凭证 ID：
+
+- 四项全为 0 时静默返回 `{"alert": false, "notified": false, "counts": {...}}`；
+- 存在非零项时将脱敏计数指纹落盘至 `Workspace/alert-state.json`，相同指纹在冷却窗口内（默认 4 小时）自动抑制重复提醒；指纹变化或超过冷却窗口后重新触发；
+- 仅当显式传入 `--notify` 且运行在 macOS 时，通过 `/usr/bin/osascript` 参数化 `argv` 传参发送纯计数中文提醒，亦可搭配 `ww tick --notify` 或 `ww schedule --notify` 按需启用。
 
 ## 本机记忆目录
 

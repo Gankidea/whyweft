@@ -87,3 +87,20 @@ class EvidenceTests(unittest.TestCase):
         chain = [card(str(i), depends_on=[f"{i+1}@1"]) for i in range(257)]
         result = self.collect(*chain, card("257"))
         self.assertEqual(result, dict(status="blocked", references=[], covered=0, required=None))
+
+    def test_same_subject_and_pending_conflicts_require_explicit_depends_on(self):
+        root = card("main", subject="payment/dedup", body="按订单号去重")
+        sibling = card("qual", subject="payment/dedup", body="限定条件：仅限单次付款")
+        pending_rev = card("p_rev", subject="payment/dedup", pending=True, conflict=True,
+                           target="main", base=1, tool="codex", body="分批付款改按事件 ID 去重")
+        pending_sub = card("p_sub", subject="payment/dedup", pending=True, conflict=True,
+                           tool="claude", body="同主题冲突提案")
+        self.insert(root, sibling, pending_rev, pending_sub)
+        approved = search.get(None, "alpha", "main", 1, today=TODAY, conn=self.conn, include_evidence=True)
+        self.assertEqual(approved["evidence"], dict(status="complete", references=[], covered=0, required=0))
+        pending_doc = search.get(None, "alpha", "p_rev", 1, today=TODAY, conn=self.conn, include_evidence=True)
+        self.assertEqual(pending_doc["evidence"], dict(status="blocked", references=[], covered=0, required=None))
+        approved_hits = [d["id"] for d in search.query(None, "alpha", "payment/dedup", limit=10, today=TODAY, conn=self.conn)]
+        pending_hits = [d["id"] for d in search.query(None, "alpha", "payment/dedup", limit=10, pending=True, today=TODAY, conn=self.conn)]
+        self.assertEqual(set(approved_hits), {"main", "qual"})
+        self.assertEqual(set(pending_hits), {"p_rev", "p_sub"})

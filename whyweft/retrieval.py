@@ -46,7 +46,7 @@ def attach(result, action, data, scope, head, watermark, day, grant_id):
         receipt['offset'] = int(data.get('offset', 0))
         rows = [result] if result['status'] == '已审核' and result['body'] else []
     else:
-        rows = result['approved']
+        rows = [row for row in result['approved'] if row.get('status', '已审核') == '已审核']
     refs = frozenset((row['id'], row['revision']) for row in rows)
     if grant_id and refs:
         receipt['id'] = secrets.token_hex(16)
@@ -54,10 +54,17 @@ def attach(result, action, data, scope, head, watermark, day, grant_id):
     result['receipt'] = receipt
     if action == 'open':
         while len(dump(result).encode()) > 6144:
-            if not result['global_index']:
+            if result.get('project_index'):
+                result['project_index'].pop()
+                result['project_index_truncated'] = True
+            elif result.get('subjects'):
+                result['subjects'].pop()
+                result['subjects_truncated'] = True
+            elif result.get('global_index'):
+                result['global_index'].pop()
+                result['global_index_truncated'] = True
+            else:
                 raise ValueError('Receipt exceeds briefing budget')
-            result['global_index'].pop()
-            result['global_index_truncated'] = True
     receipt['digest'] = _digest(result, receipt)
     if 'id' in receipt:
         with _lock:

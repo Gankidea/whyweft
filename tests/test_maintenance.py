@@ -167,31 +167,34 @@ class TestMaintenance(unittest.TestCase):
         head = vcs.head(self.h)
         root = self.h / '记忆'
         self.assertEqual(self.call('library')['cards'], 1)
-        self.assertEqual([p.name for p in root.iterdir() if p.is_dir()], ['04_知识'])
-        page, = (root / '04_知识').glob('*__sample.md')
+        self.assertEqual([p.name for p in root.iterdir() if p.is_dir()], ['projects'])
+        page, = (root / 'projects/demo/04_知识').glob('*__sample.md')
         text = page.read_text()
         self.assertIn('# 【demo·知识】回调 / 核验', text)
         self.assertEqual([s for s in text.splitlines() if s.startswith('## ')],
                          ['## 摘要', '## 正文', '## 依据', '## 适用边界'])
         self.assertIn('    ## 旧标题', text)
         self.assertIn('用例 A', text)
+        readme = (root / 'README.md').read_text()
         plan = (root / '原件迁移预览.md').read_text()
+        self.assertIn(page.name, readme)
         self.assertIn(page.name, plan)
         self.assertIn(head, plan)
         for forbidden in ('private profile', 'pending', 'unreviewed'):
-            self.assertNotIn(forbidden, text + plan)
+            self.assertNotIn(forbidden, text + readme + plan)
         self.assertEqual(self.call('library')['written'], 0)
         self.assertEqual(vcs.head(self.h), head)
         vcs.verify(self.h)
         store.owner_change(self.h, 'edit', 'sample', dict(category='03', title='决策'))
         self.call('tick')
         self.assertFalse(page.exists())
-        page, = (root / '01_决策').glob('*__sample.md')
+        page, = (root / 'projects/demo/01_决策').glob('*__sample.md')
         self.assertIn('sample@2', page.read_text())
         store.owner_change(self.h, 'withdraw', 'sample')
         self.call('daily')
         self.assertFalse(page.exists())
         self.assertFalse(page.parent.exists())
+        self.assertFalse((root / 'projects').exists())
 
     def test_library_checks_access_and_preserves_previous_links_on_publish_failure(self):
         store.owner_change(self.h, 'create', 'memo', dict(scope='demo', category='05', title='OLD', body='原稿'))
@@ -201,7 +204,7 @@ class TestMaintenance(unittest.TestCase):
                 self.call('library')
         self.assertFalse(root.exists())
         self.call('library')
-        old, = root.glob('*/*__memo.md')
+        old, = root.rglob('*__memo.md')
         store.owner_change(self.h, 'edit', 'memo', dict(title='NEW'))
         with patch('whyweft.library.atomic', side_effect=OSError('no space')):
             with self.assertRaises(OSError):
@@ -215,7 +218,7 @@ class TestMaintenance(unittest.TestCase):
         from whyweft import library
         store.owner_change(self.h, 'create', 'old', dict(scope='demo', category='21', title='旧', body='旧文'))
         self.call('library')
-        page, = (self.h / '记忆').glob('*/*__old.md')
+        page, = (self.h / '记忆').rglob('*__old.md')
         store.owner_change(self.h, 'withdraw', 'old')
         unlink = Path.unlink
         def fail_once(path, **kwargs):
@@ -233,7 +236,7 @@ class TestMaintenance(unittest.TestCase):
                            dict(scope='global', category='05', title='手记', body='初稿'))
         self.call('library')
         root = self.h / '记忆'
-        page, = root.glob('*/*__note.md')
+        page, = root.rglob('*__note.md')
         page.write_text(page.read_text() + 'owner note')
         with self.assertRaises(ValueError):
             self.call('library')
@@ -251,7 +254,7 @@ class TestMaintenance(unittest.TestCase):
         self.assertEqual(self.call('library')['cards'], 2)
         store.owner_change(self.h, 'edit', 'parent', dict(valid_until='2001-01-01'))
         self.assertEqual(self.call('library')['review'], 2)
-        for page in (self.h / '记忆').glob('*/*__*.md'):
+        for page in (self.h / '记忆').rglob('*__*.md'):
             self.assertIn('待复核', page.read_text())
 
     def test_guarded_revision_inherits_unspecified_metadata_and_retry(self):
@@ -503,3 +506,57 @@ class TestMaintenance(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'outside the vault'):
                 self.call('verify-backup', encrypted, '--key', vault_key)
             self.assertEqual(list(verify_tmp.iterdir()), [])
+
+    def test_verify_backup_empty_truncated_pack_and_symlink_guards(self):
+        cert, key = self.root / 'v_cert.crt', self.root / 'v_key.key'
+        subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+                        '-subj', '/CN=verify-edge', '-keyout', key, '-out', cert],
+                       check=True, stderr=subprocess.DEVNULL)
+        # 1. Symlinked recipient cert is rejected by backup.
+        cert_link = self.root / 'cert_link.crt'
+        cert_link.symlink_to(cert)
+        with self.assertRaisesRegex(ValueError, 'symbolic link'):
+            self.call('backup', cert_link)
+
+        # Create a real encrypted backup and also a raw Git bundle to craft corrupted/truncated pack payloads.
+        backup_res = self.call('backup', cert)
+        encrypted = self.h / 'Backups' / backup_res['backup']
+        raw_bundle = self.root / 'raw.bundle'
+        subprocess.run(['git', '-C', str(self.h / 'Brain'), 'bundle', 'create', '-q', str(raw_bundle), 'refs/heads/main'],
+                       check=True)
+        raw_bytes = raw_bundle.read_bytes()
+
+        verify_tmp = self.root / 'verify_edge_tmp'
+        verify_tmp.mkdir(mode=0o700)
+        with patch.dict(os.environ, TMPDIR=str(verify_tmp)):
+            # 2. Empty 0-byte encrypted backup fails immediately with clear message and zero leftover.
+            empty_cms = self.root / 'empty.bundle.cms'
+            empty_cms.write_bytes(b'')
+            with self.assertRaisesRegex(ValueError, 'empty'):
+                self.call('verify-backup', empty_cms, '--key', key)
+            self.assertEqual(list(verify_tmp.iterdir()), [])
+
+            # 3. Symlinked bundle (both valid target and dangling) is rejected cleanly.
+            bundle_link = self.root / 'bundle_link.cms'
+            bundle_link.symlink_to(encrypted)
+            with self.assertRaisesRegex(ValueError, 'symbolic link'):
+                self.call('verify-backup', bundle_link, '--key', key)
+            dangling_link = self.root / 'dangling_bundle.cms'
+            dangling_link.symlink_to(self.root / 'does_not_exist.cms')
+            with self.assertRaisesRegex(ValueError, 'symbolic link'):
+                self.call('verify-backup', dangling_link, '--key', key)
+            self.assertEqual(list(verify_tmp.iterdir()), [])
+
+            # 4. Valid CMS wrapping a Git bundle with corrupted pack checksum or truncated pack
+            #    (which `git bundle verify` alone accepts) must be rejected by `git bundle unbundle`.
+            corrupt_checksum = self.root / 'corrupt_checksum.bundle'
+            corrupt_checksum.write_bytes(raw_bytes[:-10] + b'\x00' * 10)
+            truncated_pack = self.root / 'truncated_pack.bundle'
+            truncated_pack.write_bytes(raw_bytes[:len(raw_bytes) // 2])
+            for label, payload in (('checksum', corrupt_checksum), ('truncated', truncated_pack)):
+                cms_out = self.root / f'{label}.bundle.cms'
+                subprocess.run(['openssl', 'cms', '-encrypt', '-binary', '-outform', 'DER',
+                                '-aes-256-gcm', '-in', payload, '-out', cms_out, cert], check=True)
+                with self.assertRaisesRegex(ValueError, 'git bundle (?:verify|unbundle) exited'):
+                    self.call('verify-backup', cms_out, '--key', key)
+                self.assertEqual(list(verify_tmp.iterdir()), [])

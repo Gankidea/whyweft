@@ -11,7 +11,7 @@ import unicodedata
 from pathlib import Path
 
 from .common import artifact_digest, atomic, dump, read, read_cache, safe, slug
-from .layout import CARD_ROOTS, ensure_private_dir, local
+from .layout import CARD_ROOTS, ensure_private_dir, local, valid_brain_path
 
 TRUST = '99_系统/设备授权/devices.json'
 ROOTS = set('AGENTS.md CLAUDE.md GEMINI.md README.md agent.md'.split())
@@ -163,8 +163,7 @@ def _verify_sig(h, oid, public):
 
 def _valid_path(path):
     parts = path.split('/')
-    if (path not in ROOTS and path != TRUST and not
-            (len(parts) > 1 and parts[0] in CARD_ROOTS and path.endswith('.md'))):
+    if path not in ROOTS and path != TRUST and not valid_brain_path(parts):
         raise ValueError('Unexpected Brain path')
     if any(not part or part.startswith('.') or '\\' in part for part in parts):
         raise ValueError('Unsafe Brain path')

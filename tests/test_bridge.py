@@ -246,6 +246,7 @@ class BridgeConcurrencyTest(unittest.TestCase):
         self.listener.bind(str(self.sock))
         self.sock.chmod(0o600)
         self.listener.listen()
+        self.stop_event = threading.Event()
         self.addCleanup(self._stop_server)
         self.server_thread = threading.Thread(
             target=self._run_server, daemon=True)
@@ -253,11 +254,13 @@ class BridgeConcurrencyTest(unittest.TestCase):
 
     def _run_server(self):
         try:
-            bridge._serve_loop(self.home, self.listener)
+            bridge._serve_loop(self.home, self.listener, stop_event=self.stop_event, drain_timeout=3.0)
         except OSError:
             pass
 
     def _stop_server(self):
+        self.stop_event.set()
+        self.server_thread.join(timeout=5.0)
         try:
             self.listener.close()
         finally:
@@ -666,12 +669,13 @@ class BridgeConcurrencyTest(unittest.TestCase):
         self.addCleanup(s1.close)
         s1.bind(str(owned))
         id1 = (owned.lstat().st_dev, owned.lstat().st_ino)
-        s1.close()
+        # Keep s1 open while replacing the path so ext4 cannot immediately reuse its inode.
         owned.unlink()
         s2 = socket.socket(socket.AF_UNIX)
         self.addCleanup(s2.close)
         s2.bind(str(owned))
         id2 = (owned.lstat().st_dev, owned.lstat().st_ino)
+        s1.close()
         self.assertNotEqual(id1, id2)
         bridge._unlink_owned_socket(owned, id1)
         self.assertTrue(owned.is_socket())

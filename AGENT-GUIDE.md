@@ -63,10 +63,10 @@ python3 -m whyweft client --credential "$RUN/workbuddy/demo.key" search '{"text"
 
 ### 统一检索和命名
 
-1. 先核对 `open` 的项目范围和冲突。简报仅含少量条目。按任务关键词 `search`，必要时用 `category` 缩小范围。没有命中时先去掉分组，查共享结论时用 `global_only`。
-2. 对关键依据按 `id` 和整数 `revision` 调用 `read`，按需从 `next` 继续。核对范围、审核状态和适用条件，实际引用后才 `mark`。待审进展单列。
-3. 同一主题沿用 `subject`，如 `orders/payment-dedup`。更新已审核结论时先核对原版本，再指定 `target` 和 `base`。标题写对象和结论，如「分批付款按支付事件去重」。系统显示为「【demo·决策】分批付款按支付事件去重」。不要手写前缀，检索使用标题正文或分组字段。
-4. 正文写依据、结论和适用边界。确认决策用 `decision` 和 `03`，测试完成用 `test` 和 `21`，阶段交付用 `delivery` 和 `40`。同一事件重试保持 `task`、`stage` 和 `event_key` 一致。不同事件使用不同的事件标识。
+1. 先核对 `open` 的 `project_scope`、`scope_source`、冲突计数，以及项目全景字段 `subjects` 与 `project_index`（项目范围且非 `global_only` 时返回，整体仍严格控制在 6 KiB 以内）。若 `project_index_truncated` 为真，可用 `search({"index_only":true,"offset":0})` 在 4 KiB 预算内按页拉取紧凑清单 `{id, revision, group, subject, title, status}`；常规检索按任务关键词 `search`，必要时用 `category` 缩小范围，查共享结论用 `global_only: true`，追溯已降级或已被替代的历史结论用 `include_demoted: true`（已撤回记录永远不可见）。
+2. 对关键依据按 `id` 和整数 `revision` 调用 `read`，按需从 `next` 继续。核对范围、审核状态（`已审核` / `已降级` / `已被替代` / `未核实`）和适用条件，实际引用后才 `mark`（仅活跃已审核卡可计分）。待审进展单列。
+3. 同一主题沿用 `subject`，优先采用两段小写 ASCII `domain/topic`（不含 `scope` 前缀，如 `orders/payment-dedup`）。更新已审核结论时先核对原版本，再指定 `target` 和 `base`。标题采用「对象：结论」范式，如「分批付款：按支付事件去重」；系统展示时自动添加「【demo·决策】」前缀，切勿手写前缀。
+4. 正文优先按 3+1 极简骨架组织（`## 结论`、`## 依据`、`## 适用边界`，可选 `## 关联与演进`），`open`/`search` 摘要会优先提取 `## 结论` 段。入队若不符合建议规范，系统会附加非阻断 `warnings` 提示自纠。确认决策用 `decision` 和 `03`，测试完成用 `test` 和 `21`，阶段交付用 `delivery` 和 `40`。同一事件重试保持 `task`、`stage` 和 `event_key` 一致。不同事件使用不同的事件标识。
 5. 仅记录将影响后续判断的新决定、可复用的测试结论和可接续的交付。闲聊、例行通过、重复状态、没有新证据的进度直接省略。系统只拦截部分常见空话，仍需人工审核。
 6. 带 `expected_scope` 的提交会检查当前可见的同范围主题。已有结论时先从 `read` 取得 `subject`，用原 ID 作 `target`、原版本作 `base`，说明变化、依据和适用条件。省略的分类、期限、标签、来源和依赖默认沿用，改分类要重新选子类。提供新来源列表时列全仍有效的来源。失效版本交本人核验。旧入口保留离线兼容，缺少同主题检查。
 
@@ -190,6 +190,19 @@ ww grant-policy "$GRANT_ID" --global on
 ```
 
 要恢复单项目使用，先撤下其他目录的入口，再执行 `ww grant-policy "$GRANT_ID" --global off`。移除登记用 `ww project remove demo "$PROJECT_DIR"`。调整授权不会刷新有效期或写权限。
+
+### 白名单内显式切项目（常驻宿主适用）
+
+对于常驻工作目录固定不在项目内的宿主全局 MCP，默认仍按 `cwd` 回退 `global`。仅当本人在受信任凭证上显式开启 `--allow-project-select`（或在已有授权上执行 `ww grant-policy "$GRANT_ID" --project-select on`）后，客户端才可在 `open`/`search`/`read`/`mark`/`submit` 中传入可选 `project` 参数切换到该凭证白名单内的项目（`open` 返回 `scope_source: "explicit"`，并记入本地脱敏活动审计）：
+
+```sh
+ww grant antigravity demo --scopes demo2 --global --allow-project-select --write \
+  --socket "$RUN/w.sock" --credential "$RUN/antigravity/whyweft.key"
+ww grant-policy "$GRANT_ID" --project-select on   # 或 off 关闭
+```
+
+- 未开启开关或 `project` 不在凭证白名单内时，代理一律拒绝且错误文案绝不泄露白名单内容。
+- 当 `submit` 传入 `project` 时，强制要求凭证可写、同时传入 `expected_scope` 且 `expected_scope == project`，并禁止 `project == "global"`；`project` 与 `expected_scope` 仅用于路由与防误投校验，不会污染事件幂等键。
 
 ## 逐条核对审核结果
 

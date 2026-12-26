@@ -1,6 +1,8 @@
 """Refresh host instructions and supported JSON registrations, with backups and drift checks."""
 from datetime import datetime
 import json
+import os
+import re
 import shutil
 import tomllib
 from pathlib import Path
@@ -30,7 +32,7 @@ def managed_block(tool: str) -> str:
     return f"""{START}
 ## Whyweft 长期记忆（系统托管 v{layout.PROTOCOL_VERSION}，勿手改）
 每个新会话首条消息（含问候）回答前调用 whyweft MCP 的 open({{}})。已有「Whyweft 记忆简报」则跳过。
-遵循服务端 instructions，核对简报 project_scope。global 仅用已审核通用结论，禁止向 global 投递项目内容。
+遵循服务端 instructions，核对简报 project_scope、project_index 与 subjects（授权开启白名单切项目时可传 project，写操作须 expected_scope==project）。global 仅用已审核通用结论，禁止向 global 投递项目内容。
 {layout.MEMORY_RULES}
 仅有明确里程碑、已确认当前 MCP 命中目标项目、可写且支持相应参数时，才用 open 附 task 和 expect_stage（decision/test/delivery）登记预期。
 完成后复核上述条件，用 submit 提交脱敏摘要，沿用同一 task，stage 取原 expect_stage，expected_scope 填目标项目。核对 queued 或 duplicate 为 true。skipped 时说明原因并停止，其他失败报告缺口。
@@ -62,8 +64,15 @@ def _render_instruction(old: str, block: str) -> str:
 
 def _read_text_checked(path: Path) -> str:
     if path.is_symlink():
-        raise ValueError("Unexpected symlink")
-    return path.read_text(encoding="utf-8") if path.exists() else ""
+        raise ValueError("Invalid host instruction symlink")
+    if path.exists() and not path.is_file():
+        raise ValueError("Invalid host instruction file")
+    if not path.exists():
+        return ""
+    try:
+        return path.read_text(encoding="utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError("Invalid host instruction encoding") from exc
 
 
 def _apply_instruction(path: Path, block: str, backup: Path, *, simulated=None) -> bool:
@@ -78,15 +87,32 @@ def _apply_instruction(path: Path, block: str, backup: Path, *, simulated=None) 
     return True
 
 
+def _has_whyweft_mcp_args(args: object) -> bool:
+    if not isinstance(args, list) or not all(isinstance(x, str) for x in args):
+        return False
+    for idx in range(len(args) - 2):
+        if args[idx] == "-m" and args[idx + 1] == "whyweft" and args[idx + 2] == "mcp":
+            return True
+    return False
+
+
 def _extract_credential(args: object) -> str | None:
     if not isinstance(args, list):
         return None
-    for idx, item in enumerate(args):
-        if item == "--credential" and idx + 1 < len(args) and isinstance(args[idx + 1], str):
-            return args[idx + 1]
+    found: list[str] = []
+    idx = 0
+    while idx < len(args):
+        item = args[idx]
+        if item == "--credential":
+            if idx + 1 >= len(args) or not isinstance(args[idx + 1], str):
+                return None
+            found.append(args[idx + 1])
+            idx += 2
+            continue
         if isinstance(item, str) and item.startswith("--credential="):
-            return item.split("=", 1)[1]
-    return None
+            found.append(item.split("=", 1)[1])
+        idx += 1
+    return found[0] if len(found) == 1 else None
 
 
 def _mcp_drift(entry: dict, expected: dict) -> dict[str, dict[str, object]]:
@@ -98,7 +124,10 @@ def _mcp_drift(entry: dict, expected: dict) -> dict[str, dict[str, object]]:
     actual_py = env.get("PYTHONPATH") if isinstance(env, dict) else None
     if actual_py != expected["env"]["PYTHONPATH"]:
         drift["PYTHONPATH"] = {"actual": actual_py, "expected": expected["env"]["PYTHONPATH"]}
-    actual_cred = _extract_credential(entry.get("args"))
+    actual_args = entry.get("args")
+    if not _has_whyweft_mcp_args(actual_args):
+        drift["args"] = {"actual": actual_args, "expected": expected["args"]}
+    actual_cred = _extract_credential(actual_args)
     expected_cred = _extract_credential(expected["args"])
     if actual_cred != expected_cred:
         drift["credential"] = {"actual": actual_cred, "expected": expected_cred}
@@ -158,8 +187,10 @@ def _inspect_manual_mcp(tool: str) -> tuple[dict[str, object], dict[str, dict[st
         return {"mode": "manual", "path": None, "status": "manual-check-required"}, {}
     if path.is_symlink():
         return {"mode": "manual", "path": str(path), "status": "invalid-config", "detail": "symlink"}, {}
-    if not path.is_file():
+    if not path.exists():
         return {"mode": "manual", "path": str(path), "status": "missing-config"}, {}
+    if not path.is_file():
+        return {"mode": "manual", "path": str(path), "status": "invalid-config", "detail": "not-a-file"}, {}
     try:
         data = tomllib.loads(path.read_text(encoding="utf-8"))
     except (tomllib.TOMLDecodeError, UnicodeDecodeError, OSError):
@@ -181,8 +212,73 @@ def _inspect_manual_mcp(tool: str) -> tuple[dict[str, object], dict[str, dict[st
     return {"mode": "manual", "path": str(path), "status": "ok"}, {}
 
 
+def _inspect_claude_hook() -> dict[str, object]:
+    path = HOME / ".claude/settings.json"
+    if path.is_symlink():
+        return {"path": str(path), "status": "invalid-config", "detail": "symlink"}
+    if not path.exists():
+        return {"path": str(path), "status": "missing-config"}
+    if not path.is_file():
+        return {"path": str(path), "status": "invalid-config", "detail": "not-a-file"}
+    try:
+        data = read(path)
+    except (ValueError, OSError, UnicodeDecodeError, RecursionError):
+        return {"path": str(path), "status": "invalid-config"}
+    if not isinstance(data, dict):
+        return {"path": str(path), "status": "invalid-config"}
+    hooks = data.get("hooks")
+    if hooks is None:
+        return {"path": str(path), "status": "missing-hook"}
+    if not isinstance(hooks, dict):
+        return {"path": str(path), "status": "invalid-config"}
+    entries = hooks.get("UserPromptSubmit")
+    if entries is None:
+        return {"path": str(path), "status": "missing-hook"}
+    if not isinstance(entries, list):
+        return {"path": str(path), "status": "invalid-config"}
+    serialized = json.dumps(entries, ensure_ascii=False)
+    if "whyweft" in serialized:
+        return {"path": str(path), "status": "ok"}
+    return {"path": str(path), "status": "missing-hook"}
+
+
+_DSH_PYPATH = re.compile(r'PYTHONPATH=(?:"([^"]+)"|\'([^\']+)\'|([^\s]+))')
+
+
+def _inspect_dsh_cli() -> dict[str, object]:
+    path = RUN / "deepseek-harness" / "whyweft"
+    if path.is_symlink():
+        return {"path": str(path), "status": "invalid-cli", "detail": "symlink"}
+    if not path.exists():
+        return {"path": str(path), "status": "missing-cli"}
+    if not path.is_file():
+        return {"path": str(path), "status": "invalid-cli", "detail": "not-a-file"}
+    if not os.access(path, os.X_OK):
+        return {"path": str(path), "status": "not-executable"}
+    try:
+        with path.open("rb") as fh:
+            raw = fh.read(16384).decode("utf-8", errors="ignore")
+    except OSError:
+        return {"path": str(path), "status": "invalid-cli", "detail": "unreadable"}
+    expected_py = bridge.mcp_server(RUN / "deepseek-harness" / "whyweft.key")["env"]["PYTHONPATH"]
+    match = _DSH_PYPATH.search(raw)
+    if match:
+        actual_py = next((g for g in match.groups() if g), "")
+        if actual_py and not actual_py.startswith("$") and actual_py != expected_py:
+            return {
+                "path": str(path),
+                "status": "drift",
+                "drift": {"PYTHONPATH": {"actual": actual_py, "expected": expected_py}},
+            }
+    return {"path": str(path), "status": "ok"}
+
+
 def wiring() -> dict[str, tuple[Path | None, Path | None]]:
-    users = [d for d in HOME.glob(".workbuddy/user-*-personal") if d.is_dir()]
+    wb_dir = HOME / ".workbuddy"
+    if wb_dir.is_symlink():
+        users = []
+    else:
+        users = [d for d in HOME.glob(".workbuddy/user-*-personal") if not d.is_symlink() and d.is_dir()]
     memory = users[0] / "MEMORY.md" if len(users) == 1 else None
     return {
         "codex": (HOME / ".codex/AGENTS.md", None),
@@ -192,6 +288,24 @@ def wiring() -> dict[str, tuple[Path | None, Path | None]]:
         "deepseek-harness": (HOME / ".dsh/AGENTS.md", None),
         "workbuddy": (memory, HOME / ".workbuddy/mcp.json"),
     }
+
+
+def _check_host_paths_safe(tool: str, instr: Path | None, mcp: Path | None) -> None:
+    if tool == "workbuddy" and (HOME / ".workbuddy").is_symlink():
+        raise ValueError("Unexpected symlink")
+    if instr is not None:
+        if instr.parent.is_symlink() or instr.is_symlink():
+            raise ValueError("Invalid host instruction symlink")
+        if instr.exists() and not instr.is_file():
+            raise ValueError("Invalid host instruction file")
+    if mcp is not None:
+        if mcp.parent.is_symlink() or mcp.is_symlink():
+            raise ValueError(f"Invalid {tool} MCP configuration")
+        if mcp.exists() and not mcp.is_file():
+            raise ValueError(f"Invalid {tool} MCP configuration")
+    cred = RUN / tool / "whyweft.key"
+    if cred.parent.is_symlink() or cred.is_symlink() or (cred.exists() and not cred.is_file()):
+        raise ValueError(f"Invalid {tool} credential")
 
 
 def upgrade_hosts(home, tools=None, dry_run: bool = False, refresh_mcp: bool = False):
@@ -213,6 +327,7 @@ def upgrade_hosts(home, tools=None, dry_run: bool = False, refresh_mcp: bool = F
             diagnostics[tool] = {"status": "unknown-host"}
             continue
         instr, mcp = table[tool]
+        _check_host_paths_safe(tool, instr, mcp)
         manual_path = _manual_mcp_path(tool) if mcp is None else None
         changed: list[str] = []
         skip_reason: str | None = None
@@ -248,6 +363,8 @@ def upgrade_hosts(home, tools=None, dry_run: bool = False, refresh_mcp: bool = F
             mcp_update = None
             mcp_diag, tool_drift = _inspect_manual_mcp(tool)
 
+        before_instr = simulated[instr] if dry_run and instr in simulated else _read_text_checked(instr)
+        has_legacy_markers = any(marker in before_instr for marker in LEGACY_MARKERS)
         instr_changed = _apply_instruction(instr, managed_block(tool), backup / tool,
                                            simulated=simulated if dry_run else None)
         if instr_changed:
@@ -260,6 +377,11 @@ def upgrade_hosts(home, tools=None, dry_run: bool = False, refresh_mcp: bool = F
                 _write(mcp, mcp_update, backup / tool)
             changed.append("mcp")
 
+        hook_diag = _inspect_claude_hook() if tool == "claude" else None
+        cli_diag = _inspect_dsh_cli() if tool == "deepseek-harness" else None
+        if cli_diag is not None and cli_diag.get("status") == "drift" and isinstance(cli_diag.get("drift"), dict):
+            tool_drift = {**tool_drift, **cli_diag["drift"]}
+
         if tool_drift:
             drift_report[tool] = tool_drift
 
@@ -268,23 +390,34 @@ def upgrade_hosts(home, tools=None, dry_run: bool = False, refresh_mcp: bool = F
             "path": str(instr),
             "status": ("would-update" if dry_run else "updated") if instr_changed else "unchanged",
         }
+        if has_legacy_markers:
+            instr_diag["legacy_markers"] = True
         if peers:
             instr_diag["shared_with"] = peers
 
-        if changed:
+        if (mcp_diag.get("status") in ("invalid-config", "invalid-entry")
+                or (hook_diag is not None and hook_diag.get("status") == "invalid-config")
+                or (cli_diag is not None and cli_diag.get("status") in ("invalid-cli", "not-executable"))):
+            host_status = "invalid-config"
+        elif changed:
             host_status = "would-change" if dry_run else "changed"
-        elif tool_drift:
+        elif tool_drift or (cli_diag is not None and cli_diag.get("status") == "drift"):
             host_status = "drift"
         elif mcp is None:
             host_status = "manual-mcp"
         else:
             host_status = "ok"
 
-        diagnostics[tool] = {
+        entry_diag: dict[str, object] = {
             "status": host_status,
             "instruction": instr_diag,
             "mcp": mcp_diag,
         }
+        if hook_diag is not None:
+            entry_diag["hook"] = hook_diag
+        if cli_diag is not None:
+            entry_diag["cli"] = cli_diag
+        diagnostics[tool] = entry_diag
         report[tool] = changed or "unchanged"
 
     return {

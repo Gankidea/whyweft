@@ -10,9 +10,12 @@ from pathlib import Path
 from unicodedata import normalize
 import json
 
-from . import search, vcs, weave
+from . import normalize as card_norm, search, vcs, weave
 from .common import atomic, safe, dump, locked, read, read_cache, slug, fsync_dir
-from .layout import CARD_ROOTS, CATS, GROUP_BY_CODE, GROUP_MARKER, TOPICS, group_path, matches_category
+from .layout import (
+    CARD_ROOTS, CATS, GROUP_BY_CODE, GROUP_MARKER, LAYOUT_V2_MARKER, TOPICS,
+    ensure_private_sub, group_path, prune_empty_brain_dirs, v16_group_path, validate_card_path,
+)
 
 PERIOD = {'short': 7, 'medium': 45, 'long': 180}
 STAGE_CATEGORY = {'decision': '03', 'test': '21', 'delivery': '40'}
@@ -20,6 +23,8 @@ STAGES = tuple(STAGE_CATEGORY)
 REVIEWS = '99_系统/审核记录'
 EDITABLE = {'title', 'body', 'category', 'tier', 'subject', 'tags', 'depends_on',
             'sources', 'valid_until', 'section'}
+VALID_STATUSES = frozenset({'active', 'demoted', 'superseded', 'archived', 'revoked', 'missing'})
+_LIFECYCLE_FIELDS = ('demoted_at', 'demote_reason', 'superseded_by', 'revoked_at', 'revoke_reason')
 _FIELD_KEY = re.compile(r'[a-z_]+')
 _DEP_REF = re.compile(r'[a-zA-Z0-9_-]{1,80}@[1-9][0-9]*')
 _TITLE_SAFE = re.compile(r'[^\w-]+')
@@ -81,19 +86,42 @@ def check(doc, identity=False):
                 slug(value)
             if key == 'depends_on' and not _DEP_REF.fullmatch(value):
                 raise ValueError('Dependency requires id@revision')
-    for key in ('valid_until', 'created_at', 'review_due', 'verified_at'):
+    for key in ('valid_until', 'created_at', 'review_due', 'verified_at', 'demoted_at', 'revoked_at'):
         if doc.get(key):
             date.fromisoformat(doc[key])
+    if 'status' in doc and doc['status'] not in VALID_STATUSES:
+        raise ValueError('Invalid status')
+    for key in ('demote_reason', 'revoke_reason'):
+        if doc.get(key) is not None:
+            val = safe(doc[key])
+            if not isinstance(val, str) or not val.strip() or len(val.encode()) > 240 or '\n' in val:
+                raise ValueError('Invalid ' + key)
+    if doc.get('superseded_by') is not None:
+        val = doc['superseded_by']
+        if not isinstance(val, str) or not _DEP_REF.fullmatch(val):
+            raise ValueError('superseded_by requires id@revision')
+    if 'supersedes_cards' in doc:
+        entries = doc['supersedes_cards']
+        if not isinstance(entries, list) or len(entries) > 200:
+            raise ValueError('Invalid supersedes_cards')
+        for value in entries:
+            if not isinstance(value, str) or not _DEP_REF.fullmatch(value):
+                raise ValueError('supersedes_cards requires id@revision')
     safe(dump({k: v for k, v in doc.items() if k not in ('body', 'title', 'subject')}))
 
 
 def path_for(home, c):
     readme = home / 'Brain/README.md'
-    if c['category'] in GROUP_BY_CODE and readme.is_file() and readme.read_text().startswith(GROUP_MARKER):
-        return home / 'Brain' / group_path(c)
+    cat = c['category']
+    if readme.is_file() and (cat in GROUP_BY_CODE or cat == '90'):
+        head = readme.read_text()
+        if head.startswith(LAYOUT_V2_MARKER):
+            return home / 'Brain' / group_path(c)
+        if head.startswith(GROUP_MARKER) and cat in GROUP_BY_CODE:
+            return home / 'Brain' / v16_group_path(c)
     title = _TITLE_SAFE.sub('_', c['title'])[:38]
-    folder = home / 'Brain' / CATS[c['category']]
-    if c['category'] == '40':
+    folder = home / 'Brain' / CATS[cat]
+    if cat == '40':
         folder /= slug(c['scope'])
     if c.get('section'):
         folder /= c['section']
@@ -118,7 +146,7 @@ def records(home):
         elif '__' in path.name:
             card = parse(path.read_text())
             check(card, identity=parts[0] == CATS['01'])
-            if card['id'] in cards or not matches_category(parts[0], card['category']):
+            if card['id'] in cards or not validate_card_path(parts, card):
                 raise ValueError('Duplicate card or mismatched category')
             cards[card['id']] = card
             paths[card['id']] = path
@@ -143,15 +171,15 @@ def _submission_check(db, event, supplied):
     with search.open_reader(db) as conn:
         if target:
             old = search.get(db, scope, target, event['base'], conn=conn, today=day)
-            if (not old or old.get('pending') or old['scope'] != scope
-                    or search._norm(old['subject']) != subject):
+            if (not old or old.get('pending') or old.get('status', 'active') != 'active'
+                    or old['scope'] != scope or search._norm(old['subject']) != subject):
                 return 'check_target'
             _inherit(event, supplied, old)
             if old['body'].strip() == event['body'].strip() and not (
                     set(event['sources']) - set(old.get('sources', []))):
                 return 'no_change'
         for cid, rev, pending in conn.execute(
-                'SELECT id,rev,pending FROM cards WHERE scope=? AND subject=? AND expires>?',
+                "SELECT id,rev,pending FROM cards WHERE scope=? AND subject=? AND status='active' AND expires>?",
                 (scope, subject, day)):
             if target and not pending:
                 continue
@@ -185,15 +213,31 @@ def submit(home, tool, scope, data, *, state=None, trust=None, db=None):
         raise ValueError('Supply target and base revision')
     if data.get('category') == '01':
         raise ValueError('Use the private identity suggestion inbox')
-    e = dict(category=STAGE_CATEGORY[stage], subject=data['title'], tier='short', sources=[], tags=[],
+    raw_title = data.get('title')
+    if isinstance(raw_title, str):
+        safe(raw_title)
+    clean_title, stripped_prefix = (
+        card_norm.strip_display_prefix(raw_title) if isinstance(raw_title, str) else (raw_title, False)
+    )
+    if stripped_prefix and not clean_title:
+        raise ValueError('Title is empty after stripping display prefix')
+    e = dict(category=STAGE_CATEGORY[stage], subject=clean_title, tier='short', sources=[], tags=[],
              depends_on=[], derived_from=[])
     e.update(data)
+    if stripped_prefix:
+        e['title'] = clean_title
+        if 'subject' not in data:
+            e['subject'] = clean_title
     e.update(tool=slug(tool), scope=slug(scope), created_at=now(), kind='milestone')
     e['id'] = 'p_' + digest([tool, scope, task, stage, data.get('event_key') or data])[:32]
     # A guarded revision can specify a section before its category is inherited.
     check(dict(e, section='') if db is not None and target and 'category' not in data else e)
-    path = queue(home) / (e['id'] + '.json')
-    old = read(path) or read(home / 'Workspace/receipts' / path.name)
+    qdir = queue(home)
+    receipts_dir = home / 'Workspace/receipts'
+    if qdir.is_symlink() or receipts_dir.is_symlink():
+        raise ValueError('Unsafe local directory')
+    path = qdir / (e['id'] + '.json')
+    old = read(path) or read(receipts_dir / path.name)
     if old:
         if target:
             _inherit(e, data, old)
@@ -212,18 +256,27 @@ def submit(home, tool, scope, data, *, state=None, trust=None, db=None):
             return {'skipped': reason}
         check(e)
     e['recorded_at'] = datetime.now(timezone.utc).isoformat()
+    ensure_private_sub(home, 'Workspace/queue')
     atomic(path, dump(e))
-    return {'id': e['id'], 'queued': True}
+    out: dict[str, object] = {'id': e['id'], 'queued': True}
+    warnings = card_norm.format_warnings(e, scope=scope, stripped_prefix=stripped_prefix)
+    if warnings:
+        out['warnings'] = warnings
+    return out
 
 
 def flush(home):
-    for path in sorted(queue(home).glob('*.json')):
+    qdir = queue(home)
+    if qdir.is_symlink():
+        raise ValueError('Unsafe local directory')
+    for path in sorted(qdir.glob('*.json')):
         e = read(path)
         check(e)
         if path.stem != e['id'] or e.get('kind') != 'milestone':
             raise ValueError('Invalid local queue record')
         vcs.append(home, e)
-        os.replace(path, home / 'Workspace/receipts' / path.name)
+        receipts_dir = ensure_private_sub(home, 'Workspace/receipts')
+        os.replace(path, receipts_dir / path.name)
 
 
 def pending_view(events, cards, decisions):
@@ -580,6 +633,9 @@ def review_items(cards, decisions, events, pending, held, *, scope=None, show=Fa
             k: c[k] for k in ('id', 'tool', 'title', 'scope', 'created_at', 'hold', 'target', 'base', 'conflict')
             if k in c
         }
+        fw = card_norm.format_warnings(c)
+        if fw:
+            row['format_warnings'] = fw
         if explain:
             row['explanation'] = explain_proposal(c, cards, decisions, events, pending=pending, today=today)
         rows.append(row)
@@ -997,9 +1053,9 @@ def _try_main_incremental_sync(home, db, marker, hashes_file, base_file,
         return None, False
 
     review_adds: list[str] = []
-    card_changes: list[tuple[str, str, str]] = []
+    card_changes: list[tuple[str, str, tuple[str, ...]]] = []
     for status, rel in main_diff:
-        parts = rel.split('/')
+        parts = tuple(rel.split('/'))
         if len(parts) < 2 or '.git' in parts or parts[0] not in CARD_ROOTS or not rel.endswith('.md'):
             return None, False
         if len(parts) == 3 and (parts[0] + '/' + parts[1]) == REVIEWS:
@@ -1007,7 +1063,7 @@ def _try_main_incremental_sync(home, db, marker, hashes_file, base_file,
                 return None, False
             review_adds.append(rel)
         elif '__' in parts[-1] and parts[0] != '99_系统':
-            card_changes.append((status, rel, parts[0]))
+            card_changes.append((status, rel, parts))
         else:
             return None, False
 
@@ -1114,7 +1170,7 @@ def _try_main_incremental_sync(home, db, marker, hashes_file, base_file,
 
     updated_decision_ids = decision_ids | set(new_decisions)
     added_cards: dict[str, dict] = {}
-    for st, rel, top_dir in card_changes:
+    for st, rel, parts in card_changes:
         if st not in ('A', 'M'):
             continue
         p = _safe_brain_file(brain, rel)
@@ -1122,10 +1178,10 @@ def _try_main_incremental_sync(home, db, marker, hashes_file, base_file,
             return None, False
         try:
             card = parse(p.read_text())
-            check(card, identity=(top_dir == CATS['01']))
+            check(card, identity=(parts[0] == CATS['01']))
         except (OSError, ValueError, KeyError, TypeError, UnicodeDecodeError):
             return None, False
-        if (not matches_category(top_dir, card['category'])
+        if (not validate_card_path(parts, card)
                 or card['category'] == '01'
                 or card['id'] in added_cards
                 or card['subject'].casefold() != search._norm(card['subject'])):
@@ -1484,6 +1540,7 @@ def _write(home, changes, rows, action, paths, batch=None):
     log = home / 'Brain' / REVIEWS / (now() + '_' + uuid.uuid4().hex + '.md')
     updates[log] = '# ' + action + '\n\n~~~json\n' + dump(record) + '\n~~~\n'
     previous = {p: p.read_text() if p.exists() else None for p in updates}
+    brain = home / 'Brain'
     try:
         for path, content in updates.items():
             if content is None:
@@ -1501,9 +1558,13 @@ def _write(home, changes, rows, action, paths, batch=None):
                         p.unlink(missing_ok=True)
                     else:
                         atomic(p, text)
+                prune_empty_brain_dirs(brain, [p for p, text in previous.items() if text is None])
         except Exception as rb_exc:
             exc.add_note('rollback failed: ' + type(rb_exc).__name__)
         raise
+    removed = [path for path, content in updates.items() if content is None]
+    if removed:
+        prune_empty_brain_dirs(brain, removed)
     return {'commit': oid, 'ids': [c['id'] for c in changes], 'action': action}
 
 
@@ -1540,8 +1601,105 @@ def validate_links(cards, new):
             raise ValueError('Missing, cross-scope or stale dependency')
 
 
-def decide(home, eid, action, edit=None):
+def _validate_reason(reason, *, default=None):
+    if reason is None:
+        if default is not None:
+            return default
+        raise ValueError('Reason is required')
+    if not isinstance(reason, str):
+        raise ValueError('Invalid reason')
+    text = safe(reason).strip()
+    if not text or len(text.encode()) > 240 or '\n' in text:
+        raise ValueError('Invalid reason')
+    return text
+
+
+def active_dependents(cards, target_ids):
+    """Return sorted active cards directly or transitively depending on target_ids."""
+    targets = set(target_ids)
+    direct_refs: dict[str, list[str]] = {}
+    rev_adj: dict[str, set[str]] = {}
+    for cid, card in cards.items():
+        if card['category'] == '01' or card['status'] != 'active' or cid in targets:
+            continue
+        for ref in card.get('depends_on', ()):
+            dep_id, _, dep_rev = ref.rpartition('@')
+            if not dep_id or not dep_rev.isdecimal():
+                continue
+            parent = cards.get(dep_id)
+            if parent and parent['revision'] == int(dep_rev):
+                rev_adj.setdefault(dep_id, set()).add(cid)
+                if dep_id in targets:
+                    direct_refs.setdefault(cid, []).append(ref)
+    impacted: set[str] = set()
+    stack = list(targets)
+    while stack:
+        cur = stack.pop()
+        for child in rev_adj.get(cur, ()):
+            if child not in targets and child not in impacted:
+                impacted.add(child)
+                stack.append(child)
+    rows = []
+    for cid in sorted(impacted):
+        c = cards[cid]
+        rows.append({
+            'id': cid,
+            'revision': c['revision'],
+            'scope': c['scope'],
+            'subject': c['subject'],
+            'direct_refs': sorted(direct_refs.get(cid, [])),
+            'transitive': cid not in direct_refs,
+        })
+    return rows
+
+
+def _build_supersedes_changes(cards, new_card, old_ids, *, reason=None, today=None):
+    if not isinstance(old_ids, (list, tuple)) or not old_ids:
+        raise ValueError('Specify at least one card ID to supersede')
+    cleaned = [slug(oid) for oid in old_ids]
+    if len(set(cleaned)) != len(cleaned):
+        raise ValueError('Duplicate card ID in supersede list')
+    if new_card['category'] == '01' or new_card['status'] != 'active':
+        raise ValueError('Replacement card must be an active non-identity card')
+    day = today or now()
+    if new_card.get('valid_until') and new_card['valid_until'] <= day:
+        raise ValueError('Replacement card is expired')
+    new_ref = f"{new_card['id']}@{new_card['revision']}"
+    reason_text = _validate_reason(reason, default=f'已被 {new_ref} 替代')
+    superseded = []
+    for oid in cleaned:
+        if oid == new_card['id']:
+            raise ValueError('Cannot supersede a card with itself')
+        old = cards.get(oid)
+        if not old or old['category'] == '01':
+            raise ValueError(f'Unknown or protected card: {oid}')
+        if old['status'] != 'active':
+            raise ValueError(f'Card is not active: {oid}')
+        if old['scope'] != new_card['scope']:
+            raise ValueError('Cannot supersede across different scopes')
+        c = old.copy()
+        for k in _LIFECYCLE_FIELDS:
+            c.pop(k, None)
+        c['revision'] = old['revision'] + 1
+        c['supersedes'] = f"{oid}@{old['revision']}"
+        c['status'] = 'superseded'
+        c['superseded_by'] = new_ref
+        c['demoted_at'] = day
+        c['demote_reason'] = reason_text
+        c['verified_at'] = day
+        superseded.append(c)
+    merged = list(dict.fromkeys([
+        *new_card.get('supersedes_cards', []),
+        *(f"{c['id']}@{c['revision']}" for c in superseded),
+    ]))
+    new_card['supersedes_cards'] = merged
+    return superseded
+
+
+def decide(home, eid, action, edit=None, *, supersedes=None):
     vcs.require_owner(home)
+    if supersedes and action != 'approve':
+        raise ValueError('--supersedes is only valid for approve')
     flush(home)
     cards, paths, decisions, events, pending, held = snapshot(home)
     eid = slug(eid)
@@ -1553,6 +1711,7 @@ def decide(home, eid, action, edit=None):
     if e.get('kind') != 'milestone':
         raise ValueError('Only ordinary milestones here')
     changes = []
+    superseded_ids = []
     if action == 'approve':
         if eid not in pending:
             raise ValueError('Held proposal: submit a new, independently verified record')
@@ -1573,11 +1732,20 @@ def decide(home, eid, action, edit=None):
                 c['depends_on'].append(ref)
         if c['id'] in cards and not old:
             raise ValueError('ID collision')
-        validate_links(cards, c)
+        sup_cards = []
+        if supersedes:
+            sup_cards = _build_supersedes_changes(cards, c, supersedes, today=now())
+            superseded_ids = [s['id'] for s in sup_cards]
+        post_cards = dict(cards, **{x['id']: x for x in [c, *sup_cards]})
+        validate_links(post_cards, c)
         changes.append(c)
+        changes.extend(sup_cards)
     if not vcs.published(home, [e]):
         raise ValueError('Sync the original event before signing')
-    return _write(home, changes, [disposition(e, action)], action, paths)
+    result = _write(home, changes, [disposition(e, action)], action, paths)
+    if superseded_ids:
+        result['superseded'] = superseded_ids
+    return result
 
 
 def publish(home, batch, ids):
@@ -1612,7 +1780,197 @@ def publish(home, batch, ids):
     return result
 
 
-def owner_change(home, action, cid, data=None):
+def demote(home, cid=None, *, reason=None, preview=False, expired=False, grace_days=14,
+           apply=None, today=None):
+    """Demote a single active card or batch-demote expired/overdue active cards."""
+    if bool(cid) == bool(expired):
+        raise ValueError('Specify either a card ID or --expired')
+    day = today or now()
+    cards, paths, *_ = snapshot(home)
+    head = vcs.head(home)
+    brain = home / 'Brain'
+
+    if cid is not None:
+        if apply is not None:
+            raise ValueError('--apply is only used with --expired')
+        reason_text = _validate_reason(reason)
+        cid = slug(cid)
+        old = cards.get(cid)
+        if not old or old['category'] == '01':
+            raise ValueError('Use the separate profile command for identity fields')
+        if old['status'] != 'active':
+            raise ValueError('Only active cards can be demoted')
+        c = old.copy()
+        for k in _LIFECYCLE_FIELDS:
+            c.pop(k, None)
+        c['revision'] = old['revision'] + 1
+        c['supersedes'] = f"{cid}@{old['revision']}"
+        c['status'] = 'demoted'
+        c['demoted_at'] = day
+        c['demote_reason'] = reason_text
+        c['verified_at'] = day
+        affected = active_dependents(cards, [cid])
+        from_rel = paths[cid].relative_to(brain).as_posix()
+        to_rel = path_for(home, c).relative_to(brain).as_posix()
+        report = {
+            'mode': 'single',
+            'head': head,
+            'applied': False,
+            'id': cid,
+            'scope': old['scope'],
+            'from_revision': old['revision'],
+            'to_revision': c['revision'],
+            'status': 'demoted',
+            'demote_reason': reason_text,
+            'from_path': from_rel,
+            'to_path': to_rel,
+            'affected_dependents': affected,
+        }
+        if preview:
+            return report
+        vcs.require_owner(home)
+        res = _write(home, [c], [], 'demote', paths)
+        report.update(applied=True, commit=res['commit'], ids=res['ids'], action=res['action'])
+        return report
+
+    if type(grace_days) is not int or not 0 <= grace_days <= 3650:
+        raise ValueError('grace_days must be an integer between 0 and 3650')
+    cutoff = (date.fromisoformat(day) - timedelta(days=grace_days)).isoformat()
+    reason_override = _validate_reason(reason) if reason is not None else None
+    candidates = []
+    changes = []
+    for key in sorted(cards):
+        old = cards[key]
+        if old['category'] == '01' or old['status'] != 'active':
+            continue
+        vu = old.get('valid_until')
+        rd = old.get('review_due')
+        vu_hit = bool(vu and vu <= cutoff)
+        rd_hit = bool(rd and rd <= cutoff)
+        if not (vu_hit or rd_hit):
+            continue
+        expired_by = 'both' if (vu_hit and rd_hit) else ('valid_until' if vu_hit else 'review_due')
+        item_reason = reason_override or (
+            f'有效期已过（valid_until={vu} <= {cutoff}）' if vu_hit
+            else f'复核期已逾期（review_due={rd} <= {cutoff}）'
+        )
+        c = old.copy()
+        for k in _LIFECYCLE_FIELDS:
+            c.pop(k, None)
+        c['revision'] = old['revision'] + 1
+        c['supersedes'] = f"{key}@{old['revision']}"
+        c['status'] = 'demoted'
+        c['demoted_at'] = day
+        c['demote_reason'] = item_reason
+        c['verified_at'] = day
+        changes.append(c)
+        candidates.append({
+            'id': key,
+            'scope': old['scope'],
+            'from_revision': old['revision'],
+            'to_revision': c['revision'],
+            'valid_until': vu,
+            'review_due': rd,
+            'expired_by': expired_by,
+            'demote_reason': item_reason,
+            'from_path': paths[key].relative_to(brain).as_posix(),
+            'to_path': path_for(home, c).relative_to(brain).as_posix(),
+        })
+    affected = active_dependents(cards, [c['id'] for c in changes])
+    report = {
+        'mode': 'expired',
+        'head': head,
+        'today': day,
+        'cutoff': cutoff,
+        'grace_days': grace_days,
+        'applied': False,
+        'count': len(candidates),
+        'candidates': candidates,
+        'affected_dependents': affected,
+    }
+    if preview and apply is not None:
+        raise ValueError('Choose either --preview or --apply')
+    if apply is None or preview:
+        return report
+    if not isinstance(apply, str) or not _OID40.fullmatch(apply) or apply != head:
+        raise ValueError('Preview the current main before signing')
+    vcs.require_owner(home)
+    vcs.verify(home)
+    if not changes:
+        return report
+    res = _write(home, changes, [], 'demote-expired', paths)
+    report.update(applied=True, commit=res['commit'], ids=res['ids'], action=res['action'])
+    return report
+
+
+def supersede(home, old_ids, by_id, *, reason=None, apply=None, today=None):
+    """Preview (default read-only) or atomically supersede old cards by an active replacement card."""
+    day = today or now()
+    new_id = slug(by_id)
+    cards, paths, *_ = snapshot(home)
+    head = vcs.head(home)
+    brain = home / 'Brain'
+    new_old = cards.get(new_id)
+    if not new_old or new_old['category'] == '01':
+        raise ValueError('Unknown or protected replacement card')
+    if new_old['status'] != 'active':
+        raise ValueError('Replacement card must be active')
+
+    updated_new = new_old.copy()
+    updated_new['revision'] = new_old['revision'] + 1
+    updated_new['supersedes'] = f"{new_id}@{new_old['revision']}"
+    updated_new['verified_at'] = day
+    updated_new['review_due'] = (
+        date.fromisoformat(day) + timedelta(days=PERIOD[updated_new['tier']])
+    ).isoformat()
+
+    sup_cards = _build_supersedes_changes(cards, updated_new, old_ids, reason=reason, today=day)
+    post_cards = dict(cards, **{c['id']: c for c in [updated_new, *sup_cards]})
+    validate_links(post_cards, updated_new)
+
+    affected = active_dependents(cards, [c['id'] for c in sup_cards])
+    replacement_dependents = active_dependents(cards, [new_id])
+    superseded_previews = [
+        {
+            'id': c['id'],
+            'scope': c['scope'],
+            'from_revision': cards[c['id']]['revision'],
+            'to_revision': c['revision'],
+            'superseded_by': c['superseded_by'],
+            'demote_reason': c['demote_reason'],
+            'from_path': paths[c['id']].relative_to(brain).as_posix(),
+            'to_path': path_for(home, c).relative_to(brain).as_posix(),
+        }
+        for c in sup_cards
+    ]
+    report = {
+        'head': head,
+        'applied': False,
+        'replacement': {
+            'id': new_id,
+            'scope': updated_new['scope'],
+            'from_revision': new_old['revision'],
+            'to_revision': updated_new['revision'],
+            'supersedes_cards': list(updated_new.get('supersedes_cards', [])),
+        },
+        'superseded': superseded_previews,
+        'affected_dependents': affected,
+        'replacement_dependents': replacement_dependents,
+    }
+    if apply is None:
+        return report
+    if not isinstance(apply, str) or not _OID40.fullmatch(apply) or apply != head:
+        raise ValueError('Preview the current main before signing')
+    vcs.require_owner(home)
+    vcs.verify(home)
+    res = _write(home, [updated_new, *sup_cards], [], 'supersede', paths)
+    report.update(applied=True, commit=res['commit'], ids=res['ids'], action=res['action'])
+    return report
+
+
+def owner_change(home, action, cid, data=None, *, supersedes=None):
+    if supersedes and action != 'create':
+        raise ValueError('--supersedes is only valid for create')
     cards, paths, *_ = snapshot(home)
     slug(cid)
     old = cards.get(cid)
@@ -1634,31 +1992,55 @@ def owner_change(home, action, cid, data=None):
         if not old or old['category'] == '01':
             raise ValueError('Use the separate profile command for identity fields')
         c = old.copy()
-        if old['status'] in ('revoked', 'missing') and action == 'edit':
+        if old['status'] in ('revoked', 'missing', 'demoted', 'superseded') and action == 'edit':
             raise ValueError('Cannot implicitly reactivate this version')
         if action == 'edit':
             if not data or set(data) - EDITABLE:
                 raise ValueError('Only editable fields are allowed')
             c.update(data)
+        if action == 'withdraw':
+            for k in _LIFECYCLE_FIELDS:
+                c.pop(k, None)
+            c['revoked_at'] = now()
+            raw_reason = data.get('reason') if isinstance(data, dict) else data
+            if raw_reason is not None:
+                c['revoke_reason'] = _validate_reason(raw_reason)
         if action == 'restore':
-            c = historical(home, data, cid)
-            if c is None:
-                raise ValueError('Historical card missing')
-            if c['scope'] != old['scope'] or c['id'] != cid:
-                raise ValueError('Wrong historical scope')
+            if data is None:
+                if old['status'] not in ('demoted', 'superseded', 'archived', 'revoked'):
+                    raise ValueError('Card is already active or cannot be restored directly')
+                c = old.copy()
+            else:
+                c = historical(home, data, cid)
+                if c is None:
+                    raise ValueError('Historical card missing')
+                if c['scope'] != old['scope'] or c['id'] != cid:
+                    raise ValueError('Wrong historical scope')
+            for k in _LIFECYCLE_FIELDS:
+                c.pop(k, None)
     if action in ('edit', 'restore'):
         c['supersedes'] = cid + '@' + str(old['revision'])
     c.update(id=cid, revision=old['revision'] + 1 if old else 1, verified_at=now(),
              status='revoked' if action == 'withdraw' else 'active')
+    changes = [c]
+    superseded_ids = []
     if action != 'profile':
         if c['category'] == '90' and action != 'withdraw':
             c['status'] = 'archived'
         if c['category'] == '01':
             raise ValueError('Separate profile signature required')
         c['review_due'] = (date.fromisoformat(now()) + timedelta(days=PERIOD[c['tier']])).isoformat()
+        if action == 'create' and supersedes:
+            sup_cards = _build_supersedes_changes(cards, c, supersedes, today=now())
+            superseded_ids = [s['id'] for s in sup_cards]
+            changes.extend(sup_cards)
         if action != 'withdraw':
-            validate_links(cards, c)
-    return _write(home, [c], [], action, paths)
+            post_cards = dict(cards, **{x['id']: x for x in changes})
+            validate_links(post_cards, c)
+    result = _write(home, changes, [], action, paths)
+    if superseded_ids:
+        result['superseded'] = superseded_ids
+    return result
 
 
 def synchronize(home):
