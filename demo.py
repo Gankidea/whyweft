@@ -28,8 +28,8 @@ def demo():
         day = date.today().isoformat()
         run('first-weave', 'first', '--scope', 'orders', '--since', day, '--output', exchange)
         sample = {'project': 'orders', 'subject': 'payment/dedup', 'category': '03',
-                  'title': '订单回调去重', 'created_at': day, 'tier': 'medium',
-                  'source': 'spec4', 'summary': '按订单号去重，前提是每单只付款一次。'}
+                  'title': '订单回调：按订单号去重', 'created_at': day, 'tier': 'medium',
+                  'source': 'spec4', 'summary': '## 结论\n按订单号去重。\n## 依据\n订单规范 spec4。\n## 适用边界\n每单只付款一次。'}
         for tool in ('codex', 'claude'):
             (exchange / tool / 'summaries.jsonl').write_text(json.dumps(sample))
         report = run('collect-import', 'first', '--output', exchange)
@@ -40,8 +40,8 @@ def demo():
         print('① 两份历史摘要来自同一证据，审核后只保存一条。')
         event = run('call', 'codex', 'orders', 'submit', data={
             'target': card, 'base': 1, 'stage': 'test', 'task': 'split-payment',
-            'subject': 'payment/dedup', 'category': '03', 'title': '回调测试发现分批付款',
-            'body': '分批付款用例 T24 失败。改按支付事件 ID 去重。', 'sources': ['T24']})
+            'subject': 'payment/dedup', 'category': '03', 'title': '回调去重：改用支付事件 ID',
+            'body': '## 结论\n改按支付事件 ID 去重。\n## 依据\n分批付款用例 T24 失败。\n## 适用边界\n支持分批付款的订单。', 'sources': ['T24']})
         brief = run('call', 'workbuddy', 'orders', 'open', data={'text':'回调'})
         print('② WorkBuddy 在同一项目接续')
         print('  已审核   ', brief['approved'][0]['summary'])

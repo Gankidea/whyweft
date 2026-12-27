@@ -154,8 +154,8 @@ def _sign_commit(h, tree, parent, key, author, message):
                 '-m', safe(message), env={'GIT_AUTHOR_EMAIL': author + '@whyweft.local'}).strip()
 
 
-def _verify_sig(h, oid, public):
-    with tempfile.TemporaryDirectory(dir=_dir(h)) as tmp:
+def _verify_sig(h, oid, public, *, read_only=False):
+    with tempfile.TemporaryDirectory(dir=None if read_only else _dir(h)) as tmp:
         allowed = Path(tmp) / 'allowed'
         atomic(allowed, 'signer ' + public + '\n')
         _git(h, '-c', 'gpg.ssh.allowedSignersFile=' + str(allowed), 'verify-commit', oid)
@@ -429,7 +429,7 @@ def _blob(h, tip, name):
     return (_git(h, 'rev-parse', '--verify', '--quiet', tip + ':' + name, check=False) or '').strip()
 
 
-def _check_envelope(h, value, trust, tool, name, blob):
+def _check_envelope(h, value, trust, tool, name, blob, *, read_only=False):
     env = json.loads(value)
     payload = env['payload']
     dev = _active(trust, payload['device'], tool)
@@ -442,7 +442,7 @@ def _check_envelope(h, value, trust, tool, name, blob):
             or not dev.get('since', 1) <= payload['epoch'] <= trust['epoch'] or dump(env) != value):
         raise ValueError('Malformed proposal')
     safe(dump(event))
-    with tempfile.TemporaryDirectory(dir=_dir(h)) as tmp:
+    with tempfile.TemporaryDirectory(dir=None if read_only else _dir(h)) as tmp:
         signers, sig = Path(tmp) / 'allowed', Path(tmp) / 'sig'
         atomic(signers, 'signer ' + dev['key'] + '\n')
         atomic(sig, env['sig'])
@@ -468,7 +468,7 @@ def _history(h, start, tip):
         prev = oid
 
 
-def _check_branch(h, s, trust, tool, tip):
+def _check_branch(h, s, trust, tool, tip, *, read_only=False):
     # Cache validation of immutable Git objects for this exact signed trust policy.
     cache_path = _dir(h) / 'checked.json'
     raw_checked = read_cache(cache_path, {})
@@ -486,7 +486,7 @@ def _check_branch(h, s, trust, tool, tip):
         dev = _active(trust, author, tool)
         if 'cut' in dev and not _ancestor(h, oid, dev['cut'].get(tool, s['base'])):
             raise ValueError('Unauthorized transport after revocation')
-        _verify_sig(h, oid, dev['key'])
+        _verify_sig(h, oid, dev['key'], read_only=read_only)
         raw = _git(h, 'diff-tree', '--no-commit-id', '-r', '--no-renames', '-z', oid)
         change = raw.split('\0')
         if len(change) != 3:
@@ -497,9 +497,10 @@ def _check_branch(h, s, trust, tool, tip):
         blob = meta.split()[3]
         if int(_git(h, 'cat-file', '-s', blob)) > MAX:
             raise ValueError('Proposal too large')
-        _check_envelope(h, _git(h, 'cat-file', 'blob', blob), trust, tool, name, blob)
-    checked[key] = tip
-    atomic(cache_path, dump(checked))
+        _check_envelope(h, _git(h, 'cat-file', 'blob', blob), trust, tool, name, blob, read_only=read_only)
+    if not read_only:
+        checked[key] = tip
+        atomic(cache_path, dump(checked))
 
 
 def _append_tree(h, s, tip, name, value):
@@ -550,14 +551,14 @@ def _all(h, tip):
         yield path, meta.split()[2], result[i * 2 + 1]
 
 
-def envelopes(home: Path, *, state=None, trust=None, heads=None):
+def envelopes(home: Path, *, state=None, trust=None, heads=None, read_only=False):
     s = _state(home) if state is None else state
     trust = _trust(home, state=s) if trust is None else trust
     all_heads = _heads(home) if heads is None else heads
     for branch, tip in all_heads.items():
         m = BRANCH.fullmatch(branch)
         if m and branch == _branch(trust, m[1]):
-            _check_branch(home, s, trust, m[1], tip)
+            _check_branch(home, s, trust, m[1], tip, read_only=read_only)
             for _, _, value in _all(home, tip):
                 yield json.loads(value)['payload']['event'], hashlib.sha256(value.encode()).hexdigest()
 
@@ -656,6 +657,9 @@ def _push(h, s, name, tip):
 
 def _sync_main(h, s, remote):
     tip = remote.get('main')
+    if tip and not s['seen'].get('main') and _trust(h).get('previous_owners'):
+        if not _ancestor(h, s['main'], tip):
+            raise ValueError('Use an empty remote for owner recovery')
     _check_seen(h, s, 'main', tip)
     if tip and not _ancestor(h, tip, s['main']):
         _check_main(h, s, tip)
@@ -942,24 +946,29 @@ def _join(h, args):
         stage = Path(tmp)
         _repo(stage)
         _dir(stage).mkdir(parents=True)
-        s = _prepare_join(stage, url, public, name, args.pin, _pub(_dir(h) / 'device.pub'))
+        s = _prepare_join(stage, url, public, name, args.pin, _pub(_dir(h) / 'device.pub'),
+                          recovered=getattr(args, 'recovered', False))
         os.replace(stage / 'Brain', h / 'Brain')
     _save(h, s)
     local(h)
     return sync(h)
 
 
-def _prepare_join(h, url, public, name, pin, device_public):
+def _prepare_join(h, url, public, name, pin, device_public, *, recovered=False):
     s = dict(url=url, owner=public, device=name, seen={})
     remote = _fetch(h, s)
     if remote.get('main') != pin:
         raise ValueError('Expected the out-of-band pinned main')
     root = _git(h, 'rev-list', '--max-parents=0', pin).strip()
-    _verify_sig(h, root, public)
-    if _git(h, 'ls-tree', root):
-        raise ValueError('Nonempty base')
     s.update(base=root, main=root)
-    policy = _check_main(h, s, pin)
+    if recovered:
+        from .recovery import verify_lineage
+        policy = verify_lineage(h, root, pin, public)
+    else:
+        _verify_sig(h, root, public)
+        if _git(h, 'ls-tree', root):
+            raise ValueError('Nonempty base')
+        policy = _check_main(h, s, pin)
     entry = policy['devices'].get(name, {})
     if entry.get('key') != device_public or 'cut' in entry:
         raise ValueError('Owner has not authorized this device')
@@ -983,6 +992,13 @@ def _remote(h, args):
 
 
 def commands(subparsers):
+    from .recovery import recover
+    p = subparsers.add_parser('recover-owner', help='Preview an independent offline vault with a new signer')
+    p.add_argument('destination', type=Path)
+    p.add_argument('--new-key', type=Path, required=True)
+    p.add_argument('--device', required=True)
+    p.add_argument('--apply', metavar='REVIEW_DIGEST')
+    p.set_defaults(handler=recover)
     p = subparsers.add_parser('sync-plan', help='Preview topology only from possibly stale local refs')
     p.set_defaults(handler=lambda h, args: sync_plan(h), unlocked=True)
     p = subparsers.add_parser('device-key', help='Prepare a separate local device identity')
@@ -993,6 +1009,7 @@ def commands(subparsers):
     p.set_defaults(handler=_remote)
     p = subparsers.add_parser('join', help='Join with a trusted owner public key and main commit')
     p.add_argument('url')
+    p.add_argument('--recovered', action='store_true', help='Check historical owner ranges from a separately pinned recovery tip')
     p.add_argument('owner_pubkey', type=Path)
     p.add_argument('pin')
     p.set_defaults(handler=_join)

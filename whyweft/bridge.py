@@ -14,7 +14,7 @@ import sys
 import threading
 import time
 
-from . import __version__, activity, api, layout, store
+from . import __version__, activity, api, layout, policy, store, vcs
 from .common import atomic, dump, locked, read, slug
 
 LIMIT = 65536
@@ -50,6 +50,13 @@ _BACKOFF_ACCEPT_ERRNOS = frozenset(
 )
 READ = ('open', 'search', 'read')
 WRITE = ('submit', 'mark', 'suggest')
+PERSONAL_READ = ('personal_search', 'personal_read')
+PERSONAL_WRITE = ('personal_propose',)
+PERSONAL_INSTRUCTIONS = (
+    '仅按本人明确请求使用指定个人类别。不得自动开场、转存到项目或全局、引用到公开输出。'
+    '只读已签署的有效记录，禁止提交身份号码、密码和密钥。提案须本人审核签署。'
+    '使用 domain/topic 和「对象：结论」，正文含 ## 结论、## 依据、## 适用边界。'
+)
 VERSIONS = ('2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05')
 FIELDS = {
     'open': ('Open a project briefing with project_index, subjects, global_index, and scope_source. '
@@ -74,6 +81,12 @@ FIELDS = {
                'Optional project requires allow_explicit_project on the grant, whitelist match, and expected_scope == project (never global).',
                ('task', 'stage', 'title', 'body'),
                'category subject tier tags sources depends_on derived_from event_key target base valid_until section expected_scope project'),
+    'personal_search': ('Explicit personal lookup, only active signed records in this area.',
+                        ('area', 'text'), 'offset'),
+    'personal_read': ('Read an approved personal card in the authorized area.',
+                      ('area', 'id', 'revision'), 'offset'),
+    'personal_propose': ('Propose a redacted structured personal note for owner signature.',
+                         ('area', 'task', 'stage', 'subject', 'title', 'body'), 'target base'),
     'suggest': ('Send the owner a private identity suggestion only.', ('text',), ''),
 }
 
@@ -137,6 +150,14 @@ def _grants(home):
 
 
 def _grant(home, args):
+    vcs.verify(home)
+    personal = getattr(args, 'personal', None)
+    if bool(personal) != (policy.mode(home) == 'personal'):
+        raise ValueError('Use a separate personal vault and explicit personal grant')
+    if personal:
+        if (args.scope not in policy.AREAS or args.profile or args.scopes or args.write
+                or args.global_access or getattr(args, 'allow_project_select', False)):
+            raise ValueError('Personal grants bind one area only')
     folder = _grants(home)
     path = args.credential.expanduser().absolute()
     if path.resolve().is_relative_to(home.resolve()) or not 1 <= args.hours <= 720:
@@ -152,12 +173,16 @@ def _grant(home, args):
                 scopes=sorted({slug(s) for s in args.scopes} - {slug(args.scope)}),
                 expires=int(time.time()) + args.hours * 3600)
     credential = dict(id=gid, token=secret, socket=str(endpoint), write=args.write)
+    if personal:
+        credential['personal'] = rule['personal'] = personal
+        credential['write'] = rule['write'] = personal in ('propose', 'both')
     with path.open('x', encoding='utf-8') as f:
         os.fchmod(f.fileno(), 0o600)
         f.write(dump(credential))
     rule_hash = hashlib.sha256(secret.encode()).hexdigest()
     atomic(folder / (gid + '.json'), dump(dict(rule, hash=rule_hash)))
-    return dict(rule, id=gid, mcpServers={'whyweft': mcp_server(path)})
+    name = 'whyweft-personal' if personal else 'whyweft'
+    return dict(rule, id=gid, mcpServers={name: mcp_server(path)})
 
 
 def mcp_server(path):
@@ -173,6 +198,8 @@ def _grant_policy(home, args):
     rule = read(path)
     if not rule:
         raise ValueError('Unknown grant')
+    if rule.get('personal'):
+        raise ValueError('Revoke and issue a separate personal grant')
     if args.global_access is not None:
         rule['global_access'] = args.global_access
     if args.scopes is not None:
@@ -253,16 +280,31 @@ def _resolve_scope(home, rule, cwd, explicit_project=None):
     return rule['scope'], 'default'
 
 
+def _actions(rule):
+    if 'personal' in rule:
+        return {'read': PERSONAL_READ, 'propose': PERSONAL_WRITE,
+                'both': PERSONAL_READ + PERSONAL_WRITE}[rule['personal']]
+    return READ + (WRITE if rule['write'] else ())
+
+
 def _authorize(home, gid, token, action, data, cwd, observed):
     rule = read(_grants(home) / (gid + '.json'))
     if not rule or not secrets.compare_digest(rule['hash'], hashlib.sha256(token.encode()).hexdigest()):
         raise ValueError('Access denied')
     observed['tool'] = rule['tool']
-    if time.time() >= rule['expires'] or action not in READ + (WRITE if rule['write'] else ()):
+    if time.time() >= rule['expires'] or action not in _actions(rule):
         raise ValueError('Access denied')
     _validate(action, data)
+    if bool(rule.get('personal')) != (policy.mode(home) == 'personal'):
+        raise ValueError('Access denied')
+    if rule.get('personal'):
+        if data['area'] != rule['scope'] or data['area'] not in policy.AREAS:
+            raise ValueError('Access denied')
+        return rule, rule['scope'], 'explicit'
     explicit_project = data['project'] if 'project' in data else None
     scope, scope_source = _resolve_scope(home, rule, cwd, explicit_project=explicit_project)
+    if scope == 'global' and action in WRITE:
+        raise ValueError('Shared access is read-only')
     observed['scope'] = scope
     observed['scope_source'] = scope_source
     if action == 'open' and ('task' in data or 'expect_stage' in data):
@@ -271,6 +313,29 @@ def _authorize(home, gid, token, action, data, cwd, observed):
             raise ValueError('Expected a writable project, task and milestone')
         slug(data['task'])
     return rule, scope, scope_source
+
+
+def _personal(home, rule, action, data, db, ctx):
+    area = rule['scope']
+    payload = {k: v for k, v in data.items() if k != 'area'}
+    if action == 'personal_propose':
+        policy.validate(dict(payload, scope=area), 'personal')
+        if rule['personal'] == 'propose':
+            # Blind proposals cannot probe existing subjects or target revisions.
+            if 'target' in payload or 'base' in payload:
+                raise ValueError('Read permission required for revisions')
+            db = None
+        return api.call(home, rule['tool'], area, 'submit', payload, db=db, ctx=ctx)
+    if action == 'personal_search':
+        if not payload['text'].strip():
+            raise ValueError('Supply a topic')
+        result = api.call(home, rule['tool'], area, 'search', dict(payload, index_only=True), db=db, ctx=ctx)
+        return dict(approved=[r for r in result['approved'] if r['scope'] == area and r['status'] == '已审核'],
+                    next_offset=result['next_offset'])
+    result = api.call(home, rule['tool'], area, 'read', payload, db=db, ctx=ctx)
+    if result['scope'] != area or result['status'] != '已审核':
+        raise ValueError('Access denied')
+    return result
 
 
 def _dispatch(home, req, rebuild_lock=None, *, observed=None):
@@ -285,6 +350,9 @@ def _dispatch(home, req, rebuild_lock=None, *, observed=None):
     def attempt(*, force=False):
         rule, scope, scope_source = _authorize(home, gid, token, action, data, cwd, observed)
         payload = data
+        if scope == 'global' and action in ('open', 'search'):
+            payload = dict(data, global_only=True)
+            payload.pop('include_demoted', None)
         if 'project' in payload:
             if action == 'submit':
                 if (not rule.get('write') or 'expected_scope' not in payload
@@ -303,9 +371,14 @@ def _dispatch(home, req, rebuild_lock=None, *, observed=None):
         ctx = api.check_read_access(home)
         db = store.database(home, ctx=ctx) if force else store.database_if_ready(home, ctx=ctx, sync_queue=True)
         if db is not None:
-            return api.call(home, rule['tool'], scope, action, payload, rule['profile'], db=db, ctx=ctx,
-                            grant_id=gid, expiring=rule['expires'] <= time.time() + 86400,
-                            scope_source=scope_source)
+            if rule.get('personal'):
+                return _personal(home, rule, action, data, db, ctx)
+            result = api.call(home, rule['tool'], scope, action, payload, rule['profile'], db=db, ctx=ctx,
+                              grant_id=gid, expiring=rule['expires'] <= time.time() + 86400,
+                              scope_source=scope_source)
+            if scope == 'global' and action == 'read' and result['status'] != '已审核':
+                raise ValueError('Access denied')
+            return result
 
     with locked(home):
         ready = attempt()
@@ -621,7 +694,9 @@ def _read_mcp_frame(stream, limit=LIMIT):
 
 
 def _mcp(home, args):
-    names = READ + (WRITE if _credentials(args)['write'] else ())
+    credential = _credentials(args)
+    names = _actions(credential)
+    personal = bool(credential.get('personal'))
     phase = 'new'
     last_session = None
     result: dict[str, object]
@@ -660,8 +735,8 @@ def _mcp(home, args):
                 version = params['protocolVersion']
                 result = dict(protocolVersion=version if version in VERSIONS else VERSIONS[0],
                               capabilities={'tools': {}},
-                              serverInfo={'name': 'whyweft', 'version': __version__},
-                              instructions=layout.PROTOCOL)
+                              serverInfo={'name': 'whyweft-personal' if personal else 'whyweft', 'version': __version__},
+                              instructions=PERSONAL_INSTRUCTIONS if personal else layout.PROTOCOL)
                 phase = 'starting'
             elif method == 'ping':
                 result = {}
@@ -702,6 +777,8 @@ def commands(subparsers):
     p = subparsers.add_parser('grant', help='Issue scoped local access, read-only by default')
     p.add_argument('tool')
     p.add_argument('scope')
+    p.add_argument('--personal', choices=('read', 'propose', 'both'),
+                   help='Personal vault only, one area per credential')
     p.add_argument('--profile', nargs='+', default=[])
     p.add_argument('--write', action='store_true')
     p.add_argument('--hours', type=int, default=24)
@@ -739,7 +816,7 @@ def commands(subparsers):
         p = subparsers.add_parser(name)
         p.add_argument('--credential', required=True, type=Path)
         if name == 'client':
-            p.add_argument('action', choices=READ + WRITE + ('check',))
+            p.add_argument('action', choices=READ + WRITE + PERSONAL_READ + PERSONAL_WRITE + ('check',))
             p.add_argument('--expect-scope', help='check only: require this scope and sample an approved revision')
             p.add_argument('data', nargs='?', default='{}', help='JSON string or - for stdin')
         p.set_defaults(handler=handler, unlocked=True)

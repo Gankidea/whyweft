@@ -24,7 +24,6 @@ from whyweft import (
     bundle,
     doctor,
     layout,
-    library,
     maintenance,
     normalize,
     receipts,
@@ -579,6 +578,7 @@ class LifecycleWorkflowTests(unittest.TestCase):
         store.supersede(self.home, ['c_sup'], 'c_rep', apply=vcs.head(self.home))
         self._cli('withdraw', 'c_wd', '--reason', '错误结论撤回')
         self.assertEqual(self._cli('show', 'c_wd')['revoke_reason'], '错误结论撤回')
+        self.assertEqual(self._cli('show', 'c_wd')['supersedes'], 'c_wd@1')
         self.assertTrue(self._cli('show', 'c_wd')['revoked_at'])
 
         # edit cannot implicitly reactivate demoted/superseded/revoked cards.
@@ -610,6 +610,60 @@ class LifecycleWorkflowTests(unittest.TestCase):
         restored = self._cli('show', 'c_dem')
         self.assertIn('核心结论 tok_common', restored['body'])
         self.assertEqual(restored['revision'], 5)
+
+    def test_history_format_audit_is_separate_from_approved_changes(self):
+        self._create('historical')
+        self._create('hidden')
+        self._create('unrelated', scope='other')
+        self._create('live')
+        store.demote(self.home, 'historical', reason='旧版本')
+        store.demote(self.home, 'unrelated', reason='旧版本')
+        store.owner_change(self.home, 'withdraw', 'hidden')
+        plan_path = self.root / 'audit.json'
+        before = self._vault_snapshot()
+        report = self._cli('normalize-cards', '--export-plan', str(plan_path),
+                           '--scope', 'orders', '--include-history')
+        self.assertEqual(report['summary']['history_scanned'], 1)
+        plan = json.loads(plan_path.read_text())
+        self.assertEqual([r['id'] for r in plan['items']], ['live'])
+        self.assertEqual([r['id'] for r in plan['history_read_only']], ['historical'])
+        self.assertEqual(plan['history_read_only'][0]['missing_sections'], ['依据'])
+        self.assertNotIn('body', plan['history_read_only'][0])
+        self.assertNotIn('hidden', plan_path.read_text())
+        self.assertEqual(self._vault_snapshot(), before)
+        plan['scope'] = 'other'
+        plan_path.write_text(dump(plan))
+        with self.assertRaisesRegex(ValueError, 'Scope mismatch'):
+            normalize.apply_plan(self.home, plan_path)
+
+    def test_normalization_cannot_renew_overdue_cards_or_their_dependents(self):
+        with patch.object(store, 'now', return_value='2020-01-01'):
+            self._create('expired')
+            self._create('dependent', depends_on=['expired@1'])
+        self._create('other')
+        head = vcs.head(self.home)
+        before = store.records(self.home)[0]
+        plan = self.root / 'dates.json'
+        plan.write_text(dump({'base_head': head, 'items': [{
+            'id': 'other', 'base_revision': 1,
+            'proposed': {'status': 'superseded', 'superseded_by': 'expired'},
+        }]}))
+        with self.assertRaisesRegex(ValueError, 'expired'):
+            normalize.apply_plan(self.home, plan)
+        with self.assertRaisesRegex(ValueError, 'expired'):
+            store.supersede(self.home, ['other'], 'expired')
+        plan.write_text(dump({'base_head': head, 'items': [{
+            'id': 'expired', 'base_revision': 1,
+            'proposed': {'title': '旧卡：更改标题不更新依据'},
+        }]}))
+        normalize.apply_plan(self.home, plan, apply=head, cascade_deps=True)
+        after = store.records(self.home)[0]
+        for cid in ('expired', 'dependent'):
+            self.assertEqual(after[cid]['revision'], 2)
+            self.assertEqual(after[cid]['verified_at'], before[cid]['verified_at'])
+            self.assertEqual(after[cid]['review_due'], before[cid]['review_due'])
+            with self.assertRaisesRegex(ValueError, 'No available version'):
+                api.call(self.home, 'codex', 'orders', 'read', {'id': cid, 'revision': 2})
 
     def test_normalize_cards_combined_plan_with_demote_and_supersede(self):
         self._create('keep_base', category='40', subject='orders/release-v1', title='旧标题无冒号',
@@ -890,7 +944,8 @@ class LifecycleWorkflowTests(unittest.TestCase):
 
         # Build search index, add usage entry, build reading copies, and drop synthetic backup file.
         api.call(self.home, 'codex', 'orders', 'mark', {'id': cid, 'revision': 1, 'task': 't_use'})
-        library.refresh(self.home)
+        old_copies = layout.ensure_private_sub(self.home, '记忆/projects/orders/01_决策')
+        (old_copies / f'2026-01-01_old__{cid}.md').write_text(f'{needle} {secret_body}')
         backups_dir = layout.ensure_private_sub(self.home, 'Backups')
         backup_name = '20261226T010203000000.bundle.cms'
         (backups_dir / backup_name).write_bytes(b'opaque-cms-ciphertext')

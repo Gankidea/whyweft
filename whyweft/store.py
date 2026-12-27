@@ -10,7 +10,7 @@ from pathlib import Path
 from unicodedata import normalize
 import json
 
-from . import normalize as card_norm, search, vcs, weave
+from . import normalize as card_norm, policy, search, vcs, weave
 from .common import atomic, safe, dump, locked, read, read_cache, slug, fsync_dir
 from .layout import (
     CARD_ROOTS, CATS, GROUP_BY_CODE, GROUP_MARKER, LAYOUT_V2_MARKER, TOPICS,
@@ -250,6 +250,7 @@ def submit(home, tool, scope, data, *, state=None, trust=None, db=None):
     if signal in ('', 'ok', 'done', 'passed', 'thanks', '收到', '谢谢', '收到谢谢', '已完成',
                   '完成', '测试通过', '全部通过', '无变化', '同上', '继续', '好的'):
         return {'skipped': 'no_signal'}
+    card_norm.require_content(e)
     if db is not None:
         reason = _submission_check(db, e, data)
         if reason:
@@ -262,6 +263,8 @@ def submit(home, tool, scope, data, *, state=None, trust=None, db=None):
     warnings = card_norm.format_warnings(e, scope=scope, stripped_prefix=stripped_prefix)
     if warnings:
         out['warnings'] = warnings
+        if 'missing_sections' in warnings:
+            out['missing_sections'] = card_norm.missing_sections(e['body'])
     return out
 
 
@@ -636,13 +639,22 @@ def review_items(cards, decisions, events, pending, held, *, scope=None, show=Fa
         fw = card_norm.format_warnings(c)
         if fw:
             row['format_warnings'] = fw
+            if show:
+                diagnosis = card_norm.diagnose_card(dict(c, revision=1))
+                row['suggested_edit'] = {k: v for k, v in diagnosis['proposed'].items() if v != c[k]}
+                row['missing_sections'] = diagnosis['missing_sections']
         if explain:
             row['explanation'] = explain_proposal(c, cards, decisions, events, pending=pending, today=today)
         rows.append(row)
     return rows
 
 
-def _base_snapshot_detail(home, *, _verified=False, ctx=None):
+def reviewed_records(home, ctx):
+    """Recheck source proofs without touching the queue or writing verification caches."""
+    return _base_snapshot_detail(home, ctx=ctx, read_only=True)[:3]
+
+
+def _base_snapshot_detail(home, *, _verified=False, ctx=None, read_only=False):
     valid_ctx = ctx is not None and ctx.get('home') == Path(home).resolve()
     state = ctx['state'] if valid_ctx and ctx.get('state') is not None else None
     trust = ctx['trust'] if valid_ctx and ctx.get('trust') is not None else None
@@ -651,7 +663,7 @@ def _base_snapshot_detail(home, *, _verified=False, ctx=None):
         vcs.verify(home, state=state)
     cards, paths, decisions = records(home)
     events, proofs = {}, {}
-    for event, proof in vcs.envelopes(home, state=state, trust=trust, heads=heads):
+    for event, proof in vcs.envelopes(home, state=state, trust=trust, heads=heads, read_only=read_only):
         i = event['id']
         if i in events:
             raise ValueError('Duplicate event ID across tools')
@@ -1519,8 +1531,13 @@ def _write(home, changes, rows, action, paths, batch=None):
     head = vcs.head(home)
     updates: dict[Path, str | None] = {}
     destinations = set()
+    mode = policy.mode(home)
     for c in changes:
         check(c, c['category'] == '01')
+        if mode == 'personal' and c['scope'] not in policy.AREAS:
+            raise ValueError('Expected a personal area')
+        if action in ('create', 'edit', 'approve', 'import') and c['status'] != 'superseded':
+            policy.validate(c, mode)
         dest = path_for(home, c)
         key = normalize('NFC', str(dest)).casefold()
         old = paths.get(c['id'])
@@ -1662,7 +1679,7 @@ def _build_supersedes_changes(cards, new_card, old_ids, *, reason=None, today=No
     if new_card['category'] == '01' or new_card['status'] != 'active':
         raise ValueError('Replacement card must be an active non-identity card')
     day = today or now()
-    if new_card.get('valid_until') and new_card['valid_until'] <= day:
+    if any(new_card.get(k) and new_card[k] <= day for k in ('valid_until', 'review_due')):
         raise ValueError('Replacement card is expired')
     new_ref = f"{new_card['id']}@{new_card['revision']}"
     reason_text = _validate_reason(reason, default=f'已被 {new_ref} 替代')
@@ -1765,6 +1782,7 @@ def publish(home, batch, ids):
             raise ValueError('Existing topic: reconcile explicitly instead of importing')
         if as_card(e, imported=True)['id'] in cards:
             raise ValueError('Import ID already used')
+        policy.validate(e, policy.mode(home))
         originals.append(e)
     weave.selected(home, batch, ids)
     for e in originals:
@@ -1919,10 +1937,6 @@ def supersede(home, old_ids, by_id, *, reason=None, apply=None, today=None):
     updated_new = new_old.copy()
     updated_new['revision'] = new_old['revision'] + 1
     updated_new['supersedes'] = f"{new_id}@{new_old['revision']}"
-    updated_new['verified_at'] = day
-    updated_new['review_due'] = (
-        date.fromisoformat(day) + timedelta(days=PERIOD[updated_new['tier']])
-    ).isoformat()
 
     sup_cards = _build_supersedes_changes(cards, updated_new, old_ids, reason=reason, today=day)
     post_cards = dict(cards, **{c['id']: c for c in [updated_new, *sup_cards]})
@@ -1999,6 +2013,8 @@ def owner_change(home, action, cid, data=None, *, supersedes=None):
                 raise ValueError('Only editable fields are allowed')
             c.update(data)
         if action == 'withdraw':
+            if old['status'] == 'revoked':
+                return {'already_withdrawn': cid, 'revision': old['revision']}
             for k in _LIFECYCLE_FIELDS:
                 c.pop(k, None)
             c['revoked_at'] = now()
@@ -2018,7 +2034,7 @@ def owner_change(home, action, cid, data=None, *, supersedes=None):
                     raise ValueError('Wrong historical scope')
             for k in _LIFECYCLE_FIELDS:
                 c.pop(k, None)
-    if action in ('edit', 'restore'):
+    if action in ('edit', 'restore', 'withdraw'):
         c['supersedes'] = cid + '@' + str(old['revision'])
     c.update(id=cid, revision=old['revision'] + 1 if old else 1, verified_at=now(),
              status='revoked' if action == 'withdraw' else 'active')
@@ -2038,6 +2054,10 @@ def owner_change(home, action, cid, data=None, *, supersedes=None):
             post_cards = dict(cards, **{x['id']: x for x in changes})
             validate_links(post_cards, c)
     result = _write(home, changes, [], action, paths)
+    if action in ('create', 'edit'):
+        warnings = card_norm.format_warnings(c)
+        if warnings:
+            result['warnings'] = warnings
     if superseded_ids:
         result['superseded'] = superseded_ids
     return result

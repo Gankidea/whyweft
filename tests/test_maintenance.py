@@ -1,4 +1,5 @@
 import argparse
+import hashlib
 import io
 import json
 import os
@@ -157,95 +158,113 @@ class TestMaintenance(unittest.TestCase):
         self.call('daily')
         self.assertEqual(catalog.read_text(), 'owner notes')
 
-    def test_library_formats_existing_and_future_cards_without_changing_signed_files(self):
+    def _old_copy(self, rel, version='v2', body='old\n'):
+        root = self.h / '记忆'
+        page = root / rel
+        layout.ensure_private_sub(self.h, page.parent.relative_to(self.h))
+        name = f'{page.parent.name}/{page.name}' if version == 'v1' else rel
+        digest = hashlib.sha256((name + '\0' + body).encode()).hexdigest()
+        page.write_text(f'<!-- Whyweft reading {version} {digest} -->\n' + body)
+        page.chmod(0o600)
+        return page
+
+    def test_library_preview_never_writes_or_refreshes_copies(self):
         store.owner_change(self.h, 'profile', 'intro', 'private profile')
-        data = dict(scope='demo', category='21', title='回调 / 核验', body='首行\n## 旧标题\n末行',
-                    sources=['用例 A'], subject='demo/callback')
-        store.owner_change(self.h, 'create', 'sample', data)
+        store.owner_change(self.h, 'create', 'sample', dict(
+            scope='demo', category='21', title='回调核验', body='首行', subject='demo/callback'))
         store.submit(self.h, 'codex', 'demo', dict(task='test', stage='test',
                                                    title='pending', body='unreviewed'))
+        store.flush(self.h)
+        (self.h / 'Workspace/vcs/checked.json').unlink(missing_ok=True)
+        index = self._old_copy('README.md')
+        def state():
+            return {p: (p.stat().st_mtime_ns, p.stat().st_size) for p in self.h.rglob('*')}
+        before = state()
+        listing = self.call('library')
+        self.assertTrue(listing['read_only'])
+        self.assertEqual(listing['cards'], 1)
+        self.assertEqual(state(), before)
+        for forbidden in ('private profile', 'pending', 'unreviewed', '首行'):
+            self.assertNotIn(forbidden, str(listing))
+        store.owner_change(self.h, 'edit', 'sample', dict(category='03', title='决策'))
+        self.assertNotIn('library', self.call('tick'))
+        self.assertEqual(self.call('library')['originals'][0]['revision'], 2)
+        store.owner_change(self.h, 'withdraw', 'sample')
+        self.assertNotIn('library', self.call('daily'))
+        self.assertEqual(self.call('library')['cards'], 0)
+        self.assertEqual(index.stat().st_mtime_ns, before[index][0])
+        self.assertEqual(list(index.parent.iterdir()), [index])
+        self.assertNotIn('(记忆/', (self.h/'记忆目录.md').read_text())
+
+    def test_library_retirement_checks_access_and_exact_reviewed_files(self):
+        store.owner_change(self.h, 'create', 'memo', dict(scope='demo', category='05', title='旧', body='原稿'))
         head = vcs.head(self.h)
         root = self.h / '记忆'
-        self.assertEqual(self.call('library')['cards'], 1)
-        self.assertEqual([p.name for p in root.iterdir() if p.is_dir()], ['projects'])
-        page, = (root / 'projects/demo/04_知识').glob('*__sample.md')
-        text = page.read_text()
-        self.assertIn('# 【demo·知识】回调 / 核验', text)
-        self.assertEqual([s for s in text.splitlines() if s.startswith('## ')],
-                         ['## 摘要', '## 正文', '## 依据', '## 适用边界'])
-        self.assertIn('    ## 旧标题', text)
-        self.assertIn('用例 A', text)
-        readme = (root / 'README.md').read_text()
-        plan = (root / '原件迁移预览.md').read_text()
-        self.assertIn(page.name, readme)
-        self.assertIn(page.name, plan)
-        self.assertIn(head, plan)
-        for forbidden in ('private profile', 'pending', 'unreviewed'):
-            self.assertNotIn(forbidden, text + readme + plan)
-        self.assertEqual(self.call('library')['written'], 0)
-        self.assertEqual(vcs.head(self.h), head)
-        vcs.verify(self.h)
-        store.owner_change(self.h, 'edit', 'sample', dict(category='03', title='决策'))
-        self.call('tick')
-        self.assertFalse(page.exists())
-        page, = (root / 'projects/demo/01_决策').glob('*__sample.md')
-        self.assertIn('sample@2', page.read_text())
-        store.owner_change(self.h, 'withdraw', 'sample')
-        self.call('daily')
-        self.assertFalse(page.exists())
-        self.assertFalse(page.parent.exists())
-        self.assertFalse((root / 'projects').exists())
-
-    def test_library_checks_access_and_preserves_previous_links_on_publish_failure(self):
-        store.owner_change(self.h, 'create', 'memo', dict(scope='demo', category='05', title='OLD', body='原稿'))
-        root = self.h / '记忆'
+        page = self._old_copy('04_知识/2026-01-01_旧__memo.md', 'v1')
+        self._old_copy('原件迁移预览.md', 'v1')
+        self._old_copy('global/01_决策/2026-01-01_旧__g.md')
+        self._old_copy('projects/demo/03_方法/2026-01-01_旧__memo.md')
+        info = self.call('library')
+        self.assertEqual(len(info['managed']), 4)
         with patch('whyweft.api.check_read_access', side_effect=ValueError('expired')):
             with self.assertRaises(ValueError):
-                self.call('library')
-        self.assertFalse(root.exists())
-        self.call('library')
-        old, = root.rglob('*__memo.md')
-        store.owner_change(self.h, 'edit', 'memo', dict(title='NEW'))
-        with patch('whyweft.library.atomic', side_effect=OSError('no space')):
-            with self.assertRaises(OSError):
-                self.call('library')
-        self.assertTrue(old.is_file())
-        self.assertIn(old.name, (root / '原件迁移预览.md').read_text())
-        self.call('library')
-        self.assertFalse(old.exists())
-
-    def test_library_retries_interrupted_withdrawal(self):
-        from whyweft import library
-        store.owner_change(self.h, 'create', 'old', dict(scope='demo', category='21', title='旧', body='旧文'))
-        self.call('library')
-        page, = (self.h / '记忆').rglob('*__old.md')
-        store.owner_change(self.h, 'withdraw', 'old')
-        unlink = Path.unlink
-        def fail_once(path, **kwargs):
-            if path == page:
-                raise OSError('interrupted')
-            return unlink(path, **kwargs)
-        with patch.object(Path, 'unlink', fail_once), self.assertRaises(OSError):
-            library.refresh(self.h, automatic=True)
+                self.call('library', '--retire', info['retire_digest'])
         self.assertTrue(page.exists())
-        library.refresh(self.h, automatic=True)
-        self.assertFalse(page.exists())
+        self._old_copy('README.md')
+        with self.assertRaisesRegex(ValueError, 'Review library'):
+            self.call('library', '--retire', info['retire_digest'])
+        self.assertTrue(page.exists())
+        confirmed = self.call('library')['retire_digest']
+        result = self.call('library', '--retire', confirmed)
+        self.assertEqual(result['removed'], 5)
+        self.assertFalse(root.exists())
+        self.assertIsNone(self.call('library')['retire_digest'])
+        self.assertEqual(vcs.head(self.h), head)
+        vcs.verify(self.h)
 
-    def test_library_protects_local_notes_and_refuses_linked_directories(self):
-        store.owner_change(self.h, 'create', 'note',
-                           dict(scope='global', category='05', title='手记', body='初稿'))
-        self.call('library')
-        root = self.h / '记忆'
-        page, = root.rglob('*__note.md')
+    def test_library_retries_interrupted_retirement_after_new_preview(self):
+        first = self._old_copy('README.md')
+        last = self._old_copy('原件迁移预览.md')
+        approved = self.call('library')['retire_digest']
+        unlink = os.unlink
+        def fail_once(name, **kwargs):
+            if name == last.name:
+                raise OSError('interrupted')
+            return unlink(name, **kwargs)
+        with patch.object(os, 'unlink', fail_once), self.assertRaises(OSError):
+            self.call('library', '--retire', approved)
+        self.assertFalse(first.exists())
+        self.assertTrue(last.exists())
+        with self.assertRaises(ValueError):
+            self.call('library', '--retire', approved)
+        self.call('library', '--retire', self.call('library')['retire_digest'])
+        self.assertFalse(last.parent.exists())
+
+    def test_library_protects_local_notes_links_and_edited_pages(self):
+        old = self._old_copy('README.md')
+        page = self._old_copy('global/01_决策/2026-01-01_测试__note.md')
+        reviewed = self.call('library')['retire_digest']
         page.write_text(page.read_text() + 'owner note')
         with self.assertRaises(ValueError):
-            self.call('library')
+            self.call('library', '--retire', reviewed)
+        self.assertTrue(old.exists())
+        root = self.h / '记忆'
+        note = root / 'custom.md'
+        note.write_text('custom')
+        linked = self._old_copy('原件迁移预览.md')
+        (self.root / 'linked').hardlink_to(linked)
+        (root / 'projects').symlink_to(self.root)
+        unknown = self._old_copy('notes/01_决策/2026-01-01_自写__personal.md')
+        info = self.call('library')
+        self.assertEqual(info['managed'], ['README.md'])
+        self.assertCountEqual(info['preserved'], [
+            'notes', 'projects', '原件迁移预览.md', 'custom.md', page.relative_to(root).as_posix()])
+        self.call('library', '--retire', info['retire_digest'])
         self.assertTrue(page.read_text().endswith('owner note'))
-        page.parent.rename(self.h / 'saved')
-        page.parent.symlink_to(self.root, target_is_directory=True)
-        with self.assertRaises(ValueError):
-            self.call('library')
-        self.assertFalse((self.root / page.name).exists())
+        self.assertEqual(note.read_text(), 'custom')
+        self.assertTrue((root / 'projects').is_symlink())
+        self.assertTrue(unknown.exists())
+        self.assertTrue(linked.exists())
 
     def test_library_flags_expired_and_invalid_dependencies_for_owner(self):
         data = dict(scope='demo', category='21', title='原因', body='内容')
@@ -254,8 +273,8 @@ class TestMaintenance(unittest.TestCase):
         self.assertEqual(self.call('library')['cards'], 2)
         store.owner_change(self.h, 'edit', 'parent', dict(valid_until='2001-01-01'))
         self.assertEqual(self.call('library')['review'], 2)
-        for page in (self.h / '记忆').rglob('*__*.md'):
-            self.assertIn('待复核', page.read_text())
+        self.assertTrue(all(row['review'] for row in self.call('library')['originals']))
+        self.assertFalse((self.h / '记忆').exists())
 
     def test_guarded_revision_inherits_unspecified_metadata_and_retry(self):
         data = dict(scope='demo', category='21', subject='demo/flow', tier='long',

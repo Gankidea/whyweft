@@ -95,7 +95,7 @@ class BridgeTest(unittest.TestCase):
 
     def test_broker_citation_requires_original_grant_and_live_version(self):
         card = self.writer.parent / 'card.json'
-        atomic(card, dump(dict(title='Sample', category='05', scope='global', body='Shared')))
+        atomic(card, dump(dict(title='Sample: Shared', subject='sample/record', category='05', scope='global', body='## 结论\nShared\n## 依据\nSample\n## 适用边界\nTest')))
         self.cli('create', 'shared', '--file', card, owner=True)
         other = self.writer.parent / 'other'
         self.cli('grant', 'codex', 'a', '--write', '--credential', other, '--socket', self.sock)
@@ -170,7 +170,7 @@ class BridgeTest(unittest.TestCase):
     def test_global_approved_visible_without_cross_project_or_draft_leakage(self):
         draft = self.writer.parent / 'card.json'
         for scope in ('global', 'a', 'b'):
-            atomic(draft, dump(dict(title=scope, category='05', scope=scope, body='notes-'+scope)))
+            atomic(draft, dump(dict(title='Scope: '+scope, subject='sample/record', category='05', scope=scope, body='## 结论\nnotes-'+scope+'\n## 依据\nSample\n## 适用边界\nTest')))
             self.cli('create','card_'+scope,'--file',draft,owner=True)
         self.cli('call','codex','global','submit',data=dump(self.event))
         self.cli('client','--credential',self.writer,'submit',dump(self.event))
@@ -196,8 +196,8 @@ class BridgeTest(unittest.TestCase):
     def test_local_search_aliases_are_global_only_and_refresh(self):
         draft = self.writer.parent / 'card.json'
         for scope in ('global', 'a'):
-            atomic(draft, dump(dict(title=scope, subject='plan/review', category='05',
-                                    scope=scope, body='复查方案')))
+            atomic(draft, dump(dict(title='Scope: '+scope, subject='plan/review', category='05',
+                                    scope=scope, body='## 结论\n复查方案\n## 依据\nSample\n## 适用边界\nTest')))
             self.cli('create','plan_'+scope,'--file',draft,owner=True)
         def lookup():
             return self.cli('client', '--credential', self.writer, 'search',

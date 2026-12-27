@@ -1,4 +1,4 @@
-"""Isolated unit tests for Batch R1: zero-empty-dir lazy layout, 3-gen paths, compact-layout, and reading mirror."""
+"""Isolated unit tests for Batch R1: zero-empty-dir lazy layout, 3-gen paths, compact-layout, and original navigation."""
 from datetime import date
 import os
 from pathlib import Path
@@ -392,7 +392,7 @@ class LayoutV2Test(unittest.TestCase):
         self.assertFalse((b2 / 'projects').exists())
         vcs.verify(h2)
 
-    def test_library_v2_mirror_v16_cleanup_and_tamper_guard(self):
+    def test_library_lists_originals_only_and_daily_links_directly(self):
         store.owner_change(self.home, 'profile', 'intro', 'private profile')
         store.owner_change(self.home, 'create', 'g1', dict(
             scope='global', category='05', title='全局规范', body='全局正文'))
@@ -401,45 +401,19 @@ class LayoutV2Test(unittest.TestCase):
         store.owner_change(self.home, 'create', 'b1', dict(
             scope='beta', category='21', title='Beta 知识', body='Beta 正文'))
 
-        # Seed a legacy V1.6 managed reading copy to verify clean upgrade & stale folder removal.
-        root = self.home / '记忆'
-        root.mkdir(mode=0o700)
-        os.chmod(root, 0o700)
-        legacy_dir = root / '04_知识'
-        legacy_dir.mkdir(mode=0o700)
-        os.chmod(legacy_dir, 0o700)
-        legacy_page = legacy_dir / '2026-01-01_old__legacy.md'
-        atomic(legacy_page, library._managed_v1(legacy_page, '# old\n'))
-
-        res = library.refresh(self.home)
+        res = library.inspect(self.home)
         self.assertEqual(res['cards'], 3)
-        self.assertEqual(res['removed'], 1)
-        self.assertFalse(legacy_dir.exists())
-
-        # Exact 1:1 mirror with Brain/ for every active non-profile card.
-        cards, paths, _ = store.records(self.home)
-        for cid in ('g1', 'a1', 'b1'):
-            rel = paths[cid].relative_to(self.home / 'Brain')
-            self.assertTrue((root / rel).is_file(), str(rel))
-        self.assertFalse((root / '01_身份').exists())
-
-        readme_text = (root / 'README.md').read_text()
-        plan_text = (root / '原件迁移预览.md').read_text()
-        self.assertIn('### 全局共享（global）', readme_text)
-        self.assertIn('### 项目 alpha', readme_text)
-        self.assertIn('### 项目 beta', readme_text)
-        self.assertIn('已归位', readme_text)
-        self.assertNotIn('private profile', readme_text + plan_text)
-
-        # Daily catalog links to unified 记忆/README.md.
+        self.assertEqual({row['scope'] for row in res['originals']}, {'alpha', 'beta', 'global'})
+        self.assertNotIn('private profile', str(res))
+        self.assertNotIn('全局正文', str(res))
+        for row in res['originals']:
+            self.assertTrue(row['path'].startswith('Brain/'))
+            self.assertTrue((self.home / row['path']).is_file())
         maintenance._daily(self.home, date.today())
-        self.assertIn('(记忆/README.md)', (self.home / '记忆目录.md').read_text())
-
-        # Tampering with 记忆/README.md is blocked without overwriting owner edits.
-        (root / 'README.md').write_text(readme_text + '\nowner manual edit\n')
-        with self.assertRaisesRegex(ValueError, 'manual edits'):
-            library.refresh(self.home)
-        self.assertIn('owner manual edit', (root / 'README.md').read_text())
+        text = (self.home / '记忆目录.md').read_text()
+        self.assertEqual(text.count('](Brain/'), 3)
+        self.assertNotIn('(记忆/', text)
+        self.assertFalse((self.home / '记忆').exists())
 
     def test_symlink_and_customized_nav_safety_guards(self):
         outside = self.root / 'outside_sym'
@@ -467,18 +441,21 @@ class LayoutV2Test(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Preserve customized navigation'):
             layout.compact(self.home)
 
-        # Nested symlink in reading directory (记忆/projects) is rejected cleanly.
+        # Nested symlink in reading directory (记忆/projects) is preserved without traversal.
         store.owner_change(self.home, 'create', 'a1', dict(
             scope='alpha', category='03', title='测试', body='正文'))
         root = self.home / '记忆'
         root.mkdir(mode=0o700)
         os.chmod(root, 0o700)
         (root / 'projects').symlink_to(outside)
-        with self.assertRaisesRegex(ValueError, 'Unexpected reading directory link'):
-            library.refresh(self.home)
+        self.assertEqual(library.inspect(self.home)['preserved'], ['projects'])
         self.assertEqual(list(outside.iterdir()), [])
+        root.rename(self.home / 'saved')
+        root.symlink_to(outside)
+        with self.assertRaisesRegex(ValueError, 'Unexpected reading directory link'):
+            library.inspect(self.home)
 
-    def test_ensure_private_sub_rejects_traversal_and_library_uses_conclusion_summary(self):
+    def test_ensure_private_sub_rejects_traversal_and_library_omits_body(self):
         # ensure_private_sub rejects absolute paths and '..' traversal before touching parent modes.
         self.root.chmod(0o755)
         for bad_rel in ('../escape', '/tmp/escape', 'Workspace/../Private'):
@@ -487,17 +464,16 @@ class LayoutV2Test(unittest.TestCase):
                     layout.ensure_private_sub(self.home, bad_rel)
         self.assertEqual(stat.S_IMODE(self.root.lstat().st_mode), 0o755)
 
-        # library reading copy uses clean ## 结论 summary for V2 structured cards.
+        # Even structured cards expose no body or excerpts in the inventory.
         store.owner_change(self.home, 'create', 'struct_1', dict(
             scope='alpha', category='03', subject='arch/mirror',
             title='阅读镜像：优先提取结论摘要',
             body='## 结论\n通过 **1:1 镜像** 保持目录一致。\n\n## 依据\n- 实测。\n\n## 适用边界\n- 适用条件：V2。',
         ))
-        library.refresh(self.home)
-        page, = (self.home / '记忆/projects/alpha/01_决策').glob('*__struct_1.md')
-        text = page.read_text(encoding='utf-8')
-        self.assertIn('原文摘录　通过 1:1 镜像 保持目录一致。', text)
-        self.assertNotIn('原文摘录　## 结论', text)
+        result = library.inspect(self.home)
+        self.assertEqual(result['originals'][0]['subject'], 'arch/mirror')
+        self.assertNotIn('实测', str(result))
+        self.assertFalse((self.home / '记忆').exists())
 
 
 if __name__ == '__main__':

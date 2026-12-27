@@ -7,7 +7,7 @@ import sqlite3
 import subprocess
 import sys
 
-from . import __version__, api, bridge, bundle, doctor, hosts, layout, maintenance, normalize, receipts, retrieval, store, vcs, weave
+from . import __version__, api, bridge, bundle, doctor, hosts, layout, maintenance, normalize, policy, receipts, retrieval, store, vcs, weave
 from .common import artifact_loads, dump, locked, slug
 
 
@@ -23,6 +23,10 @@ def cli():
     compact.set_defaults(handler=lambda h, a: layout.compact(h, a.apply))
     init = sub.add_parser('init', help='Create a local vault using WHYWEFT_OWNER_KEY')
     init.add_argument('--device', required=True)
+    init.add_argument('--personal', action='store_true', help='Initialize a separate, local-only personal vault')
+    fmt = sub.add_parser('enforce-format', help='Preview or sign the 3+1 card policy for an existing vault')
+    fmt.add_argument('--apply', metavar='REVIEWED_HEAD')
+    fmt.set_defaults(handler=lambda h, a: policy.enforce(h, a.apply))
     for cmd in ('status', 'sync', 'reindex'):
         sub.add_parser(cmd)
     sub.add_parser('review-queue', help='Owner-only compact list of pending proposals')
@@ -72,6 +76,9 @@ def cli():
                            help='Atomically mark one or more old active card IDs as superseded by this card')
         if cmd == 'withdraw':
             a.add_argument('--reason', help='Optional reason for logical withdrawal')
+            choice = a.add_mutually_exclusive_group()
+            choice.add_argument('--preview', action='store_true', help='Show affected references before withdrawal')
+            choice.add_argument('--apply', metavar='REVIEWED_HEAD', help='Withdraw against reviewed main only')
         if cmd == 'restore':
             a.add_argument('commit', nargs='?')
     batch = sub.add_parser('publish-import', help='Sign exactly the selected candidate IDs')
@@ -111,10 +118,19 @@ def run(h, a):
         key = os.environ.get('WHYWEFT_OWNER_KEY')
         if not key:
             raise ValueError('Specify WHYWEFT_OWNER_KEY (OpenSSH Ed25519)')
-        return layout.initialize(h, Path(key).expanduser().resolve(), a.device)
+        if a.personal and any((p / 'Workspace/vcs/state.json').is_file() for p in h.parents):
+            raise ValueError('Choose a separate home outside the existing vault')
+        return layout.initialize(h, Path(key).expanduser().resolve(), a.device,
+                                 card_policy=policy.PERSONAL if a.personal else policy.STANDARD)
+    if cmd == 'normalize-cards' and a.check_draft:
+        return a.handler(h, a)
     if cmd not in ('discover', 'device-key', 'join', 'client', 'mcp', 'doctor', 'verify-backup', 'verify-bundle'):
         if not (h / 'Workspace/vcs/state.json').is_file():
             raise ValueError('Initialize a vault first')
+    if cmd in ('call', 'project', 'profile', 'remote', 'upgrade-hosts', 'export-bundle',
+               'schedule', 'review-bridge', 'first-weave', 'stage-import', 'publish-import', 'collect-import'):
+        if policy.mode(h) == 'personal':
+            raise ValueError('Command unavailable in a local personal vault')
     if hasattr(a, 'handler'):
         return a.handler(h, a)
     if cmd == 'call':
@@ -162,6 +178,19 @@ def run(h, a):
     if cmd == 'restore':
         data = a.commit
     if cmd == 'withdraw':
+        if a.preview or a.apply is not None:
+            vcs.verify(h)
+            head = vcs.head(h)
+            if a.preview:
+                cards = store.records(h)[0]
+                old = cards[slug(a.id)]
+                if old['category'] == '01':
+                    raise ValueError('Use the separate profile command')
+                return dict(head=head, id=a.id, scope=old['scope'], revision=old['revision'],
+                            status=old['status'], affected_dependents=store.active_dependents(cards, [a.id]),
+                            applied=False, history_retained=True)
+            if head != a.apply:
+                raise ValueError('Review withdrawal again against current main')
         data = a.reason
     return store.owner_change(h, cmd, a.id, data, supersedes=getattr(a, 'supersedes', None))
 
@@ -171,7 +200,7 @@ def main():
     a = cli().parse_args()
     home = a.home.expanduser().absolute() if a.command == 'doctor' else a.home.expanduser().resolve()
     try:
-        if getattr(a, 'unlocked', False) or a.command == 'discover':
+        if getattr(a, 'unlocked', False) or a.command == 'discover' or getattr(a, 'check_draft', None):
             result = run(home, a)
         else:
             with locked(home):

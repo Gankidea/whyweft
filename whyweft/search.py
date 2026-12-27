@@ -539,6 +539,7 @@ def _candidates(conn, scopes, pending, day, units, subject, bound, exact, catego
     else:
         base = "cards.scope=? AND cards.pending=? AND cards.status='active' AND cards.expires>?"
         order_clause = "conflict DESC,created DESC,id"
+    base += " AND cards.category!='01'"
     categories = GROUPS.get(category, (category,)) if category else ()
     if categories:
         base += " AND cards.category IN (" + ",".join("?" for _ in categories) + ")"
@@ -660,7 +661,7 @@ def query(db, scope, text, *, limit=5, pending=False, today=None, symbol=None, c
         score = (.60 * similarity + .25 * freshness + .15 * used) * _STATUS_WEIGHT.get(status, 1.0)
         doc["score"] = round(score, 6)
         inactive = 0 if status == "active" else 1
-        order: tuple[int, int, int, float, str] | tuple[int, int, tuple[int, ...], str]
+        order: tuple[int, int, int, int, float, str] | tuple[int, int, tuple[int, ...], str]
         if units:
             match = subject == _norm(doc.get("subject", ""))
             doc["reason"] = f"命中 {hits}/{len(units)}，距核验或记录 {age} 天，近期引用 {uses.get(key, 0)} 次"
@@ -668,7 +669,8 @@ def query(db, scope, text, *, limit=5, pending=False, today=None, symbol=None, c
                 doc["reason"] = "中文分词匹配，" + doc["reason"]
             if status in _STATUS_LABEL:
                 doc["reason"] = _STATUS_LABEL[status] + "，" + doc["reason"]
-            order = (inactive, -match, -hits, -score, key)
+            local_match = match and doc["scope"] == scope
+            order = (inactive, -match, -local_match, -hits, -score, key)
         else:
             if status in _STATUS_LABEL:
                 doc["reason"] = _STATUS_LABEL[status]

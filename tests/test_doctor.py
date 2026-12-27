@@ -57,8 +57,8 @@ class DoctorTest(unittest.TestCase):
 
         card_draft = self.root / 'card.json'
         card_draft.write_text(dump({
-            'scope': 'demo', 'title': '敏感正文测试', 'category': '21',
-            'body': 'SECRET_CARD_BODY_MARKER',
+            'scope': 'demo', 'title': '敏感正文测试：隔离', 'subject': 'sample/privacy', 'category': '21',
+            'body': '## 结论\nSECRET_CARD_BODY_MARKER\n## 依据\nSample\n## 适用边界\nTest',
         }))
         self.cli('create', 'c_secret', '--file', str(card_draft))
         self.cli('reindex')

@@ -1,5 +1,5 @@
 """Batch R4 tests: retrieval overview (project_index/subjects/index_only),
-whitelist explicit project switching (Option 3A), local count-only alerts, and protocol 1.5.0."""
+whitelist explicit project switching (Option 3A), local count-only alerts, and protocol 1.6.0."""
 from datetime import date, timedelta
 import json
 import os
@@ -13,7 +13,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from tests.test_end_to_end import WorkflowCase
-from whyweft import activity, api, bridge, doctor, hosts, layout, maintenance, retrieval, store
+from whyweft import activity, api, bridge, doctor, hosts, layout, maintenance, retrieval, search, store
 from whyweft.common import atomic, dump, read
 
 
@@ -71,6 +71,77 @@ class OpenOverviewAndIndexOnlyTests(WorkflowCase):
         self.assertEqual([r['id'] for r in opened['project_index']], ['live'])
         self.assertEqual(opened['subjects'], ['sys/live'])
 
+    def test_open_covers_both_directories_with_long_titles_and_receipt(self):
+        db = self.root / 'briefing.sqlite'
+        docs = [
+            dict(id=f'c_{prefix}{i:027x}', scope=scope, revision=1, category='03',
+                 subject=f'policy/{prefix}-review-schedule-{i:02d}', tier='long',
+                 created_at=store.now(), title=f'复核{i:02d}：' + '按适用范围定期核对。' * 6,
+                 body='## 结论\n' + '定期核对变更依据与适用范围。' * 5)
+            for scope, prefix, count in [('orders', 'a', 18), ('global', 'b', 15)]
+            for i in range(count)
+        ]
+        search.rebuild(db, docs)
+        for receipt in (False, True):
+            result = api.call(self.home, 'codex', 'orders', 'open', {'receipt': receipt},
+                              db=db, grant_id='demo', expiring=True, scope_source='cwd')
+            self.assertLessEqual(len(dump(result).encode()), 6144)
+            self.assertEqual(result['grant_warning'], 'expires_within_24h')
+            for key, scope in [('project_index', 'orders'), ('global_index', 'global')]:
+                self.assertFalse(result[key + '_truncated'])
+                self.assertEqual({(row['id'], row['revision']) for row in result[key]},
+                                 {(doc['id'], 1) for doc in docs if doc['scope'] == scope})
+                self.assertTrue(all(row['title'].startswith('复核') for row in result[key]))
+            self.assertTrue(result['approved'])
+            if receipt:
+                self.assertTrue(retrieval.verify(result))
+                row = result['approved'][0]
+                self.assertEqual(retrieval.citation(result['receipt']['id'], 'demo', 'orders',
+                                                    row['id'], 1), result['receipt']['digest'])
+                hidden = next(d for d in docs if d['id'] not in {r['id'] for r in result['approved']})
+                with self.assertRaises(ValueError):
+                    retrieval.citation(result['receipt']['id'], 'demo', 'orders', hidden['id'], 1)
+
+    def test_directories_survive_two_pending_revisions(self):
+        def row(i, pending=False):
+            return dict(id=('p_' + str(i).zfill(32) if pending else 'c_' + str(i).zfill(28)),
+                        scope='example', revision=2, title='接续记录：' + '核实范围和版本' * 5,
+                        summary='实际验证结果' * 6, category='40', sources=['public-source-' * 2],
+                        reason='recent', created_at='2026-01-01')
+        pending = [dict(row(i, True), tool='codex', conflict=True, base=2,
+                        target=row(i)['id'], status='未核实') for i in range(2)]
+        result = dict(head='a'*40, watermark='b'*64, route='规'*218, profile={},
+                      last_sync='2026-01-01T00:00:00+00:00', conflicts=2,
+                      project_scope='example', scope_source='cwd', pending=pending,
+                      approved=[row(0), dict(row(1), scope='global')],
+                      project_index=[dict(id=row(i)['id'], revision=2, group='记录',
+                                          subject=f'example-topic/detail-{i:02d}', title='项目标题'*10)
+                                     for i in range(18)],
+                      global_index=[dict(id=row(i+18)['id'], revision=2, title='共享标题'*10)
+                                    for i in range(15)], subjects=[], subjects_truncated=True,
+                      project_index_truncated=False, global_index_truncated=False)
+        retrieval.attach(result, 'open', {}, 'example', result['head'], result['watermark'],
+                         '2026-01-01', 'demo')
+        self.assertTrue(retrieval.verify(result))
+        self.assertLessEqual(len(dump(result).encode()), 6144)
+        self.assertEqual((len(result['project_index']), len(result['global_index'])), (18, 15))
+        self.assertEqual([p['status'] for p in result['pending']], ['未核实'] * 2)
+        self.assertTrue(all(p['conflict'] and p['target'] and p['summary'] for p in result['pending']))
+
+    def test_matching_subject_is_a_scope_hint_not_a_pending_conflict(self):
+        self.create('local', subject='review/cycle')
+        self.create('shared', scope='global', subject='review/cycle')
+        self.create('other', scope='elsewhere', subject='review/cycle')
+        opened = self.call('open')
+        self.assertTrue(opened['project_index'][0]['also_global'])
+        self.assertEqual(opened['conflicts'], 0)
+        self.assertNotIn('also_global', dump(self.call('open', global_only=True)))
+        page = self.call('search', index_only=True)
+        self.assertEqual({row['id']: row['scope'] for row in page['approved']},
+                         {'local': 'orders', 'shared': 'global'})
+        store.demote(self.home, 'shared', reason='低频')
+        self.assertNotIn('also_global', self.call('open')['project_index'][0])
+
     def test_open_respects_6144_budget_under_heavy_project_and_global_load(self):
         for i in range(18):
             self.create(f'g{i:02d}', scope='global', subject=f'shared/rule-{i:02d}',
@@ -127,8 +198,8 @@ class OpenOverviewAndIndexOnlyTests(WorkflowCase):
         self.assertLessEqual(len(opened['project_index']), 32)
         self.assertTrue(opened['project_index_truncated'])
 
-    def test_retrieval_attach_trims_project_index_then_subjects_then_global_index(self):
-        # Case 1: Only project_index needs trimming.
+    def test_retrieval_attach_shortens_titles_before_evicting_either_directory(self):
+        # Case 1: Shortening the directory titles is sufficient for both scopes.
         res1 = dict(
             approved=[dict(id='a', revision=1)], pending=[], head='h', watermark='w',
             global_index=[dict(id=f'g{i}', revision=1, title='全局' * 15) for i in range(10)],
@@ -141,12 +212,14 @@ class OpenOverviewAndIndexOnlyTests(WorkflowCase):
         )
         retrieval.attach(res1, 'open', {}, 'orders', 'h', 'w', '2026-12-26', 'g')
         self.assertLessEqual(len(dump(res1).encode()), 6144)
-        self.assertTrue(res1['project_index_truncated'])
+        self.assertFalse(res1['project_index_truncated'])
+        self.assertEqual(len(res1['project_index']), 30)
+        self.assertTrue(res1['project_index'][0]['title'].endswith('…'))
         self.assertFalse(res1['subjects_truncated'])
         self.assertFalse(res1['global_index_truncated'])
         self.assertTrue(retrieval.verify(res1))
 
-        # Case 2: project_index exhausted, then subjects trimmed before global_index.
+        # Case 2: A large shared directory must not crowd out the only project row.
         res2 = dict(
             approved=[dict(id='a', revision=1)], pending=[], head='h', watermark='w',
             global_index=[dict(id=f'g{i}', revision=1, title='全局' * 35) for i in range(20)],
@@ -158,9 +231,9 @@ class OpenOverviewAndIndexOnlyTests(WorkflowCase):
         )
         retrieval.attach(res2, 'open', {}, 'orders', 'h', 'w', '2026-12-26', 'g')
         self.assertLessEqual(len(dump(res2).encode()), 6144)
-        self.assertEqual(res2['project_index'], [])
-        self.assertTrue(res2['project_index_truncated'])
-        self.assertTrue(res2['subjects_truncated'])
+        self.assertEqual([row['id'] for row in res2['project_index']], ['p0'])
+        self.assertFalse(res2['project_index_truncated'])
+        self.assertFalse(res2['subjects_truncated'])
         self.assertFalse(res2['global_index_truncated'])
         self.assertTrue(retrieval.verify(res2))
 
@@ -173,14 +246,14 @@ class OpenOverviewAndIndexOnlyTests(WorkflowCase):
 
         page1 = self.call('search', index_only=True, offset=0, receipt=True)
         self.assertTrue(page1['index_only'])
-        self.assertGreaterEqual(len(page1['approved']), 35)
+        self.assertGreaterEqual(len(page1['approved']), 30)
         self.assertLessEqual(len(dump(page1['approved']).encode()), 4096)
         self.assertTrue(page1['truncated'])
         self.assertEqual(page1['next_offset'], len(page1['approved']))
         self.assertTrue(retrieval.verify(page1))
         self.assertNotIn('SECRET_BODY_TEXT_', dump(page1))
         for row in page1['approved']:
-            self.assertEqual(set(row.keys()), {'id', 'revision', 'group', 'subject', 'title', 'status'})
+            self.assertEqual(set(row.keys()), {'id', 'revision', 'scope', 'group', 'subject', 'title', 'status'})
             self.assertNotIn('body', row)
             self.assertNotIn('summary', row)
             self.assertNotIn('sources', row)
@@ -267,12 +340,13 @@ class ExplicitProjectSwitchTests(unittest.TestCase):
 
         card = self.root / 'card.json'
         for cid, scope, subj, title in [
-            ('card_alpha', 'alpha', 'alpha/arch', 'Alpha 架构：独立隔离'),
-            ('card_beta', 'beta', 'beta/arch', 'Beta 架构：独立隔离'),
-            ('card_gamma', 'gamma', 'gamma/secret', 'Gamma 机密：未授权不可见'),
-            ('card_global', 'global', 'global/rule', '全局规则：通用约束'),
+            ('card_alpha', 'alpha', 'arch/local', 'Alpha 架构：独立隔离'),
+            ('card_beta', 'beta', 'arch/local', 'Beta 架构：独立隔离'),
+            ('card_gamma', 'gamma', 'arch/restricted', 'Gamma 机密：未授权不可见'),
+            ('card_global', 'global', 'policy/shared', '全局规则：通用约束'),
         ]:
-            atomic(card, dump(dict(title=title, subject=subj, category='05', scope=scope, body=title + '正文')))
+            body = f'## 结论\n{title}。\n\n## 依据\n- 合成授权测试。\n\n## 适用边界\n- 当前范围。'
+            atomic(card, dump(dict(title=title, subject=subj, category='05', scope=scope, body=body)))
             self.cli('create', cid, '--file', str(card), owner=True)
 
     def cli(self, *args, owner=False, fail=False, cwd=None):
@@ -357,7 +431,7 @@ class ExplicitProjectSwitchTests(unittest.TestCase):
         exp_a = self.call('explicit.key', 'open', {'project': 'alpha'}, cwd=self.unregistered)
         self.assertEqual((exp_a['project_scope'], exp_a['scope_source']), ('alpha', 'explicit'))
         self.assertEqual([r['id'] for r in exp_a['project_index']], ['card_alpha'])
-        self.assertEqual(exp_a['subjects'], ['alpha/arch'])
+        self.assertEqual(exp_a['subjects'], ['arch/local'])
 
         exp_b = self.call('explicit.key', 'open', {'project': 'beta'}, cwd=self.unregistered)
         self.assertEqual((exp_b['project_scope'], exp_b['scope_source']), ('beta', 'explicit'))
@@ -666,9 +740,9 @@ class LocalAlertTests(WorkflowCase):
             state_path.rmdir()
 
 
-class ProtocolV150Tests(unittest.TestCase):
-    def test_protocol_v150_constants_and_route_budget(self):
-        self.assertEqual(layout.PROTOCOL_VERSION, '1.5.0')
+class ProtocolV160Tests(unittest.TestCase):
+    def test_protocol_v160_constants_and_route_budget(self):
+        self.assertEqual(layout.PROTOCOL_VERSION, '1.6.0')
         self.assertLessEqual(len(layout.ROUTE.encode('utf-8')), 1024)
         for token in ('project_index', 'subjects', 'index_only', 'include_demoted', 'project', 'expected_scope'):
             self.assertIn(token, layout.PROTOCOL)
@@ -698,7 +772,7 @@ class ProtocolV150Tests(unittest.TestCase):
 
             with patch.multiple(hosts, HOME=root, RUN=run_dir):
                 dry = hosts.upgrade_hosts(root, ['codex'], dry_run=True)
-                self.assertEqual(dry['protocol_version'], '1.5.0')
+                self.assertEqual(dry['protocol_version'], '1.6.0')
                 self.assertTrue(dry['dry_run'])
                 self.assertIsNone(dry['backup'])
                 self.assertEqual(dry['hosts']['codex'], ['instruction'])
@@ -711,7 +785,7 @@ class ProtocolV150Tests(unittest.TestCase):
                 self.assertEqual(applied['hosts']['codex'], ['instruction'])
                 self.assertEqual(applied['diagnostics']['codex']['instruction']['status'], 'updated')
                 new_text = agents_md.read_text(encoding='utf-8')
-                self.assertIn('v1.5.0', new_text)
+                self.assertIn('v1.6.0', new_text)
                 self.assertIn('project_index', new_text)
                 self.assertIn('# Custom Header', new_text)
                 # Repeating upgrade is idempotent.

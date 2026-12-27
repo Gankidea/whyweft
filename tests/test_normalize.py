@@ -80,7 +80,7 @@ class NormalizeHelpersTest(unittest.TestCase):
         self.assertEqual(normalize.missing_sections(CANONICAL_BODY), [])
         # Headings inside fenced code blocks must not satisfy section requirements.
         fenced_only = '普通正文\n```markdown\n## 结论\n假结论\n\n## 适用边界\n假边界\n```'
-        self.assertEqual(normalize.missing_sections(fenced_only), ['结论', '适用边界'])
+        self.assertEqual(normalize.missing_sections(fenced_only), ['结论', '依据', '适用边界'])
 
         legacy = (
             '核心结论：程序源码与公开文档发布在公开仓库并通过白名单忽略规则屏蔽本机配置，'
@@ -106,6 +106,21 @@ class NormalizeHelpersTest(unittest.TestCase):
         # Unstructured prose without labels is untouched.
         plain = '这是一段普通说明，只提过一次结论：暂时观察。'
         self.assertEqual(normalize.split_legacy_body(plain), (plain, False))
+
+    def test_unfinished_sections_and_protected_markdown(self):
+        self.assertEqual(normalize.missing_sections(layout.CARD_BODY_TEMPLATE), ['结论', '依据', '适用边界'])
+        body = '## 结论\n使用本地索引。\n## 依据\n- 待补充\n## 适用边界\n- 项目内'
+        self.assertEqual(normalize.missing_sections(body), ['依据'])
+        for original in ('```\n结论：示例。依据：示例。\n```',
+                         '## 依据\n结论：示例。依据：示例。',
+                         '以下为示例。结论：示例。依据：演示。',
+                         '尚无决定。依据：初步调查。适用条件：限定阶段。',
+                         '结论：有效结论。依据：'):
+            self.assertEqual(normalize.split_legacy_body(original), (original, False))
+        self.assertEqual(normalize.extract_summary(layout.CARD_BODY_TEMPLATE), '')
+        reversed_body = '## 依据\n复查。\n## 结论\n保持。\n## 适用边界\n本项目。'
+        self.assertEqual(normalize.format_warnings(dict(
+            title='策略：保持', subject='cache/strategy', body=reversed_body)), ['section_order'])
 
     def test_smart_summary_prefers_conclusion_and_falls_back_for_legacy(self):
         md_body = (
@@ -176,6 +191,57 @@ class NormalizeWorkflowTest(unittest.TestCase):
         self.assertTrue((tpl_dir / '决定.md').is_file())
         self.assertTrue((tpl_dir / '技术.md').is_file())
 
+    def test_draft_validation_and_template_rejection_before_writes(self):
+        path = self.root / 'draft.json'
+        draft = self._run_cli('create', 'draft', '--template')['draft']
+        path.write_text(json.dumps(draft))
+        result = self._run_cli('normalize-cards', '--check-draft', str(path))
+        self.assertFalse(result['valid'])
+        self.assertEqual(result['missing_sections'], ['结论', '依据', '适用边界'])
+        head = vcs.head(self.home)
+        for body in (draft['body'], '## 结论\n\n## 依据\n正文', '## 结论\n- 待补充'):
+            with self.subTest(body=body):
+                with self.assertRaisesRegex(ValueError, 'unfinished'):
+                    store.owner_change(self.home, 'create', 'unfinished', dict(draft, body=body))
+                payload = dict(task='fix', stage='decision', title='对象：未完成', body=body)
+                with self.assertRaisesRegex(ValueError, 'unfinished'):
+                    store.submit(self.home, 'codex', 'alpha', payload)
+        self.assertEqual(vcs.head(self.home), head)
+        self.assertFalse(list(store.queue(self.home).glob('*.json')))
+        draft.update(title='记录策略：保留依据', subject='policy/evidence', body=CANONICAL_BODY)
+        path.write_text(json.dumps(draft))
+        self.assertTrue(self._run_cli('normalize-cards', '--check-draft', str(path))['valid'])
+        with self.assertRaises(ValueError):
+            self._run_cli('normalize-cards', '--check-draft', str(path), '--scope', 'other')
+        with self.assertRaises(ValueError):
+            self._run_cli('normalize-cards', '--check-draft', str(path), '--apply', head)
+        with self.assertRaises(ValueError):
+            self._run_cli('normalize-cards', '--check-draft', str(self.home / 'Brain/README.md'))
+
+    def test_legacy_proposals_are_idempotent_and_unstructured_text_is_preserved(self):
+        original = '核心结论：缓存按需重建。依据：索引源于原件。适用条件：主仓。'
+        store.owner_change(self.home, 'create', 'legacy', dict(
+            scope='alpha', category='03', subject='cache-policy', title='索引', body=original))
+        path = self.root / 'review.json'
+        head = normalize.export_plan(self.home, path)['base_head']
+        item = json.loads(path.read_text())['items'][0]
+        self.assertEqual(item['proposed']['title'], '索引：缓存按需重建')
+        self.assertEqual(item['missing_sections'], [])
+        self.assertEqual(item['current']['body'], original)
+        draft = self._run_cli('edit', 'legacy', '--template')['draft']
+        self.assertEqual(draft['title'], item['proposed']['title'])
+        self.assertEqual(draft['body'], item['proposed']['body'])
+        normalize.apply_plan(self.home, path, apply=head)
+        self.assertEqual(normalize.export_plan(self.home, path)['summary']['needs_normalization'], 0)
+        legacy = '一段尚无明确依据或结论的记录。'
+        raw = store.owner_change(self.home, 'create', 'raw', dict(
+            scope='alpha', category='03', subject='cache/note', title='草稿', body=legacy))
+        self.assertIn('missing_sections', raw['warnings'])
+        normalize.export_plan(self.home, path)
+        item = json.loads(path.read_text())['items'][0]
+        self.assertEqual(item['proposed']['body'], legacy)
+        self.assertEqual(item['missing_sections'], ['结论', '依据', '适用边界'])
+
     def test_submit_soft_validation_prefix_stripping_idempotency_and_review_warnings(self):
         # Prefix-only title rejected.
         with self.assertRaises(ValueError):
@@ -199,6 +265,7 @@ class NormalizeWorkflowTest(unittest.TestCase):
         pid = res['id']
         queued_doc = json.loads((store.queue(self.home) / f'{pid}.json').read_text(encoding='utf-8'))
         self.assertEqual(queued_doc['title'], '发版进度更新')
+        self.assertEqual(res['missing_sections'], ['结论', '依据', '适用边界'])
 
         # Retrying same payload preserves exact duplicate contract without crashing or altering event_key.
         dup = store.submit(self.home, 'codex', 'alpha', payload)
@@ -207,6 +274,10 @@ class NormalizeWorkflowTest(unittest.TestCase):
         # Review and review-queue surface format_warnings for non-canonical proposals.
         cards, _, decisions, events, pending, held = store.snapshot(self.home)
         review_rows = store.review_items(cards, decisions, events, pending, held)
+        expanded = store.review_items(cards, decisions, events, pending, held, show=True)[0]
+        self.assertEqual(expanded['suggested_edit'], {'subject': 'release/notes'})
+        self.assertEqual(expanded['missing_sections'], res['missing_sections'])
+        self.assertEqual(expanded['body'], payload['body'])
         row_by_id = {r['id']: r for r in review_rows}
         self.assertEqual(
             row_by_id[pid]['format_warnings'],
@@ -353,7 +424,7 @@ class NormalizeWorkflowTest(unittest.TestCase):
         self.assertEqual(item['base_revision'], 1)
         self.assertIn('redundant_display_prefix', item['issues'])
         self.assertIn('single_line_legacy_body', item['issues'])
-        self.assertEqual(item['proposed']['title'], '单行旧卡')
+        self.assertEqual(item['proposed']['title'], '单行旧卡：结论甲')
         self.assertEqual(item['proposed']['subject'], 'old/card')
         self.assertIn('## 结论\n结论甲。', item['proposed']['body'])
         self.assertIn('## 适用边界', item['proposed']['body'])

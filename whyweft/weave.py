@@ -354,7 +354,7 @@ def prepare_requests(home, args):
 每个判断独立一行，写到当前目录的 summaries.jsonl，UTF-8。每行是 JSON 对象。
 
 - project 必须为 {scope}。created_at 写真实原日期 YYYY-MM-DD。
-- title 为简短标题。subject 为稳定主题。summary 写结论、理由、证据与复核条件。
+- title 写「对象：结论」。subject 写 domain/topic，不含 scope。summary 分行写 ## 结论、## 依据、## 适用边界，缺证不猜。
 - source 使用原始证据编号，多个工具转述同一来源时保持一致。不得使用真实路径。
 - category 为两位字符串。02 经历，03 决策，10 想法，20 思考，21 技术，70 交接。
 - tier 使用 short、medium 或 long。记录只供本人审核，不能自称已批准。

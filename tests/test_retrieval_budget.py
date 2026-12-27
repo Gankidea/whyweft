@@ -57,6 +57,22 @@ class RetrievalBudget(unittest.TestCase):
         rows = search.query(self.db, "global", "交接时机", today=TODAY)
         self.assertEqual(rows, [])
 
+    def test_exact_subject_surfaces_local_exception_before_shared_default(self):
+        shared = card("a", "复核通则", "默认每月", "global")
+        local = card("z", "复核例外", "本项目每周", "whyweft")
+        shared["subject"] = local["subject"] = "review/cycle"
+        search.rebuild(self.db, [shared, local])
+        rows = search.query(self.db, "whyweft", "review/cycle", today=TODAY)
+        self.assertEqual([row["scope"] for row in rows], ["whyweft", "global"])
+
+    def test_identity_is_not_searchable_even_in_a_stale_index(self):
+        identity = card("profile", "身份", "仅限本人", "global")
+        identity["category"] = "01"
+        search.rebuild(self.db, [identity])
+        for text in ("", "身份"):
+            self.assertIsNone(self.top(text, "whyweft"))
+            self.assertIsNone(self.top(text, include_demoted=True))
+
     def test_no_false_positive_symbol(self):
         self.assertIsNone(self.top("sp_compose", symbol="sp_compose"))
 

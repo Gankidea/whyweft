@@ -12,6 +12,10 @@ import unittest
 from whyweft.common import atomic, dump, read
 
 
+def structured(title):
+    return f'## 结论\n{title}正文\n## 依据\n双域回归样本\n## 适用边界\n仅用于隔离测试'
+
+
 class UniversalAccess(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -51,8 +55,8 @@ class UniversalAccess(unittest.TestCase):
             time.sleep(.025)
         card = self.root/'card.json'
         for scope, title in [('alpha','项目决策'), ('global','通用偏好')]:
-            atomic(card, dump(dict(title=title, subject=title, category='05',
-                                   scope=scope, body=title+'正文')))
+            atomic(card, dump(dict(title=title+'：按范围读取', subject='rules/demo', category='05',
+                                   scope=scope, body=structured(title))))
             self.cli('create','card_'+scope,'--file',card,owner=True)
 
     def cli(self,*args,owner=False,fail=False,cwd=None):
@@ -80,18 +84,20 @@ class UniversalAccess(unittest.TestCase):
         nested.mkdir()
         self.assertEqual(self.call('muse.key','open',cwd=nested)['project_scope'],'alpha')
 
-    def test_global_write_and_isolation(self):
+    def test_global_fallback_is_approved_only_even_for_writers(self):
         event = dict(task='t1',stage='decision',title='通用结论',body='跨项目适用的结论')
-        out = self.call('muse.key','submit',event,cwd=self.other)
-        self.assertTrue(out['queued'])
-        pending = self.call('muse.key','open',cwd=self.other)
-        self.assertEqual([(r['tool'],r['scope'],r['status']) for r in pending['pending']],
-                         [('muse','global','未核实')])
-        inside = self.call('muse.key','open',cwd=self.project)
-        self.assertEqual(inside['pending'],[])
-        queue = self.cli('review-queue',owner=True)['pending']
-        self.assertEqual([(e['tool'],e['scope']) for e in queue],[('muse','global')])
+        self.call('muse.key','submit',event,cwd=self.other,fail=True)
         self.call('legacy.key','submit',event,cwd=self.other,fail=True)
+        self.assertFalse(self.cli('review-queue',owner=True)['pending'])
+        draft = self.root / 'draft.json'
+        atomic(draft, dump(event))
+        pid = self.cli('call','muse','global','submit','--file',draft,owner=True)['id']
+        for action in ('open', 'search'):
+            view = self.call('muse.key', action, {'global_only': False}, cwd=self.other)
+            self.assertEqual(view['pending'], [])
+            self.assertNotIn(pid, dump(view))
+        self.call('muse.key','read',dict(id=pid,revision=1),cwd=self.other,fail=True)
+        self.assertFalse(self.call('muse.key','open',cwd=self.project)['pending'])
 
     def test_ungranted_project_denied_and_policy_update(self):
         self.cli('project','add','beta',str(self.other),owner=True)
@@ -139,7 +145,7 @@ class UniversalAccess(unittest.TestCase):
                          dict(id=pid, duplicate=True))
 
     def test_guarded_submission_requires_real_delta_and_current_revision(self):
-        event = dict(task='verify', stage='decision', title='核对规则变更', subject='项目决策',
+        event = dict(task='verify', stage='decision', title='核对规则变更', subject='rules/demo',
                      body='同一订单只处理一次回调。', expected_scope='alpha')
         def submit(**changes):
             return self.call('muse.key', 'submit', dict(event, **changes), cwd=self.project)
@@ -148,7 +154,7 @@ class UniversalAccess(unittest.TestCase):
         self.assertEqual(card['subject'], event['subject'])
         self.assertEqual(submit(target='card_global', base=1)['skipped'], 'check_target')
         self.assertEqual(submit(target='card_alpha', base=2)['skipped'], 'check_target')
-        self.assertEqual(submit(target='card_alpha', base=1, body='项目决策正文')['skipped'], 'no_change')
+        self.assertEqual(submit(target='card_alpha', base=1, body=structured('项目决策'))['skipped'], 'no_change')
         self.assertFalse(self.cli('review-queue', owner=True)['pending'])
         self.assertTrue(submit(target='card_alpha', base=1)['queued'])
         self.assertTrue(submit(target='card_alpha', base=1)['duplicate'])
@@ -189,7 +195,7 @@ class UniversalAccess(unittest.TestCase):
             self.assertEqual(brief['project_scope'], 'alpha')
             self.assertEqual(brief['grant_warning'], 'expires_within_24h')
             self.assertEqual(result['approved'][0]['id'], 'card_alpha')
-            self.assertEqual((card['status'], card['body']), ('已审核', '项目决策正文'))
+            self.assertEqual((card['status'], card['body']), ('已审核', structured('项目决策')))
             self.assertTrue(first['queued'])
             self.assertEqual(retry, dict(id=first['id'], duplicate=True))
             proposals.append(first['id'])

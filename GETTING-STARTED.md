@@ -27,7 +27,7 @@ ww status
 |---|---|
 | 00_收件箱 | 本人日结报告 |
 | Brain | 唯一的 Git 工作树。普通卡片按决策、计划、方法、知识、记录分组。身份、系统、归档和附件单独管理 |
-| 记忆 | 首次运行 `ww library` 后生成的本机阅读副本和原件迁移预览，按需建立分组 |
+| 记忆目录.md | 日结生成的导航文件，直接链接原件。旧版重复副本见[退役说明](MAINTENANCE.md#整理旧目录) |
 | Private | 本人私密资料，不进入共享检索、自动汇总或 Git |
 | Workspace | 本机签名设备、授权、候选队列、导入检查点、身份建议、附件映射、检索索引和使用记录 |
 | Backups | 显式配置后的加密共享库备份 |
@@ -41,8 +41,9 @@ ww status
 ~~~sh
 DRAFT="$(mktemp -d)"
 cat > "$DRAFT/decision.json" <<'JSON'
-{"title":"回调去重方式","body":"每单只付款一次，因此暂按订单号去重。分批付款时重新评估。","scope":"orders","category":"03","section":"技术决策","subject":"payment/dedup","tier":"medium","sources":["spec4"]}
+{"title":"回调去重：按订单号判断重复","body":"## 结论\n按订单号去重。\n## 依据\n规范 spec4 规定每单只付款一次。\n## 适用边界\n支持分批付款时重新评估。","scope":"orders","category":"03","section":"技术决策","subject":"payment/dedup","tier":"medium","sources":["spec4"]}
 JSON
+ww normalize-cards --check-draft "$DRAFT/decision.json"
 ww create d17 --file "$DRAFT/decision.json"
 ww show d17
 ww call claude orders search <<'JSON'
@@ -67,3 +68,29 @@ restore 使用当前主线上的完整 40 位旧提交号，恢复成更高版�
 - 同一任务和主题的交接在开场简报折叠，所有未处置事件都能在审核箱复查。派生提案先核实上游。针对旧版卡片的更新必须重新提交。被否决的主题或不确定的衍生关系会隔离，出现独立新证据时由本人审阅后另建记录。
 - 记录按 short、medium、long 分别在 7、45、180 天复查。硬截止及到期记录不进入默认结果。自动展示和反复打开不算有效使用。使用、检索缓存和临时队列不跨设备。检索与有效期按 UTC 日期，日结按北京时间。
 - 自动轮询、真实 Git 远端、个人历史、MCP 客户端和其他工具配置均需本人单独启用。云端宿主可能把接收的片段发往服务端，签发凭证前确认允许的范围。
+
+## 4　独立个人库（handoff 开发版）
+
+[按类别授权、逐篇整理和复核个人记忆](PERSONAL.md)
+
+个人库与工程库使用两个独立的库根、Git 历史、索引、队列、套接字和授权。现有 `Private/` 保持隔离，不扫描、不自动导入。先由本人摘出可以分享的事实，删除姓名、证件号、账号、口令、私钥及原始病历等敏感信息。使用独立系统账号或加密存储限制原始文件访问，同账号程序不受 MCP 边界保护。
+
+在本人终端选择空目录，设置库外签名密钥。个人库不要放在工程库、项目或自动同步目录内。示例只授予一小时的偏好读取权限。
+
+~~~sh
+umask 077
+PERSONAL="$HOME/WhyweftPersonal"
+RUN_PERSONAL="$HOME/.whyweft-personal"
+mkdir -m 700 "$RUN_PERSONAL"
+wp() { python3 -m whyweft --home "$PERSONAL" "$@"; }
+wp init --personal --device personal
+wp serve --socket "$RUN_PERSONAL/p.sock" &
+wp grant codex preferences --personal read --hours 1 --socket "$RUN_PERSONAL/p.sock" --credential "$RUN_PERSONAL/preferences.key"
+~~~
+
+每份凭证只选一类，分别为 `background` 背景、`preferences` 偏好、`health` 健康、`ideas` 私人思考。按最小权限选择 `read`、`propose` 或 `both`，使用独立凭证文件。仅在受信任会话配置返回的 `whyweft-personal`。不绑定项目，不随普通 `open` 返回。切换权限时先 `wp revoke-grant <授权ID>`，再重新授权。
+
+- 本人用 `wp create note --template` 准备草稿，草稿的 scope 默认为空，必须显式填入授权类别，另选稳定的主题如 `writing/summary`。按上例检查并签署。
+- 在本人明确要求时用 `personal_search({"area":"preferences","text":"摘要"})`，再用 `personal_read` 传入同一 area、id 和 revision。只可见该类已签署且当前有效的内容。
+- `personal_propose` 需要 area、task、stage、subject、title、body。只提议的凭证不能读或指定修订目标。双权限凭证可提供 target 和 base。本人在个人库用 `wp review --show` 核对并以 `wp approve` 或 `wp reject` 签署。普通项目凭证不能调用个人接口。
+- 个人库 CLI 禁止配置远端、通用导出及自动接入宿主。已经返回给模型的内容无法通过撤销授权收回。不要把个人域材料复制到工程项目、公开文档或全局卡。

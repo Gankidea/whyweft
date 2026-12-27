@@ -45,7 +45,7 @@ python3 -m whyweft --home "$VAULT" revoke-grant GRANT_ID
 ~~~sh
 python3 -m whyweft client --credential "$RUN/codex/demo.key" open
 python3 -m whyweft client --credential "$RUN/codex/demo.key" submit - <<'JSON'
-{"task":"test1","stage":"test","title":"分批付款回归测试","category":"21","body":"合成用例 T24 失败，待核对去重规则。","sources":["T24"]}
+{"task":"test1","stage":"test","subject":"payment/regression","title":"分批付款：第二次回调被误判","category":"21","body":"## 结论\n第二次回调被误判。\n## 依据\n合成用例 T24 失败。\n## 适用边界\n仅验证分批付款。","sources":["T24"],"expected_scope":"demo"}
 JSON
 python3 -m whyweft client --credential "$RUN/workbuddy/demo.key" open
 python3 -m whyweft client --credential "$RUN/workbuddy/demo.key" search '{"text":"付款"}'
@@ -63,10 +63,10 @@ python3 -m whyweft client --credential "$RUN/workbuddy/demo.key" search '{"text"
 
 ### 统一检索和命名
 
-1. 先核对 `open` 的 `project_scope`、`scope_source`、冲突计数，以及项目全景字段 `subjects` 与 `project_index`（项目范围且非 `global_only` 时返回，整体仍严格控制在 6 KiB 以内）。若 `project_index_truncated` 为真，可用 `search({"index_only":true,"offset":0})` 在 4 KiB 预算内按页拉取紧凑清单 `{id, revision, group, subject, title, status}`；常规检索按任务关键词 `search`，必要时用 `category` 缩小范围，查共享结论用 `global_only: true`，追溯已降级或已被替代的历史结论用 `include_demoted: true`（已撤回记录永远不可见）。
+1. 先核对 `open` 的 `project_scope`、`scope_source`、冲突计数，以及项目全景字段 `subjects` 与 `project_index`（项目范围且非 `global_only` 时返回，整体仍严格控制在 6 KiB 以内）。若 `project_index_truncated` 为真，可用 `search({"index_only":true,"offset":0})` 在 4 KiB 预算内按页拉取紧凑清单 `{id, scope, revision, group, subject, title, status}`；常规检索按任务关键词 `search`，必要时用 `category` 缩小范围，查共享结论用 `global_only: true`，追溯已降级或已被替代的历史结论用 `include_demoted: true`（已撤回记录永远不可见）。
 2. 对关键依据按 `id` 和整数 `revision` 调用 `read`，按需从 `next` 继续。核对范围、审核状态（`已审核` / `已降级` / `已被替代` / `未核实`）和适用条件，实际引用后才 `mark`（仅活跃已审核卡可计分）。待审进展单列。
 3. 同一主题沿用 `subject`，优先采用两段小写 ASCII `domain/topic`（不含 `scope` 前缀，如 `orders/payment-dedup`）。更新已审核结论时先核对原版本，再指定 `target` 和 `base`。标题采用「对象：结论」范式，如「分批付款：按支付事件去重」；系统展示时自动添加「【demo·决策】」前缀，切勿手写前缀。
-4. 正文优先按 3+1 极简骨架组织（`## 结论`、`## 依据`、`## 适用边界`，可选 `## 关联与演进`），`open`/`search` 摘要会优先提取 `## 结论` 段。入队若不符合建议规范，系统会附加非阻断 `warnings` 提示自纠。确认决策用 `decision` 和 `03`，测试完成用 `test` 和 `21`，阶段交付用 `delivery` 和 `40`。同一事件重试保持 `task`、`stage` 和 `event_key` 一致。不同事件使用不同的事件标识。
+4. 正文优先按 3+1 极简骨架组织（`## 结论`、`## 依据`、`## 适用边界`，可选 `## 关联与演进`），`open`/`search` 摘要会优先提取 `## 结论` 段。未填模板会被拒绝。旧式普通提案可带 `warnings` 入队，新库和启用规范的旧库要求签署前补齐。确认决策用 `decision` 和 `03`，测试完成用 `test` 和 `21`，阶段交付用 `delivery` 和 `40`。同一事件重试保持 `task`、`stage` 和 `event_key` 一致。不同事件使用不同的事件标识。
 5. 仅记录将影响后续判断的新决定、可复用的测试结论和可接续的交付。闲聊、例行通过、重复状态、没有新证据的进度直接省略。系统只拦截部分常见空话，仍需人工审核。
 6. 带 `expected_scope` 的提交会检查当前可见的同范围主题。已有结论时先从 `read` 取得 `subject`，用原 ID 作 `target`、原版本作 `base`，说明变化、依据和适用条件。省略的分类、期限、标签、来源和依赖默认沿用，改分类要重新选子类。提供新来源列表时列全仍有效的来源。失效版本交本人核验。旧入口保留离线兼容，缺少同主题检查。
 
@@ -130,13 +130,19 @@ python3 -m whyweft client --credential "$RUN/workbuddy/demo.key" search '{"text"
 在已信任的项目目录下，将 grant 返回的 command、args 写入项目 .codex/config.toml 的 `[mcp_servers.whyweft]`，环境变量写到 `[mcp_servers.whyweft.env]`。凭证文件放在源码库外。保留现有配置，项目专属路径不要提交到 Git。
 
 1. `codex mcp get whyweft --json` 应显示 enabled。此步仅确认 Codex 识别了配置。
-2. 按上文用 client open 确认代理响应。若拒绝请求，核对代理路径、文件权限、凭证到期时间和最近同步时间。
+2. 用本工具的 `client check` 自检。若收到 `Request denied, invalid, or unavailable`，说明代理已响应，但拒绝原因经过脱敏。由本人在受保护的终端用 `ww doctor --agents` 查该工具的 active 和 expired 计数，再用 `ww doctor` 查 sync、git、index 和 broker。非默认套接字需指定 `--socket`。有其他活跃授权也不能证明当前凭证有效。仅在确认同步过期后由本人同步，授权失效时由本人重新签发独立凭证并重新连接。完成后复查 `check --expect-scope` 和原生 MCP 开场。
 3. 打开新的项目会话，让 Codex 调用 open，再通过一条脱敏测试结果验证 submit 和同项目读回。确认出现“未核实”且另一项目不可见。接口可用和会话自动调用需要分别验证。
 4. 停用时先 revoke-grant，再移除本项目的 whyweft 配置和指引。停止自己启动的代理，并按[维护手册](MAINTENANCE.md)卸载已加载的定时任务。保留个人库、签名密钥和备份。升级时先在隔离目录验证新版演示，再更新客户端和后台进程的源码路径并重启。
 
 ## 只查全局记忆
 
 已授权的项目默认可读该项目正式记录、全局正式记录和本项目待审摘要。无关键词的 open 为全局和项目分别预留位置。结果中的 scope 标识归属。search 可传 `{"global_only":true,"text":"沟通"}`，只返回有效的全局正式记录，不会授权切换到另一项目。省略关键词时返回有长度限制的摘要，调用 read 取得指定版本。工具清单仍是旧版时重启 MCP 客户端。
+
+### 跨层核对（协议 1.6.0）
+
+全局提供通则。已审核的项目特例仅限该项目及其明示条件，不能放宽隐私、授权或人工签名要求。`project_index` 中的 `also_global=true` 表示同主题也有共享记录，不能据此自动判定冲突或覆盖。用主题分别查询项目与 `global_only=true`，核对 scope、版本、依据和适用边界。存在未解释的矛盾时暂停采用争议结论，交本人裁定。待审和降级记录仅供核查。
+
+开场按实际 UTF-8 字节计费。压力下会缩短标题、减少摘要，必要时省略重复的 subjects 列表。待审摘要与目录同时占满预算时，摘要可省去 sources、reason、created_at，保留审核状态和修订目标。需要完整摘要字段时使用 search。先读项目行的 subject，再看各目录截断标记并按页补齐。标题末尾的省略号表示应按 ID 和版本读取全文。个人域仅通过[单独授权](GETTING-STARTED.md)访问。
 
 ### 验证全局读取
 
@@ -178,7 +184,7 @@ python3 -m whyweft client --credential "$RUN/workbuddy/demo.key" search '{"text"
 
 代理用客户端进程的工作目录匹配已登记且已授权的项目。常驻进程的目录可能与界面中的项目不同。先在两个目录分别调用 `open`，核对 `project_scope`。不要把宿主级服务的目录固定为某个项目来模拟自动切换。
 
-- 开启 `--global` 后，未匹配时进入 global。普通查询可见该范围的待审提案，有写权限时也能提交全局提案。只查已审核的通用结论请传 `global_only: true`。
+- 开启 `--global` 后，未匹配时进入 global。协议 1.6.0 的代理在 global 范围仅返回当前有效的已审记录，即使凭证有项目写权限也不能在该范围提交或查看待审。
 - 未开启时，未匹配目录仍使用凭证的主范围。单项目凭证仅放在对应项目内。目录匹配不能代替工具授权。
 
 以下命令由本人在已定义 `ww` 的终端运行。先将 `PROJECT_DIR` 设为已有项目目录，`GRANT_ID` 设为上面 grant 返回的授权 ID。

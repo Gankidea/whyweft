@@ -3,6 +3,7 @@ import hashlib
 import math
 import os
 import plistlib
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -53,25 +54,7 @@ def _review(cards, pending, held, day, uses, single, idle):
         (urgent if flags else routine).append({
             'id': eid, 'scope': event['scope'], 'tool': event['tool'], 'stage': event['stage'],
             'sources': len(set(event.get('sources', []))), 'action': '、'.join(flags) or verb})
-    # Invalidate inactive dependencies transitively without recursive traversal.
-    unavailable = set()
-    dependents: dict[str, set[str]] = {}
-    for cid, card in cards.items():
-        if card['category'] == '01' or card['status'] != 'active':
-            unavailable.add(cid)
-            continue
-        if any(card.get(k) and card[k] <= day.isoformat() for k in ('review_due', 'valid_until')):
-            unavailable.add(cid)
-        for ref in card.get('depends_on', []):
-            dep, rev = ref.rsplit('@', 1)
-            dependents.setdefault(dep, set()).add(cid)
-            if cards.get(dep, {}).get('revision') != int(rev):
-                unavailable.add(cid)
-    stack = list(unavailable)
-    while stack:
-        new = dependents.get(stack.pop(), set()) - unavailable
-        unavailable.update(new)
-        stack.extend(new)
+    unavailable = library.unavailable(cards, day.isoformat())
     for cid, card in sorted(cards.items()):
         if card['category'] == '01' or card['status'] in ('revoked', 'archived', 'demoted', 'superseded'):
             continue
@@ -121,10 +104,6 @@ def _catalog(home, day, cards, paths):
     lines = [marker, '# 我的记忆目录', '',
              f'{day} 日结生成，手动修改会被下次日结覆盖。只列正式卡片，不含身份与待审内容。'
              '到期或依赖失效时，以接口实时可用性为准。']
-    if (home / '记忆' / library.INDEX).is_file():
-        lines.extend(['', f'[阅读目录与原件迁移预览](记忆/{library.INDEX})'])
-    elif (home / '记忆' / library.PLAN).is_file():
-        lines.extend(['', f'[五组阅读文件与待复核清单](记忆/{library.PLAN})'])
     if not groups:
         lines.extend(['', '尚无正式卡片。首次导入候选和日常提案的数量见 00_收件箱 的日结。'])
     for scope in sorted(groups, key=lambda x: (x != 'global', x)):
@@ -155,7 +134,6 @@ def _daily(home, day):
     cards, paths, _, events, pending, held = snap
     _catalog(home, day, cards, paths)
     db = store.database(home, ctx=ctx, snapshot=snap)
-    copies = _refresh_library(home, snapshot=snap, db=db)
     uses = _usage(db, day)
     single = len(trust['devices']) == 1 and Path(str(db) + '.usage').exists()
     state = home / 'Workspace/daily.json'
@@ -180,6 +158,13 @@ def _daily(home, day):
             lines.append(f"- {row['scope']} · `{row['id']}` · {row['action']}（{origin}）")
         if not rows:
             lines.append('- 无')
+    suggestions = [row for row in _audit_cards(cards, day.isoformat())['findings']
+                   if row['issue'] in ('duplicate_body', 'subject_conflict', 'opposing_rules', 'missing_evidence')]
+    if suggestions:
+        lines.extend(['', '## 卡片复核建议'])
+        for row in suggestions:
+            refs = '、'.join(f"`{cid}@{cards[cid]['revision']}`" for cid in row['ids'])
+            lines.append(f"- {refs} · {row['suggestion']}")
     imports = []
     for manifest in sorted((home / 'Workspace/First-Weave').glob('*/manifest.json')):
         try:
@@ -203,10 +188,7 @@ def _daily(home, day):
     # Report is durable before advancing the checkpoint. A crash only replays an overwrite.
     atomic(state, dump({'date': day.isoformat(), 'events': sources, 'baseline': baseline,
                         'idle': quiet, 'report': report.name}))
-    result = {'report': report.name, 'new': new, 'urgent': len(urgent), 'routine': len(routine)}
-    if copies is not None:
-        result['library'] = copies
-    return result
+    return {'report': report.name, 'new': new, 'urgent': len(urgent), 'routine': len(routine)}
 
 
 def _asset(home, args):
@@ -457,14 +439,6 @@ def _window(clock):
     return (local - timedelta(hours=23, minutes=30)).date()
 
 
-def _refresh_library(home, **kwargs):
-    try:
-        return library.refresh(home, automatic=True, **kwargs)
-    except (OSError, ValueError, sqlite3.Error, KeyError, TypeError) as exc:
-        print('Whyweft: reading copies unavailable. Check with library.', file=sys.stderr)
-        return {'status': 'unavailable', 'reason': type(exc).__name__}
-
-
 def _tick(home, args):
     day = _window(datetime.now(SHANGHAI))
     if args.recipient and not args.leader:
@@ -484,10 +458,6 @@ def _tick(home, args):
             atomic(home / 'Workspace/backup-date.json', dump(day.isoformat()))
     if result['sync']['mode'] == 'failed':
         raise ValueError('Synchronization failed. Local review and backup run independently; retry next tick.')
-    if 'daily' not in result:
-        refreshed = _refresh_library(home)
-        if refreshed is not None:
-            result['library'] = refreshed
     if getattr(args, 'notify', False):
         result['alert'] = alert(home, notify=True)
     return result
@@ -913,9 +883,66 @@ def alert(home: Path, *, notify: bool = False, cooldown_hours: float = 4.0,
     }
 
 
+def card_audit(home):
+    """Report structural and same-scope review candidates without exposing card text."""
+    from . import api
+    cards = store.reviewed_records(home, api.check_read_access(home))[0]
+    return _audit_cards(cards, store.now())
+
+
+def _audit_cards(cards, today):
+    from . import normalize
+    bodies, subjects, rules = {}, {}, {}
+    findings = []
+    scanned = 0
+
+    def flag(ids, issue, suggestion):
+        findings.append(dict(ids=ids, issue=issue, suggestion=suggestion))
+
+    for cid, card in sorted(cards.items()):
+        if card['category'] == '01' or card['status'] != 'active':
+            continue
+        scanned += 1
+        warnings = normalize.format_warnings(card)
+        for issue in warnings:
+            flag([cid], issue, '按卡片规范核对主题、标题和三段正文，缺少事实时先核实依据')
+        if 'missing_sections' in warnings and '依据' in normalize.missing_sections(card['body']):
+            flag([cid], 'missing_evidence', '缺少依据段或内容未填，请核实原始资料后补充')
+        if card.get('valid_until') and card['valid_until'] <= today:
+            flag([cid], 'expired', '核实有效期，已不适用时预览降级影响')
+        elif card.get('review_due') and card['review_due'] <= today:
+            flag([cid], 'review_due', '核对新证据和适用边界后再修订')
+        scope, body = card['scope'], card['body'].strip()
+        if body:
+            bodies.setdefault((scope, body), []).append(cid)
+        subject = search._norm(card.get('subject', '').strip())
+        if subject:
+            subjects.setdefault((scope, subject), []).append(cid)
+        # Compare the same literal claim except for one opposite policy verb.
+        conclusion = normalize.extract_sections(body).get('结论', '').rstrip('。.')
+        verb = re.search('允许|禁止|启用|禁用|必须|不得', conclusion)
+        if verb:
+            pair = {'禁止': '允许', '禁用': '启用', '不得': '必须'}.get(verb[0], verb[0])
+            key = (scope, conclusion[:verb.start()], pair, conclusion[verb.end():])
+            rules.setdefault(key, {})[cid] = verb[0]
+    for ids in bodies.values():
+        if len(ids) > 1:
+            flag(ids, 'duplicate_body', '比对来源和依赖，确认重复后再选择保留版本')
+    for ids in subjects.values():
+        if len(ids) > 1 and len({cards[i]['body'].strip() for i in ids}) > 1:
+            flag(ids, 'subject_conflict', '同主题正文不同，核对依据、适用条件与替代关系')
+    for group in rules.values():
+        if len(set(group.values())) > 1:
+            flag(list(group), 'opposing_rules', '结论用词相反，请比对生效时间、适用边界与例外条件')
+    return dict(scanned=scanned, findings=findings)
+
+
 def commands(subparsers):
-    p = subparsers.add_parser('library', help='Build local reading copies and a migration preview without signing')
-    p.set_defaults(handler=lambda h, a: library.refresh(h))
+    p = subparsers.add_parser('card-audit', help='Read-only checks for incomplete, due or overlapping active cards')
+    p.set_defaults(handler=lambda h, a: card_audit(h), unlocked=True)
+    p = subparsers.add_parser('library', help='List active originals and inspect old reading copies without writing')
+    p.add_argument('--retire', metavar='REVIEWED_DIGEST', help='Remove only reviewed, unchanged managed copies')
+    p.set_defaults(handler=lambda h, a: library.inspect(h, a.retire), unlocked=True)
     p = subparsers.add_parser('daily', help='Reconcile locally without approving proposals')
     p.set_defaults(handler=lambda h, a: _daily(h, datetime.now(SHANGHAI).date()))
     p = subparsers.add_parser(

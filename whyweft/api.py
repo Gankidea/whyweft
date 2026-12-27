@@ -85,6 +85,8 @@ def call(home, tool, scope, action, data, profile=(), *, db=None, ctx=None, gran
 
         def finish(result):
             if data.get('receipt') is not True:
+                if action == 'open':
+                    retrieval.fit_open(result)
                 return result
             return retrieval.attach(result, action, data, scope, req_ctx.get('head') or vcs.head(home),
                                     req_ctx.get('vcs_stamp') or vcs.stamp(home), day, grant_id)
@@ -167,6 +169,7 @@ def call(home, tool, scope, action, data, profile=(), *, db=None, ctx=None, gran
                         clean_title, _ = normalize.strip_display_prefix(c['title'])
                         row = {
                             'id': c['id'],
+                            'scope': c['scope'],
                             'revision': c['revision'],
                             'group': GROUP_BY_CODE.get(c['category'], '其他'),
                             'subject': c.get('subject', ''),
@@ -229,40 +232,24 @@ def call(home, tool, scope, action, data, profile=(), *, db=None, ctx=None, gran
             if action == 'open':
                 result['project_scope'] = scope
                 result['scope_source'] = scope_source or 'default'
-                result['global_index'] = []
-                result['global_index_truncated'] = False
-                include_project_overview = scope != 'global' and not shared_only
-                if include_project_overview:
-                    result['subjects'] = []
-                    result['subjects_truncated'] = False
+                include_project = scope != 'global' and not shared_only
+                shared = search.scope_active(active_db, 'global', today=day, conn=reader_conn,
+                                             limit=None if include_project else 25)
+                result['global_index'] = [
+                    dict(id=c['id'], title=display_title(c), revision=c['revision'])
+                    for c in shared[:24]
+                ]
+                result['global_index_truncated'] = len(shared) > 24
+                if include_project:
+                    project = search.scope_active(active_db, scope, today=day, conn=reader_conn)
+                    subjects = sorted({c['subject'].strip() for c in project if c.get('subject', '').strip()})
+                    result['subjects'] = subjects[:48]
+                    result['subjects_truncated'] = len(subjects) > 48
                     result['project_index'] = []
-                    result['project_index_truncated'] = False
-                # Make shared knowledge discoverable without sending full bodies or any drafts.
-                for doc in search.query(active_db, 'global', '', limit=25, conn=reader_conn, today=day):
-                    entry = dict(id=doc['id'], title=display_title(doc), revision=doc['revision'])
-                    result['global_index'].append(entry)
-                    if len(result['global_index']) > 24 or len(dump(result).encode()) > 6144:
-                        result['global_index'].pop()
-                        result['global_index_truncated'] = True
-                        break
-                if include_project_overview:
-                    proj_docs = search.scope_active(active_db, scope, today=day, limit=None, conn=reader_conn)
-                    all_subjects = sorted({
-                        doc.get('subject', '').strip()
-                        for doc in proj_docs
-                        if doc.get('subject', '').strip()
-                    })
-                    if len(all_subjects) > 48:
-                        result['subjects_truncated'] = True
-                    for subj in all_subjects[:48]:
-                        result['subjects'].append(subj)
-                        if len(dump(result).encode()) > 6144:
-                            result['subjects'].pop()
-                            result['subjects_truncated'] = True
-                            break
-                    if len(proj_docs) > 32:
-                        result['project_index_truncated'] = True
-                    for doc in proj_docs[:32]:
+                    result['project_index_truncated'] = len(project) > 32
+                    # An exact subject overlap is a cue to check both scopes, not a verdict.
+                    shared_subjects = {c.get('subject', '').strip() for c in shared}
+                    for doc in project[:32]:
                         clean_title, _ = normalize.strip_display_prefix(doc['title'])
                         entry = {
                             'id': doc['id'],
@@ -271,11 +258,9 @@ def call(home, tool, scope, action, data, profile=(), *, db=None, ctx=None, gran
                             'subject': doc.get('subject', ''),
                             'title': clean_title or doc['title'].strip(),
                         }
+                        if entry['subject'].strip() and entry['subject'].strip() in shared_subjects:
+                            entry['also_global'] = True
                         result['project_index'].append(entry)
-                        if len(dump(result).encode()) > 6144:
-                            result['project_index'].pop()
-                            result['project_index_truncated'] = True
-                            break
         return finish(result)
 
     try:

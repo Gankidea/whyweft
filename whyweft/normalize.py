@@ -1,13 +1,13 @@
 """Card structure validation, smart summary extraction, and owner offline normalization."""
 from __future__ import annotations
 
-from datetime import date, timedelta
 import json
 from pathlib import Path
 import re
 from unicodedata import normalize as _unicode_norm
 
 from .common import artifact_loads, atomic, safe, slug
+from .layout import CARD_BODY_TEMPLATE
 
 SUBJECT_RE = re.compile(r'^[a-z0-9]+(?:-[a-z0-9]+)*/[a-z0-9]+(?:-[a-z0-9]+)*$')
 SUBJECT_MAX_CHARS = 64
@@ -15,8 +15,9 @@ DISPLAY_PREFIX_RE = re.compile(r'^(?:【[^】\n]+·[^】\n]+】\s*)+')
 _OID40 = re.compile(r'[a-f0-9]{40}')
 _MAX_PLAN_BYTES = 4 * 1024 * 1024
 
-REQUIRED_SECTIONS = ('结论', '适用边界')
 STANDARD_SECTIONS = ('结论', '依据', '适用边界', '关联与演进')
+REQUIRED_SECTIONS = STANDARD_SECTIONS[:3]
+_PLACEHOLDERS = tuple(re.findall(r'<[^>]+>', CARD_BODY_TEMPLATE))
 
 _FENCE_RE = re.compile(r'^\s*(```|~~~)')
 _HEADING2_RE = re.compile(r'^##\s+(.+?)\s*$')
@@ -129,10 +130,25 @@ def extract_sections(body: str) -> dict[str, str]:
     return {name: '\n'.join(lines).strip() for name, lines in sections.items()}
 
 
+def _unfinished(text: str) -> bool:
+    content = re.sub(r'<!--.*?-->', '', text, flags=re.S).strip()
+    return (any(marker in content for marker in _PLACEHOLDERS)
+            or re.sub(r'[^\w]+', '', content).casefold() in ('', '待填', '待补', '待填写', '待补充', 'todo', 'tbd'))
+
+
+def require_content(doc: dict) -> None:
+    """Reject unfilled drafts on new writes without invalidating legacy signed records."""
+    body = doc['body']
+    sections = extract_sections(body)
+    if (doc['title'].strip() == '核心对象：明确结论' or _unfinished(body)
+            or any(_unfinished(sections[k]) for k in REQUIRED_SECTIONS if k in sections)):
+        raise ValueError('Remove unfinished template fields and supply actual card content')
+
+
 def missing_sections(body: str) -> list[str]:
     """Return required 3+1 skeleton sections that are missing or empty."""
     sections = extract_sections(body)
-    return [name for name in REQUIRED_SECTIONS if not sections.get(name, '').strip()]
+    return [name for name in REQUIRED_SECTIONS if _unfinished(sections.get(name, ''))]
 
 
 def format_warnings(doc: dict, *, scope: str | None = None, stripped_prefix: bool = False) -> list[str]:
@@ -152,8 +168,14 @@ def format_warnings(doc: dict, *, scope: str | None = None, stripped_prefix: boo
     if not has_colon_title(clean_title):
         warnings.append('missing_colon_title')
 
-    if missing_sections(doc.get('body', '')):
+    body = doc.get('body', '') or ''
+    sections = extract_sections(body)
+    if any(_unfinished(sections.get(k, '')) for k in REQUIRED_SECTIONS):
         warnings.append('missing_sections')
+    elif tuple(k for k in sections if k in STANDARD_SECTIONS) not in (REQUIRED_SECTIONS, STANDARD_SECTIONS):
+        warnings.append('section_order')
+    if clean_title.strip() == '核心对象：明确结论' or any(marker in body for marker in _PLACEHOLDERS):
+        warnings.append('unfinished_template')
     return warnings
 
 
@@ -224,8 +246,10 @@ def extract_summary(body: str, limit: int = 180) -> str:
     """Extract summary preferring `## 结论` plain text; fallback seamlessly to raw prefix clip."""
     if not isinstance(body, str):
         return ''
-    conclusion = extract_sections(body).get('结论', '').strip()
-    if conclusion:
+    conclusion = extract_sections(body).get('结论')
+    if conclusion is not None:
+        if _unfinished(conclusion):
+            return ''
         plain = _plain_markdown(conclusion)
         if plain:
             return _clip_sentence(plain, limit)
@@ -253,16 +277,13 @@ def split_legacy_body(body: str) -> tuple[str, bool]:
     """Losslessly split historical single-line labeled cards into the 3+1 Markdown skeleton."""
     if not isinstance(body, str) or not body.strip():
         return body, False
-    existing = extract_sections(body)
-    if existing.get('结论', '').strip() and existing.get('适用边界', '').strip():
+    if extract_sections(body) or any(_FENCE_RE.match(line) for line in body.splitlines()):
         return body, False
     matches = list(_LEGACY_LABEL_RE.finditer(body))
     if len(matches) < 2:
         return body, False
     roles_found = {_LEGACY_LABELS[m.group(1)] for m in matches}
-    if len(roles_found) < 2:
-        return body, False
-    if 'conclusion' not in roles_found and not ({'basis', 'condition'} <= roles_found or {'basis', 'review'} <= roles_found):
+    if len(roles_found) < 2 or 'conclusion' not in roles_found or body[:matches[0].start()].strip():
         return body, False
 
     buckets: dict[str, list[str]] = {
@@ -272,16 +293,14 @@ def split_legacy_body(body: str) -> tuple[str, bool]:
         'review': [],
         'related': [],
     }
-    preamble = body[:matches[0].start()].strip()
-    if preamble:
-        buckets['conclusion'].append(preamble)
     for idx, match in enumerate(matches):
         role = _LEGACY_LABELS[match.group(1)]
         start = match.end()
         end = matches[idx + 1].start() if idx + 1 < len(matches) else len(body)
         segment = body[start:end].strip()
-        if segment:
-            buckets[role].append(segment)
+        if not segment:
+            return body, False
+        buckets[role].append(segment)
 
     blocks: list[str] = []
     if buckets['conclusion']:
@@ -340,27 +359,25 @@ def diagnose_card(card: dict) -> dict:
     body = card['body']
     category = card['category']
 
-    issues: list[str] = []
-    clean_title, stripped = strip_display_prefix(title)
-    if stripped:
-        issues.append('redundant_display_prefix')
-    if not is_canonical_subject(subject, scope):
-        issues.append('non_canonical_subject')
-        if scope and subject.casefold().startswith(scope.casefold() + '/'):
-            issues.append('redundant_scope_prefix')
-    if not has_colon_title(clean_title):
-        issues.append('missing_colon_title')
-
+    issues = format_warnings(card)
+    clean_title = strip_display_prefix(title)[0].strip() or title
+    if scope and subject.casefold().startswith(scope.casefold() + '/'):
+        issues.append('redundant_scope_prefix')
     split_body, was_split = split_legacy_body(body)
     if was_split:
         issues.append('single_line_legacy_body')
-    if missing_sections(body):
-        issues.append('missing_sections')
+    if ':' not in clean_title and '：' not in clean_title:
+        # Never truncate a condition or infer a conclusion from unlabelled prose.
+        conclusion = extract_sections(split_body).get('结论', '')
+        candidate = clean_title + '：' + conclusion.rstrip('。')
+        if (not _unfinished(conclusion) and _plain_markdown(conclusion) == conclusion
+                and len(candidate.encode()) <= 240 and conclusion != clean_title):
+            clean_title = candidate
 
     proposed = {
         'category': category,
         'subject': suggest_subject(card),
-        'title': clean_title if (stripped and clean_title) else title,
+        'title': clean_title,
         'body': split_body if was_split else body,
     }
     current = {
@@ -374,6 +391,7 @@ def diagnose_card(card: dict) -> dict:
         'base_revision': card['revision'],
         'scope': scope,
         'issues': issues,
+        'missing_sections': missing_sections(split_body),
         'current': current,
         'proposed': proposed,
     }
@@ -397,7 +415,25 @@ def _validate_external_path(home: Path, raw_path: Path, *, must_exist: bool) -> 
     return resolved
 
 
-def export_plan(home: Path, output_path: Path, *, scope: str | None = None) -> dict:
+def check_draft(home: Path, path: Path, *, scope: str | None = None) -> dict:
+    """Check an external JSON or Markdown draft without opening a vault or returning its text."""
+    from . import store
+    resolved = _validate_external_path(home, path, must_exist=True)
+    if resolved.stat().st_size > _MAX_PLAN_BYTES:
+        raise ValueError('Draft file too large')
+    raw = resolved.read_text(encoding='utf-8')
+    doc = store.parse(raw) if raw.startswith('---\n') else artifact_loads(raw)
+    if not isinstance(doc, dict) or (scope is not None and doc.get('scope', scope) != scope):
+        raise ValueError('Invalid draft or scope mismatch')
+    doc.setdefault('scope', scope)
+    doc.setdefault('id', 'draft')
+    doc.setdefault('tier', 'medium')
+    store.check(doc)
+    warnings = format_warnings(doc)
+    return {'valid': not warnings, 'warnings': warnings, 'missing_sections': missing_sections(doc['body'])}
+
+
+def export_plan(home: Path, output_path: Path, *, scope: str | None = None, include_history: bool = False) -> dict:
     """Strictly read-only scan of Brain/ producing an external JSON normalization plan."""
     from . import api, store
     home = Path(home)
@@ -406,16 +442,21 @@ def export_plan(home: Path, output_path: Path, *, scope: str | None = None) -> d
     dest = _validate_external_path(home, output_path, must_exist=False)
     ctx = api.check_read_access(home)
     head = ctx['state']['main']
-    cards = store.snapshot(home, ctx=ctx)[0]
+    cards = store.reviewed_records(home, ctx)[0]
 
     scanned = 0
     items: list[dict] = []
+    history: list[dict] = []
     issue_counts: dict[str, int] = {}
     for cid in sorted(cards):
         card = cards[cid]
-        if card['category'] == '01' or card['status'] != 'active':
+        if card['category'] == '01' or (scope is not None and card['scope'] != scope):
             continue
-        if scope is not None and card['scope'] != scope:
+        if card['status'] != 'active':
+            if include_history and card['status'] in ('demoted', 'superseded', 'archived'):
+                history.append({'id': cid, 'scope': card['scope'], 'revision': card['revision'],
+                                'status': card['status'], 'issues': format_warnings(card),
+                                'missing_sections': missing_sections(card['body'])})
             continue
         scanned += 1
         entry = diagnose_card(card)
@@ -435,6 +476,9 @@ def export_plan(home: Path, output_path: Path, *, scope: str | None = None) -> d
         'summary': summary,
         'items': items,
     }
+    if include_history:
+        summary['history_scanned'] = len(history)
+        plan['history_read_only'] = history
     atomic(dest, json.dumps(plan, ensure_ascii=False, indent=2, sort_keys=True) + '\n')
     dest.chmod(0o600)
     return {
@@ -466,10 +510,8 @@ def _recompute_deps(
     changed: dict[str, dict],
     *,
     cascade_deps: bool,
-    today: str,
 ) -> tuple[dict[str, dict], list[dict]]:
     """Detect active downstream cards referencing bumped upstream cards, optionally cascading."""
-    from . import store
     bumped_active = {cid: c['revision'] for cid, c in changed.items() if c['status'] == 'active'}
     bumped_inactive = {cid for cid, c in changed.items() if c['status'] != 'active'}
     cascaded: dict[str, dict] = {}
@@ -507,10 +549,6 @@ def _recompute_deps(
                             cc['depends_on'] = new_deps
                             cc['revision'] = orig['revision'] + 1
                             cc['supersedes'] = f"{cid}@{orig['revision']}"
-                            cc['verified_at'] = today
-                            cc['review_due'] = (
-                                date.fromisoformat(today) + timedelta(days=store.PERIOD[cc['tier']])
-                            ).isoformat()
                             cascaded[cid] = cc
                             rev_map[cid] = cc['revision']
                         else:
@@ -582,9 +620,12 @@ def apply_plan(
     cascade_deps: bool = False,
 ) -> dict:
     """Preview (default read-only) or owner-sign a single atomic normalization commit."""
-    from . import api, search, store, vcs
+    from . import api, policy, search, store, vcs
     home = Path(home)
     plan = _load_plan(home, plan_path)
+    plan_scope = plan.get('scope')
+    if plan_scope is not None:
+        slug(plan_scope)
     ctx = api.check_read_access(home)
     head = ctx['state']['main']
     if plan['base_head'] != head:
@@ -593,7 +634,8 @@ def apply_plan(
         if not isinstance(apply, str) or not _OID40.fullmatch(apply) or apply != head:
             raise ValueError('Preview the current main before signing')
 
-    cards, paths = store.snapshot(home, ctx=ctx)[:2]
+    cards, paths = store.reviewed_records(home, ctx)[:2]
+    mode = policy.mode(home)
     brain = home / 'Brain'
     today = store.now()
     seen_ids: set[str] = set()
@@ -621,7 +663,7 @@ def apply_plan(
             raise ValueError(f'Card is not active: {cid}')
         if old['revision'] != base_rev:
             raise ValueError(f'Stale base_revision for {cid}')
-        if 'scope' in item and item['scope'] != old['scope']:
+        if (plan_scope is not None and plan_scope != old['scope']) or item.get('scope', old['scope']) != old['scope']:
             raise ValueError(f'Scope mismatch for {cid}')
         proposed = item.get('proposed')
         if not isinstance(proposed, dict):
@@ -676,15 +718,14 @@ def apply_plan(
         # Validate text safety and card schema invariants.
         for text_key in ('title', 'subject', 'body'):
             safe(updated[text_key])
+        if target_status == 'active':
+            policy.validate(updated, mode)
         for k in store._LIFECYCLE_FIELDS:
             updated.pop(k, None)
         updated['revision'] = old['revision'] + 1
         updated['supersedes'] = f"{cid}@{old['revision']}"
-        updated['verified_at'] = today
+        # A structural migration does not re-verify facts or extend their review window.
         updated['status'] = target_status
-        updated['review_due'] = (
-            date.fromisoformat(today) + timedelta(days=store.PERIOD[updated['tier']])
-        ).isoformat()
 
         if target_status == 'demoted':
             updated['demoted_at'] = today
@@ -751,7 +792,7 @@ def apply_plan(
         rep_card = effective_after_plan.get(rep_id)
         if not rep_card or rep_card['category'] == '01' or rep_card['status'] != 'active':
             raise ValueError(f'superseded_by target must be an active card for {cid}: {rep_id}')
-        if rep_card.get('valid_until') and rep_card['valid_until'] <= today:
+        if any(rep_card.get(k) and rep_card[k] <= today for k in ('valid_until', 'review_due')):
             raise ValueError(f'superseded_by target is expired for {cid}: {rep_id}')
         if rep_card['scope'] != changed[cid]['scope']:
             raise ValueError(f'Cannot supersede across different scopes for {cid}')
@@ -788,7 +829,7 @@ def apply_plan(
             raise ValueError(f"Duplicate subject in scope {card['scope']}: {card['subject']}")
 
     cascaded, affected_dependents = _recompute_deps(
-        cards, changed, cascade_deps=cascade_deps, today=today,
+        cards, changed, cascade_deps=cascade_deps,
     )
     all_writes = [changed[k] for k in sorted(changed)]
     if cascade_deps:
@@ -841,12 +882,12 @@ def apply_plan(
 
 def write_draft_template(home: Path, mode: str, cid: str, dest: Path | str | None = None) -> dict:
     """Generate a 3+1 skeleton draft template for `ww create --template` or `ww edit --template`."""
-    from . import layout, store
+    from . import layout, policy, store
     home = Path(home)
     cid = slug(cid)
     if mode == 'create':
         draft = {
-            'scope': 'global',
+            'scope': '' if policy.mode(home) == 'personal' else 'global',
             'category': '03',
             'tier': 'medium',
             'subject': 'domain/topic',
@@ -864,14 +905,12 @@ def write_draft_template(home: Path, mode: str, cid: str, dest: Path | str | Non
         old = cards.get(cid)
         if not old or old['category'] == '01':
             raise ValueError('Use the separate profile command for identity fields')
-        suggested_body, _ = split_legacy_body(old['body'])
-        draft = {k: old[k] for k in ('category', 'tier', 'subject', 'title') if k in old}
-        draft['body'] = suggested_body
+        draft = dict(diagnose_card(old)['proposed'], tier=old['tier'])
         if dest is None or str(dest) == '-':
             return {'id': cid, 'mode': 'edit', 'draft': draft}
         out = _validate_external_path(home, Path(dest), must_exist=False)
         if out.suffix.lower() == '.md':
-            atomic(out, store.card_text(dict(old, body=suggested_body)))
+            atomic(out, store.card_text(dict(old, **draft)))
         else:
             atomic(out, json.dumps(draft, ensure_ascii=False, indent=2) + '\n')
         out.chmod(0o600)
@@ -880,14 +919,18 @@ def write_draft_template(home: Path, mode: str, cid: str, dest: Path | str | Non
 
 
 def _cli_handler(home: Path, args) -> dict:
-    if bool(args.export_plan) == bool(args.plan):
-        raise ValueError('Specify either --export-plan or --plan')
+    if sum(bool(path) for path in (args.export_plan, args.plan, args.check_draft)) != 1:
+        raise ValueError('Specify exactly one of --check-draft, --export-plan or --plan')
+    if args.plan is None and (args.apply is not None or args.cascade_deps):
+        raise ValueError('--apply and --cascade-deps require --plan')
+    if args.include_history and args.export_plan is None:
+        raise ValueError('--include-history requires --export-plan')
+    if args.check_draft is not None:
+        return check_draft(home, args.check_draft, scope=args.scope)
     if args.export_plan is not None:
-        if args.apply is not None or args.cascade_deps:
-            raise ValueError('--apply and --cascade-deps require --plan')
-        return export_plan(home, args.export_plan, scope=args.scope)
+        return export_plan(home, args.export_plan, scope=args.scope, include_history=args.include_history)
     if args.scope is not None:
-        raise ValueError('--scope is only supported with --export-plan')
+        raise ValueError('--scope requires --check-draft or --export-plan')
     return apply_plan(home, args.plan, apply=args.apply, cascade_deps=args.cascade_deps)
 
 
@@ -898,7 +941,11 @@ def commands(subparsers) -> None:
     )
     p.add_argument('--export-plan', type=Path, metavar='PATH',
                    help='Read-only scan of Brain/ and export normalization draft JSON outside the vault')
-    p.add_argument('--scope', help='Filter --export-plan to one scope')
+    p.add_argument('--scope', help='Scope for --check-draft or filter for --export-plan')
+    p.add_argument('--check-draft', type=Path, metavar='PATH',
+                   help='Check the format of an external JSON or Markdown card draft, without signing')
+    p.add_argument('--include-history', action='store_true',
+                   help='Include read-only diagnostics for demoted, superseded and archived cards')
     p.add_argument('--plan', type=Path, metavar='PATH',
                    help='Validate and preview a reviewed normalization plan (read-only unless --apply is set)')
     p.add_argument('--cascade-deps', action='store_true',

@@ -30,7 +30,7 @@ python3 -m whyweft --home "$HOME/WhyweftLocal" discover
 示例文件 `orders.jsonl` 只包含以下一行。
 
 ```json
-{"title":"订单重试上限","subject":"orders/retry","project":"orders","category":"03","tier":"medium","created_at":"2025-09-10","source":"discussion-42","summary":"超时后最多重试一次，因为下游不保证重复请求幂等。接口契约变化后重新核对。"}
+{"title":"订单重试：最多重试一次","subject":"network/retry","project":"orders","category":"03","tier":"medium","created_at":"2025-09-10","source":"discussion-42","summary":"## 结论\n超时后最多重试一次。\n## 依据\n下游不保证重复请求幂等。\n## 适用边界\n接口契约变化后重新核对。"}
 ```
 
 ```sh
@@ -43,6 +43,7 @@ ww review-import orders-v1 --show
 用同一批次与同一项目、不同的 `--tool` 重复暂存其他来源。一次可列出多个文件。批次与工具名使用字母、数字、下划线或短横线，最长 80 字符。一个批次只处理一个项目，确需全局共享时另用 global。服务依赖本人事先划分项目，无法可靠识别混合正文。
 
 - UTF-8，单文件至多 8 MiB。JSON 支持对象、数组和每行一条的 JSONL。至少提供 title、summary 或 body 二选一作为正文，以及原始 created_at。缺 project 时将命令行 scope 视为本人声明。分类默认 70，层级默认 short，可用 `--category`、`--tier` 指定。每条正文最多 16 KiB。
+- 启用统一规范的库请先按上述 JSONL 示例整理，正文缺少证据时先保留草稿。旧格式可以暂存，正式发布前须使用合规的标题、主题和正文重新准备候选。
 - 单条纯文本 Markdown/TXT 笔记可用 `ww stage-import orders-v1 --tool claude --scope orders --date 2025-09-10 --source discussion-42 note.md`。首行作为标题，无日期不采纳。不要用当前日期代替原始日期。带前置元数据的笔记先另存为上述选定摘要。
 - 默认报告只列 ID、时间、分类、输入计数和排除原因。仅本人在私密终端用 `--show` 检查完整候选。敏感、未知日期、身份、错项目及不支持结构只计入 held，不写原文。本人需在原工具核查及选择脱敏摘录。模式检查无法识别全部隐私。
 - 同主题、相同正文折叠为一条，保留最早日期和去重后的来源标识。来源标识经散列，不传递原始位置。同主题不同正文列为冲突，只能选一条。语义相似和不同主题的冲突需本人判断。可另写改订摘要重做一批。
